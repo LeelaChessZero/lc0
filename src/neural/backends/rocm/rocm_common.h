@@ -37,6 +37,18 @@
 typedef void* miopenHandle_t;
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  #ifndef __shfl_sync
+    #define __shfl_sync(mask, var, srcLane)      __shfl(var, srcLane, 32)
+  #endif
+  #ifndef __shfl_down_sync
+    #define __shfl_down_sync(mask, var, delta)   __shfl_down(var, delta, 32)
+  #endif
+  #ifndef __shfl_xor_sync
+    #define __shfl_xor_sync(mask, var, laneMask) __shfl_xor(var, laneMask, 32)
+  #endif
+#endif
+
 namespace lczero {
 namespace rocm_backend {
 
