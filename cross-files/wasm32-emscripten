@@ -22,5 +22,5 @@ cpp_link_args = [
 		'-sALLOW_MEMORY_GROWTH',
 		'-sWASM_BIGINT',
 		'-sENVIRONMENT=worker',
-		'-sEXPORTED_RUNTIME_METHODS=FS',
+		'-sEXPORTED_RUNTIME_METHODS=["FS","HEAPU8"]',
 	]

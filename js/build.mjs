@@ -1,5 +1,5 @@
 import {execSync} from "node:child_process"
-import {existsSync, rmSync, copyFileSync, renameSync, writeFileSync} from "node:fs"
+import {existsSync, rmSync, copyFileSync, writeFileSync, readFileSync} from "node:fs"
 
 const sh = cmd => { console.log("> " + cmd); execSync(cmd, {stdio: "inherit"}) }
 
@@ -9,6 +9,11 @@ if (!existsSync("build/build.ninja")) {
 }
 sh("meson compile -C build lc0")
 sh("npx esbuild --minify --outdir=dist --format=esm main.js worker.js build/lc0.js")
+const lc0js = "dist/build/lc0.js"
+const patched = readFileSync(lc0js, "utf8")
+	.replace(/name:\s*"em-pthread-"\s*\+\s*[\w$.]+/, 'name:"em-pthread"')
+if (!patched.includes('name:"em-pthread"')) throw new Error("worker name patch did not apply")
+writeFileSync(lc0js, patched)
 copyFileSync("build/lc0.wasm", "dist/build/lc0.wasm")
 
 writeFileSync("dist/package.json", JSON.stringify({
