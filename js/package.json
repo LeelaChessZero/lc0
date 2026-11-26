@@ -1,6 +1,6 @@
 {
 	"scripts": {
-		"build": "npm install && ./build.sh",
+		"build": "npm install && node build.mjs",
 		"pack": "npm run build && tar cf lc0.tar dist"
 	},
 	"dependencies": {

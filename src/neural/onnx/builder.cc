@@ -293,14 +293,6 @@ std::string OnnxBuilder::Identity(const std::string& name,
   return PopulateStdNodeFields(node, name, input, "Identity");
 }
 
-std::string OnnxBuilder::Elu(const std::string& name,
-                              const std::string& input, float alpha) {
-  auto* node = model_.mutable_graph()->add_node();
-  auto out = PopulateStdNodeFields(node, name, input, "Elu");
-  AddFloatAttribute(node, "alpha", alpha);
-  return out;
-}
-
 std::string OnnxBuilder::Selu(const std::string& name,
                               const std::string& input) {
   auto* node = model_.mutable_graph()->add_node();

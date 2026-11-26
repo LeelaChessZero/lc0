@@ -47,7 +47,13 @@ function Stream(worker, type, finished)
 		else return new Promise(resolve => gotLine = resolve)
 	}
 	
-	const it = {next: async () => finished() && lines.length === 0 ? {done: true} : {done: false, value: await next()}}
+	const it = {
+		next: async () => 
+			finished() && lines.length === 0 
+			? {done: true} 
+			: {done: false, value: await next()}
+	}
+
 	Object.freeze(it)
 	
 	const peek = () => lines[0]
@@ -64,7 +70,8 @@ export function Lc0(network)
 	worker.addEventListener("message", () =>
 	{
 		worker.postMessage({network}, [network])
-		for (const command of commands) worker.postMessage(command)
+		for (const command of commands) 
+			worker.postMessage(command)
 		commands = undefined
 		post0 = command => worker.postMessage(command)
 	}, {once: true})
@@ -88,7 +95,13 @@ export function Lc0(network)
 	const stdout = Stream(worker, "stdout", () => finished)
 	const stderr = Stream(worker, "stderr", () => finished)
 	
-	const lc0 = {post, finish, ...stdout, stderr, get finished() { return finished }}
+	const lc0 = {
+		post,
+		finish,
+		...stdout,
+		stderr,
+		get finished() { return finished }
+	}
 	Object.freeze(lc0)
 	return lc0
 }
