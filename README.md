@@ -37,10 +37,6 @@ Having successfully acquired Lc0 via either of these methods, proceed to the bui
 
 Building should be easier now than it was in the past. Please report any problems you have.
 
-Networks with INT8-encoded convolution and attention weights are loaded by
-dequantizing their per-output-channel weights to FP32. Inference still uses
-the normal floating-point backend path; activation quantization is not applied.
-
 Building lc0 requires the Meson build system and at least one backend library for evaluating the neural network, as well as a few libraries. If your system already has these libraries installed, they will be used; otherwise Meson will generate its own copy (a "subproject"), which in turn requires that git is installed (yes, separately from cloning the actual lc0 repository). Meson also requires python and Ninja.
 
 Backend support includes (in theory) any CBLAS-compatible library for CPU usage, but OpenBLAS or Intel's DNNL are the main ones. For GPUs, the following are supported: CUDA (with optional cuDNN), HIP/ROCm for AMD GPUs, various flavors of onnxruntime, and Apple's Metal Performance Shaders. There is also experimental SYCL support for AMD and Intel GPUs.
@@ -180,11 +176,33 @@ Then select the backend at runtime with `--backend=hip` (or `hip-fp16` for the h
 
 ### BLAS
 
-Lc0 can also run (a bit slow) on CPU, using matrix multiplication functions from a BLAS library. By default OpenBLAS is used if available as it seems to offer good performance on a wide range of processors. If your system doesn't offer an OpenBLAS package (e.g. `libopenblas-dev`), or you have a recent processor you can get DNNL from [here](<https://github.com/uxlfoundation/oneDNN/releases/v2.2>). To use DNNL you have to pass `-Ddnnl=true` to the build and specify the directory where it was installed using the `-Ddnnl_dir=` option. For macs, the Accelerate library will be used.
+Lc0 can also run on CPU, using matrix multiplication functions from a BLAS library or Eigen. By default OpenBLAS is used if available as it seems to offer good performance on a wide range of processors. If your system doesn't offer an OpenBLAS package (e.g. `libopenblas-dev`), or you have a recent processor you can get DNNL from [here](<https://github.com/uxlfoundation/oneDNN/releases/v2.2>). To use DNNL you have to pass `-Ddnnl=true` to the build and specify the directory where it was installed using the `-Ddnnl_dir=` option. For macs, the Accelerate library will be used. Building without any BLAS library (Eigen) also runs INT8 on CPUs with VNNI.
 
-If the "Intel Implicit SPMD Program Compiler" (`ispc`) is [installed](<https://ispc.github.io/downloads.html>), some performance critical functions will use vectorized code for faster execution. 
+If the "Intel Implicit SPMD Program Compiler" (`ispc`) is [installed](<https://ispc.github.io/downloads.html>), some performance critical functions will use vectorized code for faster execution. On x86-64, the AVX-512 VNNI and AVX-VNNI INT8 kernels are compiled automatically when the compiler supports them and are selected at run time with no extra build option required. Pass `-Dnative_arch=false -Dispc_native_only=false` when building binaries meant for other machines.
+
+To build with Intel MKL, pass `-Dmkl=true` (and `-Dmkl_include` and `-Dmkl_libdirs` on Windows). MKL adds an INT8 fallback for CPUs with VNNI when compiled VNNI kernels are not present. On Windows, copy the MKL runtime DLLs and `libiomp5md.dll` next to `lc0.exe` to run without oneAPI on `PATH`.
+
+Example on Windows (MSVC Native Tools prompt with MKL and ISPC on `PATH`):
+```bat
+meson setup build-blas -Dbuildtype=release -Dmkl=true ^
+  -Dmkl_include="C:\Program Files (x86)\Intel\oneAPI\mkl\latest\include" ^
+  -Dmkl_libdirs="C:\Program Files (x86)\Intel\oneAPI\mkl\latest\lib"
+ninja -C build-blas
+```
+
+Example on Linux (OpenBLAS and ISPC):
+```shell
+meson setup build-blas -Dbuildtype=release -Dopenblas=true
+ninja -C build-blas
+```
 
 *Note* that Lc0 is not able to control the number of threads with all BLAS libraries. Some libraries try to exploit cores aggressively, in which case it may be best to leave the threads set to the default (i.e. automatic) setting.
+
+### INT8 networks
+
+Networks with INT8-encoded weights (lc0 0.34.0 or later) load on every backend: the weights are converted to FP32 when the network is loaded. The `blas-auto` backend runs them in INT8 on CPUs with AVX-512 VNNI or AVX-VNNI, and in FP32 otherwise.
+
+Use `--backend=blas` (or `--backend-opts=int8=false` on `blas-auto`) to force FP32, `--backend=blas-int8` to request INT8 explicitly (with matching `eigen-auto`, `eigen`, and `eigen-int8` backends), and `--backend-opts=int8_kernel=auto|mkl` to override kernel selection.
 
 ## Getting help
 
