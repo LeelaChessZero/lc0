@@ -45,9 +45,12 @@ message Weights {
       FLOAT16 = 2;
       BFLOAT16 = 3;
       FLOAT32 = 4;
+      INT8 = 5;  // Signed 8-bit integer weights; dequantize with Layer.scales.
     }
     optional Encoding encoding = 4;
     repeated uint32 dims = 5;
+    // INT8 only: one per output row; value = int8 * scales[row].
+    repeated float scales = 6;
   }
 
   message ConvBlock {
@@ -365,12 +368,15 @@ message Weights {
       ATTN_OUT = 2;
       FFN_IN = 3;
       FFN_MID = 4;
+      RESIDUAL_CONV1 = 5;  // residual[block].conv1
+      RESIDUAL_CONV2 = 6;  // residual[block].conv2
     }
     optional uint32 block = 1;
     optional Kind kind = 2;
     optional Layer s = 3;     // [in] smoothing prescale
     optional Layer r = 4;     // [in] activation reciprocal
     optional Layer amax = 5;  // [in] calibration absmax
+    optional Layer m = 6;     // [in] activation offset
   }
   // BT6: D1, a value head's WDL layer refit to the int8 trunk; it replaces
   // ip2_val_w / ip2_val_b in the int8 program only. w_start / b_start = the
