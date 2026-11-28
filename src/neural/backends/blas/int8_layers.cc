@@ -248,22 +248,6 @@ Int8Kernel SelectInt8KernelForCaps(const std::string& requested,
     throw Exception(
         "No supported INT8 kernel is available on this CPU (VNNI required).");
   }
-  if (requested == "vnni") {
-    if (can_avx512_vnni) return Int8Kernel::kVnniAvx512;
-    if (can_avx_vnni) return Int8Kernel::kVnniAvx;
-    throw Exception(
-        "int8_kernel=vnni requested, but this CPU/build lacks VNNI.");
-  }
-  if (requested == "avx512") {
-    if (can_avx512_vnni) return Int8Kernel::kVnniAvx512;
-    throw Exception(
-        "int8_kernel=avx512 requested, but this CPU/build lacks AVX-512 VNNI.");
-  }
-  if (requested == "avx") {
-    if (can_avx_vnni) return Int8Kernel::kVnniAvx;
-    throw Exception(
-        "int8_kernel=avx requested, but this CPU/build lacks AVX-VNNI.");
-  }
   if (requested == "mkl") {
     if (!allow_mkl) {
       throw Exception(
@@ -277,7 +261,7 @@ Int8Kernel SelectInt8KernelForCaps(const std::string& requested,
     return Int8Kernel::kMkl;
   }
   throw Exception("Unknown int8_kernel '" + requested +
-                  "' (expected auto, vnni, avx512, avx, or mkl).");
+                  "' (expected auto or mkl).");
 }
 
 Int8Kernel SelectInt8Kernel(const std::string& requested, bool allow_mkl) {

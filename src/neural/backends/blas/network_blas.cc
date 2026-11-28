@@ -736,7 +736,7 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   } else if (int8_layers > 0 && effective_precision == BlasPrecision::kFp32) {
     CERR << "The net has " << int8_layers
          << " INT8 layers; running them in FP32 from the dequantized weights ("
-         << (use_eigen ? "eigen-fp32" : "blas-fp32") << ").";
+         << (use_eigen ? "eigen" : "blas") << ").";
   }
 }
 
@@ -745,7 +745,7 @@ std::unique_ptr<Network> MakeBlasNetwork(const std::optional<WeightsFile>& w,
                                          const OptionsDict& options) {
   if (!w) {
     throw Exception("The " + std::string(use_eigen ? "eigen" : "blas") +
-                    (precision == BlasPrecision::kInt8 ? "-int8" : "-fp32") +
+                    (precision == BlasPrecision::kInt8 ? "-int8" : "") +
                     " backend requires a network file.");
   }
   const WeightsFile& weights = *w;
@@ -838,18 +838,18 @@ std::unique_ptr<Network> MakeBlasNetworkAuto(
     return MakeBlasNetwork<use_eigen, BlasPrecision::kInt8>(w, options);
   }
   if (!int8_opt) {
-    CERR << "Switched to [" << base << "-fp32] (int8=false)...";
+    CERR << "Switched to [" << base << "] (int8=false)...";
   } else if (has_int8 && !int8_supported) {
     if (!CpuHasVnni()) {
       CERR << "No VNNI support on this CPU (MKL INT8 saturates without VNNI); "
               "falling back to ["
-           << base << "-fp32]...";
+           << base << "]...";
     } else {
       CERR << "No VNNI" << (use_eigen ? "" : " or MKL INT8")
-           << " kernel available; falling back to [" << base << "-fp32]...";
+           << " kernel available; falling back to [" << base << "]...";
     }
   } else {
-    CERR << "Switched to [" << base << "-fp32]...";
+    CERR << "Switched to [" << base << "]...";
   }
   return MakeBlasNetwork<use_eigen, BlasPrecision::kFp32>(w, options);
 }
@@ -867,15 +867,13 @@ std::unique_ptr<Network> MakeBlasFp32Network(
 }
 
 #ifdef USE_BLAS
-REGISTER_NETWORK("blas-auto", MakeBlasNetworkAuto<false>, 53)
-REGISTER_NETWORK("blas-int8", MakeBlasInt8Network<false>, 52)
-REGISTER_NETWORK("blas-fp32", MakeBlasFp32Network<false>, 51)
-REGISTER_NETWORK("blas", MakeBlasNetworkAuto<false>, 50)
+REGISTER_NETWORK("blas-auto", MakeBlasNetworkAuto<false>, 52)
+REGISTER_NETWORK("blas", MakeBlasFp32Network<false>, 51)
+REGISTER_NETWORK("blas-int8", MakeBlasInt8Network<false>, 50)
 #endif
 REGISTER_NETWORK("eigen-auto", MakeBlasNetworkAuto<true>, 49)
-REGISTER_NETWORK("eigen-int8", MakeBlasInt8Network<true>, 48)
-REGISTER_NETWORK("eigen-fp32", MakeBlasFp32Network<true>, 47)
-REGISTER_NETWORK("eigen", MakeBlasNetworkAuto<true>, 46)
+REGISTER_NETWORK("eigen", MakeBlasFp32Network<true>, 48)
+REGISTER_NETWORK("eigen-int8", MakeBlasInt8Network<true>, 47)
 
 }  // namespace
 }  // namespace blas_backend
