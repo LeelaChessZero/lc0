@@ -122,6 +122,12 @@ constexpr bool kCompiledAvxVnni = true;
 constexpr bool kCompiledAvxVnni = false;
 #endif
 
+#ifdef LC0_HAS_AVX2_INT8
+constexpr bool kCompiledAvx2 = true;
+#else
+constexpr bool kCompiledAvx2 = false;
+#endif
+
 CpuVnniCaps DetectCpuVnniCaps() {
   CpuVnniCaps caps;
 #if defined(_M_X64) || defined(__x86_64__)
@@ -148,6 +154,10 @@ CpuVnniCaps DetectCpuVnniCaps() {
 
   if (zmm_os && avx512f && avx512dq && avx512bw && avx512vl && avx512vnni) {
     caps.avx512_vnni = true;
+  }
+
+  if (ymm_os && avx2 && fma) {
+    caps.avx2 = true;
   }
 
   if (ymm_os && avx2 && fma && leaf7_0.eax >= 1) {
@@ -215,30 +225,40 @@ bool CpuHasVnni() {
   return caps.avx512_vnni || caps.avx_vnni;
 }
 
+bool CpuSupportsAvx2() {
+#ifdef LC0_HAS_AVX2_INT8
+  return GetCpuVnniCaps().avx2;
+#else
+  return false;
+#endif
+}
+
 bool IsVnniAvailable() {
   return CpuSupportsAvx512Vnni() || CpuSupportsAvxVnni();
 }
 
 bool IsInt8SupportedForCaps(const CpuVnniCaps& cpu_caps,
                             bool compiled_avx512_vnni, bool compiled_avx_vnni,
-                            bool allow_mkl) {
+                            bool compiled_avx2, bool allow_mkl) {
   const bool has_compiled_vnni =
       (compiled_avx512_vnni && cpu_caps.avx512_vnni) ||
       (compiled_avx_vnni && cpu_caps.avx_vnni);
   const bool cpu_has_vnni = cpu_caps.avx512_vnni || cpu_caps.avx_vnni;
-  return has_compiled_vnni || (cpu_has_vnni && allow_mkl);
+  return has_compiled_vnni || (cpu_has_vnni && allow_mkl) ||
+         (compiled_avx2 && cpu_caps.avx2);
 }
 
 bool IsInt8SupportedOnHost(bool allow_mkl) {
   return IsInt8SupportedForCaps(GetCpuVnniCaps(), kCompiledAvx512Vnni,
-                                kCompiledAvxVnni,
+                                kCompiledAvxVnni, kCompiledAvx2,
                                 allow_mkl && kMklInt8Available);
 }
 
 Int8Kernel SelectInt8KernelForCaps(const std::string& requested,
                                    const CpuVnniCaps& cpu_caps,
                                    bool compiled_avx512_vnni,
-                                   bool compiled_avx_vnni, bool allow_mkl) {
+                                   bool compiled_avx_vnni, bool compiled_avx2,
+                                   bool allow_mkl) {
   const bool can_avx512_vnni = compiled_avx512_vnni && cpu_caps.avx512_vnni;
   const bool can_avx_vnni = compiled_avx_vnni && cpu_caps.avx_vnni;
   const bool cpu_has_vnni = cpu_caps.avx512_vnni || cpu_caps.avx_vnni;
@@ -246,8 +266,10 @@ Int8Kernel SelectInt8KernelForCaps(const std::string& requested,
     if (can_avx512_vnni) return Int8Kernel::kVnniAvx512;
     if (can_avx_vnni) return Int8Kernel::kVnniAvx;
     if (cpu_has_vnni && allow_mkl) return Int8Kernel::kMkl;
+    if (compiled_avx2 && cpu_caps.avx2) return Int8Kernel::kAvx2;
     throw Exception(
-        "No supported INT8 kernel is available on this CPU (VNNI required).");
+        "No supported INT8 kernel is available on this CPU (VNNI or AVX2 "
+        "required).");
   }
   if (requested == "mkl") {
     if (!allow_mkl) {
@@ -268,7 +290,7 @@ Int8Kernel SelectInt8KernelForCaps(const std::string& requested,
 Int8Kernel SelectInt8Kernel(const std::string& requested, bool allow_mkl) {
   return SelectInt8KernelForCaps(requested, GetCpuVnniCaps(),
                                  kCompiledAvx512Vnni, kCompiledAvxVnni,
-                                 allow_mkl && kMklInt8Available);
+                                 kCompiledAvx2, allow_mkl && kMklInt8Available);
 }
 
 const char* Int8KernelName(Int8Kernel kernel) {
@@ -277,6 +299,8 @@ const char* Int8KernelName(Int8Kernel kernel) {
       return "AVX-512 VNNI";
     case Int8Kernel::kVnniAvx:
       return "AVX-VNNI";
+    case Int8Kernel::kAvx2:
+      return "AVX2";
     case Int8Kernel::kMkl:
       return "MKL cblas_gemm_s8u8s32";
     case Int8Kernel::kAuto:
@@ -467,15 +491,81 @@ void PackConv3x3Weights(const int8_t* source, size_t outputs,
   }
 }
 
+void PackGemmWeightsInt16(const int8_t* source, size_t outputs, size_t inputs,
+                          size_t nr, AlignedBuffer<int16_t>& destination) {
+  const size_t k_groups = (inputs + 1) / 2;
+  const size_t n_blocks = (outputs + nr - 1) / nr;
+  const size_t total_elems = n_blocks * k_groups * nr * 2;
+  destination.ResizeZero(total_elems);
+  int16_t* out = destination.data();
+
+  for (size_t n_block = 0; n_block < n_blocks; ++n_block) {
+    const size_t n_offset = n_block * nr;
+    const size_t n_valid = std::min(nr, outputs - n_offset);
+    int16_t* block_destination = out + n_block * k_groups * nr * 2;
+    for (size_t k_group = 0; k_group < k_groups; ++k_group) {
+      const size_t k_offset = k_group * 2;
+      const size_t k_valid = std::min<size_t>(2, inputs - k_offset);
+      int16_t* group_destination = block_destination + k_group * nr * 2;
+      for (size_t j = 0; j < n_valid; ++j) {
+        const int8_t* weight_row = source + (n_offset + j) * inputs + k_offset;
+        for (size_t kb = 0; kb < k_valid; ++kb) {
+          group_destination[j * 2 + kb] = static_cast<int16_t>(weight_row[kb]);
+        }
+      }
+    }
+  }
+}
+
+void PackConv3x3WeightsInt16(const int8_t* source, size_t outputs,
+                             size_t input_channels, size_t nr,
+                             AlignedBuffer<int16_t>& destination) {
+  const size_t k_groups = (input_channels + 1) / 2;
+  const size_t n_blocks = (outputs + nr - 1) / nr;
+  const size_t tap_stride = k_groups * nr * 2;
+  destination.ResizeZero(n_blocks * kFilterTaps * tap_stride);
+  int16_t* out = destination.data();
+  const size_t row_stride = input_channels * kFilterTaps;
+
+  for (size_t n_block = 0; n_block < n_blocks; ++n_block) {
+    const size_t n_offset = n_block * nr;
+    const size_t n_valid = std::min(nr, outputs - n_offset);
+    for (size_t tap = 0; tap < kFilterTaps; ++tap) {
+      int16_t* tap_destination =
+          out + (n_block * kFilterTaps + tap) * tap_stride;
+      for (size_t k_group = 0; k_group < k_groups; ++k_group) {
+        const size_t c_offset = k_group * 2;
+        const size_t c_valid = std::min<size_t>(2, input_channels - c_offset);
+        int16_t* group_destination = tap_destination + k_group * nr * 2;
+        for (size_t j = 0; j < n_valid; ++j) {
+          const int8_t* weight_row = source + (n_offset + j) * row_stride;
+          for (size_t cb = 0; cb < c_valid; ++cb) {
+            group_destination[j * 2 + cb] = static_cast<int16_t>(
+                weight_row[(c_offset + cb) * kFilterTaps + tap]);
+          }
+        }
+      }
+    }
+  }
+}
+
 void NchwToNhwcFast(size_t batch_size, size_t channels, const float* input,
-                    float* output, Int8ThreadPool* pool) {
+                    float* output, Int8ThreadPool* pool, bool allow_avx512) {
   auto run = [&](size_t b0, size_t b1, size_t) {
     const size_t count = b1 - b0;
     const float* src = input + b0 * channels * kSquares;
     float* dst = output + b0 * kSquares * channels;
 #ifdef LC0_HAS_AVX512_VNNI
-    if (CpuSupportsAvx512Vnni()) {
+    if (allow_avx512 && CpuSupportsAvx512Vnni()) {
       NchwToNhwcAvx512(count, channels, src, dst);
+      return;
+    }
+#else
+    (void)allow_avx512;
+#endif
+#ifdef LC0_HAS_AVX2_INT8
+    if (CpuSupportsAvx2()) {
+      NchwToNhwcAvx2(count, channels, src, dst);
       return;
     }
 #endif
@@ -489,14 +579,22 @@ void NchwToNhwcFast(size_t batch_size, size_t channels, const float* input,
 }
 
 void NhwcToNchwFast(size_t batch_size, size_t channels, const float* input,
-                    float* output, Int8ThreadPool* pool) {
+                    float* output, Int8ThreadPool* pool, bool allow_avx512) {
   auto run = [&](size_t b0, size_t b1, size_t) {
     const size_t count = b1 - b0;
     const float* src = input + b0 * kSquares * channels;
     float* dst = output + b0 * channels * kSquares;
 #ifdef LC0_HAS_AVX512_VNNI
-    if (CpuSupportsAvx512Vnni()) {
+    if (allow_avx512 && CpuSupportsAvx512Vnni()) {
       NhwcToNchwAvx512(count, channels, src, dst);
+      return;
+    }
+#else
+    (void)allow_avx512;
+#endif
+#ifdef LC0_HAS_AVX2_INT8
+    if (CpuSupportsAvx2()) {
+      NhwcToNchwAvx2(count, channels, src, dst);
       return;
     }
 #endif
@@ -552,6 +650,15 @@ Int8Weights::Int8Weights(const std::vector<int8_t>& weights,
     } else {
       PackGemmWeights(weights_, outputs_, inputs_, 16, packed_weights_);
     }
+  } else if (kernel_ == Int8Kernel::kAvx2) {
+    if (is_conv3x3) {
+      conv_nr_ = 16;
+      PackConv3x3WeightsInt16(weights_, outputs_, inputs_ / kFilterTaps, 16,
+                              packed_weights_i16_);
+    } else {
+      PackGemmWeightsInt16(weights_, outputs_, inputs_, 16,
+                           packed_weights_i16_);
+    }
   }
 }
 
@@ -576,6 +683,12 @@ void Int8Weights::QuantizeInput(size_t count, const float* input,
       return;
     }
 #endif
+#ifdef LC0_HAS_AVX2_INT8
+    if (kernel_ == Int8Kernel::kAvx2) {
+      QuantizeToUint8Avx2(n, in, inverse_scale, zero_point, out);
+      return;
+    }
+#endif
 #ifdef USE_ISPC
     ispc::QuantizeToUint8(static_cast<uint32_t>(n), in, inverse_scale,
                           zero_point, out);
@@ -595,6 +708,42 @@ void Int8Weights::QuantizeInput(size_t count, const float* input,
     pool->ParallelFor(blocks, 64, [&](size_t b0, size_t b1, size_t tid) {
       const size_t i0 = b0 * 64;
       const size_t i1 = std::min(count, b1 * 64);
+      run_slice(i0, i1, tid);
+    });
+  } else {
+    run_slice(0, count, 0);
+  }
+}
+
+void Int8Weights::QuantizeInputI16(size_t count, const float* input,
+                                   int16_t* output,
+                                   Int8ThreadPool* pool) const {
+  const float inverse_scale = inverse_input_scale_;
+  const float zero_point = static_cast<float>(input_zero_point_);
+
+  auto run_slice = [&](size_t begin, size_t end, size_t) {
+    const size_t n = end - begin;
+    const float* in = input + begin;
+    int16_t* out = output + begin;
+#ifdef LC0_HAS_AVX2_INT8
+    if (kernel_ == Int8Kernel::kAvx2) {
+      QuantizeToInt16Avx2(n, in, inverse_scale, zero_point, out);
+      return;
+    }
+#endif
+    for (size_t i = 0; i < n; i++) {
+      const float value =
+          std::min(std::max(in[i] * inverse_scale + zero_point, 0.0f), 255.0f);
+      out[i] = static_cast<int16_t>(
+          static_cast<int>((value + kRoundingConstant) - kRoundingConstant));
+    }
+  };
+
+  if (pool && pool->num_threads() > 1 && count >= 16384) {
+    const size_t blocks = (count + 31) / 32;
+    pool->ParallelFor(blocks, 64, [&](size_t b0, size_t b1, size_t tid) {
+      const size_t i0 = b0 * 32;
+      const size_t i1 = std::min(count, b1 * 32);
       run_slice(i0, i1, tid);
     });
   } else {
@@ -671,6 +820,16 @@ void Int8Weights::Forward(size_t rows, const uint8_t* quantized_input,
     return;
   }
 #endif
+#ifdef LC0_HAS_AVX2_INT8
+  if (kernel_ == Int8Kernel::kAvx2) {
+    scratch.quantized_input_i16.Resize(rows * inputs_);
+    Uint8ToInt16Avx2(rows * inputs_, quantized_input,
+                     scratch.quantized_input_i16.data());
+    ForwardI16(rows, scratch.quantized_input_i16.data(), biases, activation,
+               output, scratch);
+    return;
+  }
+#endif
 
   // MKL fallback path.
   GrowBuffer(scratch.accumulators, rows * outputs_);
@@ -696,6 +855,41 @@ void Int8Weights::Forward(size_t rows, const uint8_t* quantized_input,
     }
     Activate(outputs_, values, biases, values, activation);
   }
+}
+
+void Int8Weights::ForwardI16(size_t rows, const int16_t* quantized_input,
+                             const float* biases, ActivationFunction activation,
+                             float* output, Int8Scratch& scratch) const {
+#ifdef LC0_HAS_AVX2_INT8
+  if (kernel_ == Int8Kernel::kAvx2) {
+    if (scratch.pool && scratch.pool->num_threads() > 1 && rows >= 8) {
+      const size_t strips = (rows + 3) / 4;
+      scratch.pool->ParallelFor(strips, 1, [&](size_t s0, size_t s1, size_t) {
+        const size_t r0 = s0 * 4;
+        const size_t r1 = std::min(rows, s1 * 4);
+        if (r0 < r1) {
+          GemmEpilogueAvx2I16(r0, r1, outputs_, inputs_, quantized_input,
+                              packed_weights_i16_.data(), output_scales_.data(),
+                              zero_point_corrections_.data(), biases,
+                              activation, output);
+        }
+      });
+    } else {
+      GemmEpilogueAvx2I16(0, rows, outputs_, inputs_, quantized_input,
+                          packed_weights_i16_.data(), output_scales_.data(),
+                          zero_point_corrections_.data(), biases, activation,
+                          output);
+    }
+    return;
+  }
+#endif
+  (void)rows;
+  (void)quantized_input;
+  (void)biases;
+  (void)activation;
+  (void)output;
+  (void)scratch;
+  throw Exception("ForwardI16 called without AVX2 kernel.");
 }
 
 void Int8Weights::ForwardQuantized(size_t rows, const uint8_t* quantized_input,
@@ -741,9 +935,61 @@ void Int8Weights::ForwardQuantized(size_t rows, const uint8_t* quantized_input,
   throw Exception("ForwardQuantized called without AVX-512 VNNI kernel.");
 }
 
+void Int8Weights::ForwardQuantizedI16(
+    size_t rows, const int16_t* quantized_input, const float* biases,
+    ActivationFunction activation, float out_inverse_scale,
+    uint8_t out_zero_point, int16_t* quantized_output,
+    Int8Scratch& scratch) const {
+#ifdef LC0_HAS_AVX2_INT8
+  if (kernel_ == Int8Kernel::kAvx2) {
+    const float out_zp_f = static_cast<float>(out_zero_point);
+    if (scratch.pool && scratch.pool->num_threads() > 1 && rows >= 8) {
+      const size_t strips = (rows + 3) / 4;
+      scratch.pool->ParallelFor(strips, 1, [&](size_t s0, size_t s1, size_t) {
+        const size_t r0 = s0 * 4;
+        const size_t r1 = std::min(rows, s1 * 4);
+        if (r0 < r1) {
+          GemmEpilogueQuantizeAvx2I16(
+              r0, r1, outputs_, inputs_, quantized_input,
+              packed_weights_i16_.data(), output_scales_.data(),
+              zero_point_corrections_.data(), biases, activation,
+              out_inverse_scale, out_zp_f, quantized_output);
+        }
+      });
+    } else {
+      GemmEpilogueQuantizeAvx2I16(
+          0, rows, outputs_, inputs_, quantized_input,
+          packed_weights_i16_.data(), output_scales_.data(),
+          zero_point_corrections_.data(), biases, activation, out_inverse_scale,
+          out_zp_f, quantized_output);
+    }
+    return;
+  }
+#endif
+  (void)rows;
+  (void)quantized_input;
+  (void)biases;
+  (void)activation;
+  (void)out_inverse_scale;
+  (void)out_zero_point;
+  (void)quantized_output;
+  (void)scratch;
+  throw Exception("ForwardQuantizedI16 called without AVX2 kernel.");
+}
+
 void Int8Weights::Forward(size_t rows, const float* input, const float* biases,
                           ActivationFunction activation, float* output,
                           Int8Scratch& scratch) const {
+#ifdef LC0_HAS_AVX2_INT8
+  if (kernel_ == Int8Kernel::kAvx2) {
+    scratch.quantized_input_i16.Resize(rows * inputs_);
+    QuantizeInputI16(rows * inputs_, input, scratch.quantized_input_i16.data(),
+                     scratch.pool);
+    ForwardI16(rows, scratch.quantized_input_i16.data(), biases, activation,
+               output, scratch);
+    return;
+  }
+#endif
   scratch.quantized_input.Resize(rows * inputs_);
   QuantizeInput(rows * inputs_, input, scratch.quantized_input.data(),
                 scratch.pool);
@@ -794,6 +1040,38 @@ void Int8Weights::RunResidualBlockNhwc(
           conv2.zero_point_corrections_.data(), conv2_biases,
           conv2.inverse_input_scale_, conv2.input_zero_point_, activation, se,
           view, conv1.conv_nr_);
+      return;
+    }
+#endif
+#ifdef LC0_HAS_AVX2_INT8
+    if (conv1.kernel_ == Int8Kernel::kAvx2) {
+      const size_t padded_channels_i16 = ((channels + 1) / 2) * 2;
+      thread_scratch.pad1_i16.Resize(kPadSquares * padded_channels_i16);
+      thread_scratch.pad2_i16.Resize(kPadSquares * padded_channels_i16);
+      Conv3x3ScratchView view;
+      view.pad1_i16 = thread_scratch.pad1_i16.data();
+      view.pad2_i16 = thread_scratch.pad2_i16.data();
+      if (se.has_se) {
+        thread_scratch.conv2_output.Resize(kSquares * channels);
+        thread_scratch.avg_pool.Resize(channels);
+        thread_scratch.se_fc1.Resize(se.se_fc_outputs);
+        thread_scratch.se_fc2.Resize(2 * channels);
+        view.conv2_output = thread_scratch.conv2_output.data();
+        view.avg_pool = thread_scratch.avg_pool.data();
+        view.se_fc1 = thread_scratch.se_fc1.data();
+        view.se_fc2 = thread_scratch.se_fc2.data();
+      }
+      for (size_t batch = b0; batch < b1; ++batch) {
+        float* board_io = tensor_nhwc + batch * kSquares * channels;
+        ResidualBlockBoardAvx2I16(
+            channels, board_io, conv1.packed_weights_i16_.data(),
+            conv1.output_scales_.data(), conv1.zero_point_corrections_.data(),
+            conv1_biases, conv1.inverse_input_scale_, conv1.input_zero_point_,
+            conv2.packed_weights_i16_.data(), conv2.output_scales_.data(),
+            conv2.zero_point_corrections_.data(), conv2_biases,
+            conv2.inverse_input_scale_, conv2.input_zero_point_, activation, se,
+            view);
+      }
       return;
     }
 #endif
@@ -854,9 +1132,18 @@ void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
 
   auto run_boards = [&](size_t b0, size_t b1, size_t tid) {
     Conv3x3ThreadScratch& thread_scratch = scratch.conv3_scratch[tid];
-    thread_scratch.pad1.Resize(kPadSquares * padded_channels);
     Conv3x3ScratchView view;
-    view.pad1 = thread_scratch.pad1.data();
+#ifdef LC0_HAS_AVX2_INT8
+    if (kernel_ == Int8Kernel::kAvx2) {
+      const size_t padded_c_i16 = ((input_channels + 1) / 2) * 2;
+      thread_scratch.pad1_i16.Resize(kPadSquares * padded_c_i16);
+      view.pad1_i16 = thread_scratch.pad1_i16.data();
+    } else
+#endif
+    {
+      thread_scratch.pad1.Resize(kPadSquares * padded_channels);
+      view.pad1 = thread_scratch.pad1.data();
+    }
     for (size_t batch = b0; batch < b1; ++batch) {
       const float* in_board = input_nhwc + batch * kSquares * input_channels;
       float* out_board = output_nhwc + batch * kSquares * outputs_;
@@ -876,6 +1163,16 @@ void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
             input_channels, outputs_, in_board, packed_weights_.data(),
             output_scales_.data(), zero_point_corrections_.data(),
             inverse_input_scale_, input_zero_point_, out_board, view);
+        continue;
+      }
+#endif
+#ifdef LC0_HAS_AVX2_INT8
+      if (kernel_ == Int8Kernel::kAvx2) {
+        Conv3x3NhwcBoardAvx2I16(
+            input_channels, outputs_, in_board, packed_weights_i16_.data(),
+            output_scales_.data(), zero_point_corrections_.data(),
+            inverse_input_scale_, input_zero_point_, out_board, view, biases,
+            activation);
         continue;
       }
 #endif
@@ -906,11 +1203,20 @@ void Int8Weights::Convolve3NchwToNhwc(size_t batch_size,
 
   auto run_boards = [&](size_t b0, size_t b1, size_t tid) {
     Conv3x3ThreadScratch& thread_scratch = scratch.conv3_scratch[tid];
-    thread_scratch.pad1.Resize(kPadSquares * padded_channels);
     thread_scratch.nhwc_board.Resize(kSquares * input_channels);
     Conv3x3ScratchView view;
-    view.pad1 = thread_scratch.pad1.data();
     view.nhwc_board = thread_scratch.nhwc_board.data();
+#ifdef LC0_HAS_AVX2_INT8
+    if (kernel_ == Int8Kernel::kAvx2) {
+      const size_t padded_c_i16 = ((input_channels + 1) / 2) * 2;
+      thread_scratch.pad1_i16.Resize(kPadSquares * padded_c_i16);
+      view.pad1_i16 = thread_scratch.pad1_i16.data();
+    } else
+#endif
+    {
+      thread_scratch.pad1.Resize(kPadSquares * padded_channels);
+      view.pad1 = thread_scratch.pad1.data();
+    }
     for (size_t batch = b0; batch < b1; ++batch) {
       const float* in_board = input_nchw + batch * kSquares * input_channels;
       float* out_board = output_nhwc + batch * kSquares * outputs_;
@@ -925,7 +1231,19 @@ void Int8Weights::Convolve3NchwToNhwc(size_t batch_size,
         continue;
       }
 #endif
-      throw Exception("Convolve3NchwToNhwc called without an AVX512 kernel.");
+#ifdef LC0_HAS_AVX2_INT8
+      if (kernel_ == Int8Kernel::kAvx2) {
+        Conv3x3NhwcBoardAvx2I16(
+            input_channels, outputs_, in_board, packed_weights_i16_.data(),
+            output_scales_.data(), zero_point_corrections_.data(),
+            inverse_input_scale_, input_zero_point_, out_board, view, biases,
+            activation,
+            /*input_is_nchw=*/true, plane109_scale);
+        continue;
+      }
+#endif
+      throw Exception(
+          "Convolve3NchwToNhwc called without an AVX512/AVX2 kernel.");
     }
   };
 
@@ -936,41 +1254,82 @@ void Int8Weights::Convolve3NchwToNhwc(size_t batch_size,
   }
 }
 
-void RunGemmFp32Avx512(size_t rows, size_t outputs, size_t inputs,
-                       const float* input, const float* weights_transposed,
-                       const float* biases, ActivationFunction activation,
-                       float* output, Int8ThreadPool* pool) {
+void RunGemmFp32(size_t rows, size_t outputs, size_t inputs, const float* input,
+                 const float* weights_transposed, const float* biases,
+                 ActivationFunction activation, float* output,
+                 Int8ThreadPool* pool, bool use_avx512) {
 #ifdef LC0_HAS_AVX512_VNNI
-  const size_t work = rows * outputs * inputs;
-  if (!pool || pool->num_threads() <= 1 || work < 65536) {
-    GemmFp32Avx512(0, rows, 0, outputs, outputs, inputs, input,
-                   weights_transposed, biases, activation, output);
+  if (use_avx512 && CpuSupportsAvx512Vnni()) {
+    const size_t work = rows * outputs * inputs;
+    if (!pool || pool->num_threads() <= 1 || work < 65536) {
+      GemmFp32Avx512(0, rows, 0, outputs, outputs, inputs, input,
+                     weights_transposed, biases, activation, output);
+      return;
+    }
+    const size_t threads = static_cast<size_t>(pool->num_threads());
+    if (rows >= threads * 8) {
+      pool->ParallelFor(rows, 8, [&](size_t r0, size_t r1, size_t /*tid*/) {
+        GemmFp32Avx512(r0, r1, 0, outputs, outputs, inputs, input,
+                       weights_transposed, biases, activation, output);
+      });
+    } else if (outputs >= 64) {
+      const size_t n_blocks = (outputs + 31) / 32;
+      pool->ParallelFor(
+          n_blocks, 1, [&](size_t nb0, size_t nb1, size_t /*tid*/) {
+            const size_t c0 = nb0 * 32;
+            const size_t c1 = std::min(outputs, nb1 * 32);
+            GemmFp32Avx512(0, rows, c0, c1, outputs, inputs, input,
+                           weights_transposed, biases, activation, output);
+          });
+    } else if (rows >= 2) {
+      pool->ParallelFor(rows, 1, [&](size_t r0, size_t r1, size_t /*tid*/) {
+        GemmFp32Avx512(r0, r1, 0, outputs, outputs, inputs, input,
+                       weights_transposed, biases, activation, output);
+      });
+    } else {
+      GemmFp32Avx512(0, rows, 0, outputs, outputs, inputs, input,
+                     weights_transposed, biases, activation, output);
+    }
     return;
   }
-  const size_t threads = static_cast<size_t>(pool->num_threads());
-  if (rows >= threads * 8) {
-    pool->ParallelFor(rows, 8, [&](size_t r0, size_t r1, size_t /*tid*/) {
-      GemmFp32Avx512(r0, r1, 0, outputs, outputs, inputs, input,
-                     weights_transposed, biases, activation, output);
-    });
-  } else if (outputs >= 64) {
-    const size_t n_blocks = (outputs + 31) / 32;
-    pool->ParallelFor(n_blocks, 1, [&](size_t nb0, size_t nb1, size_t /*tid*/) {
-      const size_t c0 = nb0 * 32;
-      const size_t c1 = std::min(outputs, nb1 * 32);
-      GemmFp32Avx512(0, rows, c0, c1, outputs, inputs, input,
-                     weights_transposed, biases, activation, output);
-    });
-  } else if (rows >= 2) {
-    pool->ParallelFor(rows, 1, [&](size_t r0, size_t r1, size_t /*tid*/) {
-      GemmFp32Avx512(r0, r1, 0, outputs, outputs, inputs, input,
-                     weights_transposed, biases, activation, output);
-    });
-  } else {
-    GemmFp32Avx512(0, rows, 0, outputs, outputs, inputs, input,
-                   weights_transposed, biases, activation, output);
-  }
 #else
+  (void)use_avx512;
+#endif
+#ifdef LC0_HAS_AVX2_INT8
+  if (CpuSupportsAvx2()) {
+    const size_t work = rows * outputs * inputs;
+    if (!pool || pool->num_threads() <= 1 || work < 65536) {
+      GemmFp32Avx2(0, rows, 0, outputs, outputs, inputs, input,
+                   weights_transposed, biases, activation, output);
+      return;
+    }
+    const size_t threads = static_cast<size_t>(pool->num_threads());
+    if (rows >= threads * 4) {
+      pool->ParallelFor(rows, 4, [&](size_t r0, size_t r1, size_t /*tid*/) {
+        GemmFp32Avx2(r0, r1, 0, outputs, outputs, inputs, input,
+                     weights_transposed, biases, activation, output);
+      });
+    } else if (outputs >= 32) {
+      const size_t n_blocks = (outputs + 15) / 16;
+      pool->ParallelFor(
+          n_blocks, 1, [&](size_t nb0, size_t nb1, size_t /*tid*/) {
+            const size_t c0 = nb0 * 16;
+            const size_t c1 = std::min(outputs, nb1 * 16);
+            GemmFp32Avx2(0, rows, c0, c1, outputs, inputs, input,
+                         weights_transposed, biases, activation, output);
+          });
+    } else if (rows >= 2) {
+      pool->ParallelFor(rows, 1, [&](size_t r0, size_t r1, size_t /*tid*/) {
+        GemmFp32Avx2(r0, r1, 0, outputs, outputs, inputs, input,
+                     weights_transposed, biases, activation, output);
+      });
+    } else {
+      GemmFp32Avx2(0, rows, 0, outputs, outputs, inputs, input,
+                   weights_transposed, biases, activation, output);
+    }
+    return;
+  }
+#endif
   (void)rows;
   (void)outputs;
   (void)inputs;
@@ -980,22 +1339,30 @@ void RunGemmFp32Avx512(size_t rows, size_t outputs, size_t inputs,
   (void)activation;
   (void)output;
   (void)pool;
-  throw Exception("RunGemmFp32Avx512 requires AVX-512.");
-#endif
+  throw Exception("RunGemmFp32 requires AVX-512 or AVX2.");
+}
+
+void RunGemmFp32Avx512(size_t rows, size_t outputs, size_t inputs,
+                       const float* input, const float* weights_transposed,
+                       const float* biases, ActivationFunction activation,
+                       float* output, Int8ThreadPool* pool) {
+  RunGemmFp32(rows, outputs, inputs, input, weights_transposed, biases,
+              activation, output, pool, /*use_avx512=*/true);
 }
 
 void Int8Weights::Convolve3(size_t batch_size, const float* input,
                             float* output, Int8Scratch& scratch) const {
   const size_t channels = inputs_ / kFilterTaps;
-  if (uses_vnni()) {
+  if (uses_custom_kernel()) {
+    const bool allow_avx512 = (kernel_ != Int8Kernel::kAvx2);
     scratch.nhwc_input.Resize(batch_size * kSquares * channels);
     scratch.nhwc_output.Resize(batch_size * kSquares * outputs_);
     NchwToNhwcFast(batch_size, channels, input, scratch.nhwc_input.data(),
-                   scratch.pool);
+                   scratch.pool, allow_avx512);
     Convolve3Nhwc(batch_size, scratch.nhwc_input.data(),
                   scratch.nhwc_output.data(), scratch);
     NhwcToNchwFast(batch_size, outputs_, scratch.nhwc_output.data(), output,
-                   scratch.pool);
+                   scratch.pool, allow_avx512);
     return;
   }
 
@@ -1047,9 +1414,11 @@ void Int8Weights::Convolve3(size_t batch_size, const float* input,
 // DynamicInt8Weights
 
 DynamicInt8Weights::DynamicInt8Weights(const float* weights_fp32,
-                                       size_t outputs, size_t inputs)
+                                       size_t outputs, size_t inputs,
+                                       Int8Kernel kernel)
     : inputs_(inputs),
       outputs_(outputs),
+      kernel_(kernel),
       weight_scales_(outputs, 0.0f),
       weight_sum_scaled_(outputs, 0.0f) {
   std::vector<int8_t> w_q(outputs * inputs, 0);
@@ -1073,125 +1442,204 @@ DynamicInt8Weights::DynamicInt8Weights(const float* weights_fp32,
     weight_scales_[o] = scale;
     weight_sum_scaled_[o] = scale * static_cast<float>(w_sum);
   }
-  PackGemmWeights(w_q.data(), outputs_, inputs_, 32, packed_weights_);
+  if (kernel_ == Int8Kernel::kAvx2) {
+    PackGemmWeightsInt16(w_q.data(), outputs_, inputs_, 16,
+                         packed_weights_i16_);
+  } else {
+    PackGemmWeights(w_q.data(), outputs_, inputs_, 32, packed_weights_);
+  }
 }
 
 void DynamicInt8Weights::PrepareDynamicRows(size_t rows, const float* input,
                                             Int8Scratch& scratch) const {
-#ifdef LC0_HAS_AVX512_VNNI
-  // Use quantized_input2 so any pre-quantized QKV buffer in quantized_input
-  // stays intact across Smolgen.
-  scratch.quantized_input2.Resize(rows * inputs_);
   if (scratch.dynamic_scales.size() < rows) {
     scratch.dynamic_scales.resize(rows);
   }
   if (scratch.dynamic_mins.size() < rows) {
     scratch.dynamic_mins.resize(rows);
   }
-  uint8_t* q_in = scratch.quantized_input2.data();
   float* r_scales = scratch.dynamic_scales.data();
   float* r_mins = scratch.dynamic_mins.data();
-
   Int8ThreadPool* pool = scratch.pool;
-  if (pool && pool->num_threads() > 1 && rows * inputs_ >= 16384 && rows >= 8) {
-    pool->ParallelFor(rows, 4, [&](size_t r0, size_t r1, size_t) {
-      QuantizeDynamicRowsAvx512(r1 - r0, inputs_, input + r0 * inputs_,
-                                q_in + r0 * inputs_, r_scales + r0,
-                                r_mins + r0);
-    });
-  } else {
-    QuantizeDynamicRowsAvx512(rows, inputs_, input, q_in, r_scales, r_mins);
+
+#ifdef LC0_HAS_AVX2_INT8
+  if (kernel_ == Int8Kernel::kAvx2) {
+    scratch.quantized_input2_i16.Resize(rows * inputs_);
+    int16_t* q_in = scratch.quantized_input2_i16.data();
+    if (pool && pool->num_threads() > 1 && rows * inputs_ >= 16384 &&
+        rows >= 8) {
+      pool->ParallelFor(rows, 4, [&](size_t r0, size_t r1, size_t) {
+        QuantizeDynamicRowsAvx2I16(r1 - r0, inputs_, input + r0 * inputs_,
+                                   q_in + r0 * inputs_, r_scales + r0,
+                                   r_mins + r0);
+      });
+    } else {
+      QuantizeDynamicRowsAvx2I16(rows, inputs_, input, q_in, r_scales, r_mins);
+    }
+    return;
   }
-#else
+#endif
+
+#ifdef LC0_HAS_AVX512_VNNI
+  if (kernel_ == Int8Kernel::kVnniAvx512) {
+    // Use quantized_input2 so any pre-quantized QKV buffer in quantized_input
+    // stays intact across Smolgen.
+    scratch.quantized_input2.Resize(rows * inputs_);
+    uint8_t* q_in = scratch.quantized_input2.data();
+    if (pool && pool->num_threads() > 1 && rows * inputs_ >= 16384 &&
+        rows >= 8) {
+      pool->ParallelFor(rows, 4, [&](size_t r0, size_t r1, size_t) {
+        QuantizeDynamicRowsAvx512(r1 - r0, inputs_, input + r0 * inputs_,
+                                  q_in + r0 * inputs_, r_scales + r0,
+                                  r_mins + r0);
+      });
+    } else {
+      QuantizeDynamicRowsAvx512(rows, inputs_, input, q_in, r_scales, r_mins);
+    }
+    return;
+  }
+#endif
   (void)rows;
   (void)input;
-  (void)scratch;
-  throw Exception("DynamicInt8Weights requires AVX-512 VNNI.");
-#endif
+  throw Exception("DynamicInt8Weights requires AVX-512 VNNI or AVX2.");
 }
 
 void DynamicInt8Weights::ForwardPrepared(size_t rows, const float* biases,
                                          ActivationFunction activation,
                                          float* output,
                                          Int8Scratch& scratch) const {
-#ifdef LC0_HAS_AVX512_VNNI
-  const uint8_t* q_in = scratch.quantized_input2.data();
   const float* r_scales = scratch.dynamic_scales.data();
   const float* r_mins = scratch.dynamic_mins.data();
   Int8ThreadPool* pool = scratch.pool;
 
-  const size_t n_blocks = (outputs_ + 31) / 32;
-  if (pool && pool->num_threads() > 1) {
-    const size_t num_threads = static_cast<size_t>(pool->num_threads());
-    const size_t row_strips = (rows + 7) / 8;
-    // Partition by rows when there are enough 8-row strips for all threads;
-    // otherwise partition by 32-column output blocks (crucial for small-M
-    // Smolgen dense1/dense2 where rows == batch_size == 16!).
-    if (row_strips >= num_threads * 2) {
-      pool->ParallelFor(row_strips, 2, [&](size_t s0, size_t s1, size_t) {
-        const size_t r0 = s0 * 8;
-        const size_t r1 = std::min(rows, s1 * 8);
-        if (r0 < r1) {
-          GemmDynamicEpilogueAvx512(
-              r0, r1, 0, n_blocks, outputs_, inputs_, q_in, r_scales, r_mins,
-              packed_weights_.data(), weight_scales_.data(),
-              weight_sum_scaled_.data(), biases, activation, output);
-        }
-      });
-    } else if (n_blocks >= 2) {
-      pool->ParallelFor(n_blocks, 1, [&](size_t nb0, size_t nb1, size_t) {
-        if (nb0 < nb1) {
-          GemmDynamicEpilogueAvx512(
-              0, rows, nb0, nb1, outputs_, inputs_, q_in, r_scales, r_mins,
-              packed_weights_.data(), weight_scales_.data(),
-              weight_sum_scaled_.data(), biases, activation, output);
-        }
-      });
+#ifdef LC0_HAS_AVX2_INT8
+  if (kernel_ == Int8Kernel::kAvx2) {
+    const int16_t* q_in = scratch.quantized_input2_i16.data();
+    const size_t n_blocks = (outputs_ + 15) / 16;
+    if (pool && pool->num_threads() > 1) {
+      const size_t num_threads = static_cast<size_t>(pool->num_threads());
+      const size_t row_strips = (rows + 3) / 4;
+      if (row_strips >= num_threads * 2) {
+        pool->ParallelFor(row_strips, 2, [&](size_t s0, size_t s1, size_t) {
+          const size_t r0 = s0 * 4;
+          const size_t r1 = std::min(rows, s1 * 4);
+          if (r0 < r1) {
+            GemmDynamicEpilogueAvx2I16(
+                r0, r1, 0, n_blocks, outputs_, inputs_, q_in, r_scales, r_mins,
+                packed_weights_i16_.data(), weight_scales_.data(),
+                weight_sum_scaled_.data(), biases, activation, output);
+          }
+        });
+      } else if (n_blocks >= 2) {
+        pool->ParallelFor(n_blocks, 1, [&](size_t nb0, size_t nb1, size_t) {
+          if (nb0 < nb1) {
+            GemmDynamicEpilogueAvx2I16(
+                0, rows, nb0, nb1, outputs_, inputs_, q_in, r_scales, r_mins,
+                packed_weights_i16_.data(), weight_scales_.data(),
+                weight_sum_scaled_.data(), biases, activation, output);
+          }
+        });
+      } else {
+        GemmDynamicEpilogueAvx2I16(
+            0, rows, 0, n_blocks, outputs_, inputs_, q_in, r_scales, r_mins,
+            packed_weights_i16_.data(), weight_scales_.data(),
+            weight_sum_scaled_.data(), biases, activation, output);
+      }
+    } else {
+      GemmDynamicEpilogueAvx2I16(
+          0, rows, 0, n_blocks, outputs_, inputs_, q_in, r_scales, r_mins,
+          packed_weights_i16_.data(), weight_scales_.data(),
+          weight_sum_scaled_.data(), biases, activation, output);
+    }
+    return;
+  }
+#endif
+
+#ifdef LC0_HAS_AVX512_VNNI
+  if (kernel_ == Int8Kernel::kVnniAvx512) {
+    const uint8_t* q_in = scratch.quantized_input2.data();
+    const size_t n_blocks = (outputs_ + 31) / 32;
+    if (pool && pool->num_threads() > 1) {
+      const size_t num_threads = static_cast<size_t>(pool->num_threads());
+      const size_t row_strips = (rows + 7) / 8;
+      // Partition by rows when there are enough 8-row strips for all threads;
+      // otherwise partition by 32-column output blocks (crucial for small-M
+      // Smolgen dense1/dense2 where rows == batch_size == 16!).
+      if (row_strips >= num_threads * 2) {
+        pool->ParallelFor(row_strips, 2, [&](size_t s0, size_t s1, size_t) {
+          const size_t r0 = s0 * 8;
+          const size_t r1 = std::min(rows, s1 * 8);
+          if (r0 < r1) {
+            GemmDynamicEpilogueAvx512(
+                r0, r1, 0, n_blocks, outputs_, inputs_, q_in, r_scales, r_mins,
+                packed_weights_.data(), weight_scales_.data(),
+                weight_sum_scaled_.data(), biases, activation, output);
+          }
+        });
+      } else if (n_blocks >= 2) {
+        pool->ParallelFor(n_blocks, 1, [&](size_t nb0, size_t nb1, size_t) {
+          if (nb0 < nb1) {
+            GemmDynamicEpilogueAvx512(
+                0, rows, nb0, nb1, outputs_, inputs_, q_in, r_scales, r_mins,
+                packed_weights_.data(), weight_scales_.data(),
+                weight_sum_scaled_.data(), biases, activation, output);
+          }
+        });
+      } else {
+        GemmDynamicEpilogueAvx512(
+            0, rows, 0, n_blocks, outputs_, inputs_, q_in, r_scales, r_mins,
+            packed_weights_.data(), weight_scales_.data(),
+            weight_sum_scaled_.data(), biases, activation, output);
+      }
     } else {
       GemmDynamicEpilogueAvx512(
           0, rows, 0, n_blocks, outputs_, inputs_, q_in, r_scales, r_mins,
           packed_weights_.data(), weight_scales_.data(),
           weight_sum_scaled_.data(), biases, activation, output);
     }
-  } else {
-    GemmDynamicEpilogueAvx512(0, rows, 0, n_blocks, outputs_, inputs_, q_in,
-                              r_scales, r_mins, packed_weights_.data(),
-                              weight_scales_.data(), weight_sum_scaled_.data(),
-                              biases, activation, output);
+    return;
   }
-#else
+#endif
   (void)rows;
   (void)biases;
   (void)activation;
   (void)output;
-  (void)scratch;
-  throw Exception("DynamicInt8Weights requires AVX-512 VNNI.");
-#endif
+  throw Exception("DynamicInt8Weights requires AVX-512 VNNI or AVX2.");
 }
 
 void DynamicInt8Weights::ForwardPreparedRange(
     size_t row_begin, size_t row_end, const float* biases,
     ActivationFunction activation, float* output,
     const Int8Scratch& scratch) const {
-#ifdef LC0_HAS_AVX512_VNNI
   if (row_begin >= row_end) return;
-  const uint8_t* q_in = scratch.quantized_input2.data();
   const float* r_scales = scratch.dynamic_scales.data();
   const float* r_mins = scratch.dynamic_mins.data();
-  const size_t n_blocks = (outputs_ + 31) / 32;
-  GemmDynamicEpilogueAvx512(row_begin, row_end, 0, n_blocks, outputs_, inputs_,
-                            q_in, r_scales, r_mins, packed_weights_.data(),
-                            weight_scales_.data(), weight_sum_scaled_.data(),
-                            biases, activation, output);
-#else
-  (void)row_begin;
-  (void)row_end;
+#ifdef LC0_HAS_AVX2_INT8
+  if (kernel_ == Int8Kernel::kAvx2) {
+    const int16_t* q_in = scratch.quantized_input2_i16.data();
+    const size_t n_blocks = (outputs_ + 15) / 16;
+    GemmDynamicEpilogueAvx2I16(
+        row_begin, row_end, 0, n_blocks, outputs_, inputs_, q_in, r_scales,
+        r_mins, packed_weights_i16_.data(), weight_scales_.data(),
+        weight_sum_scaled_.data(), biases, activation, output);
+    return;
+  }
+#endif
+#ifdef LC0_HAS_AVX512_VNNI
+  if (kernel_ == Int8Kernel::kVnniAvx512) {
+    const uint8_t* q_in = scratch.quantized_input2.data();
+    const size_t n_blocks = (outputs_ + 31) / 32;
+    GemmDynamicEpilogueAvx512(
+        row_begin, row_end, 0, n_blocks, outputs_, inputs_, q_in, r_scales,
+        r_mins, packed_weights_.data(), weight_scales_.data(),
+        weight_sum_scaled_.data(), biases, activation, output);
+    return;
+  }
+#endif
   (void)biases;
   (void)activation;
   (void)output;
-  (void)scratch;
-  throw Exception("DynamicInt8Weights requires AVX-512 VNNI.");
-#endif
+  throw Exception("DynamicInt8Weights requires AVX-512 VNNI or AVX2.");
 }
 
 void DynamicInt8Weights::Forward(size_t rows, const float* input,
@@ -1206,9 +1654,10 @@ void DynamicInt8Weights::Forward(size_t rows, const float* input,
 
 DynamicConv3x3Int8::DynamicConv3x3Int8(const float* weights_oihw,
                                        size_t output_channels,
-                                       size_t input_channels)
+                                       size_t input_channels, Int8Kernel kernel)
     : input_channels_(input_channels),
       output_channels_(output_channels),
+      kernel_(kernel),
       weight_scales_(output_channels, 0.0f),
       weight_sums_(output_channels, 0) {
   const size_t row_len = input_channels * kFilterTaps;
@@ -1233,8 +1682,13 @@ DynamicConv3x3Int8::DynamicConv3x3Int8(const float* weights_oihw,
     weight_scales_[o] = scale;
     weight_sums_[o] = w_sum;
   }
-  PackConv3x3Weights(w_q.data(), output_channels_, input_channels_, 32,
-                     packed_weights_);
+  if (kernel_ == Int8Kernel::kAvx2) {
+    PackConv3x3WeightsInt16(w_q.data(), output_channels_, input_channels_, 16,
+                            packed_weights_i16_);
+  } else {
+    PackConv3x3Weights(w_q.data(), output_channels_, input_channels_, 32,
+                       packed_weights_);
+  }
 }
 
 void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
@@ -1242,7 +1696,6 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
                                      ActivationFunction activation,
                                      float* output_nhwc,
                                      Int8Scratch& scratch) const {
-#ifdef LC0_HAS_AVX512_VNNI
   const size_t padded_channels = ((input_channels_ + 3) / 4) * 4;
   constexpr size_t kPadSquares = 10 * 10;
   const size_t max_threads =
@@ -1253,9 +1706,18 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
 
   auto run_boards = [&](size_t b0, size_t b1, size_t tid) {
     Conv3x3ThreadScratch& thread_scratch = scratch.conv3_scratch[tid];
-    thread_scratch.pad1.Resize(kPadSquares * padded_channels);
     Conv3x3ScratchView view;
-    view.pad1 = thread_scratch.pad1.data();
+#ifdef LC0_HAS_AVX2_INT8
+    if (kernel_ == Int8Kernel::kAvx2) {
+      const size_t padded_c_i16 = ((input_channels_ + 1) / 2) * 2;
+      thread_scratch.pad1_i16.Resize(kPadSquares * padded_c_i16);
+      view.pad1_i16 = thread_scratch.pad1_i16.data();
+    } else
+#endif
+    {
+      thread_scratch.pad1.Resize(kPadSquares * padded_channels);
+      view.pad1 = thread_scratch.pad1.data();
+    }
 
     std::vector<float> board_scales(output_channels_);
     std::vector<int32_t> board_zp_corr(output_channels_);
@@ -1289,10 +1751,25 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
         board_zp_corr[o] = static_cast<int32_t>(zp) * weight_sums_[o];
       }
 
-      Conv3x3NhwcBoardAvx512(input_channels_, output_channels_, in_board,
-                             packed_weights_.data(), board_scales.data(),
-                             board_zp_corr.data(), inv_in_scale, zp, out_board,
-                             view, biases, activation);
+#ifdef LC0_HAS_AVX2_INT8
+      if (kernel_ == Int8Kernel::kAvx2) {
+        Conv3x3NhwcBoardAvx2I16(input_channels_, output_channels_, in_board,
+                                packed_weights_i16_.data(), board_scales.data(),
+                                board_zp_corr.data(), inv_in_scale, zp,
+                                out_board, view, biases, activation);
+        continue;
+      }
+#endif
+#ifdef LC0_HAS_AVX512_VNNI
+      if (kernel_ == Int8Kernel::kVnniAvx512) {
+        Conv3x3NhwcBoardAvx512(input_channels_, output_channels_, in_board,
+                               packed_weights_.data(), board_scales.data(),
+                               board_zp_corr.data(), inv_in_scale, zp,
+                               out_board, view, biases, activation);
+        continue;
+      }
+#endif
+      throw Exception("DynamicConv3x3Int8 requires AVX-512 VNNI or AVX2.");
     }
   };
 
@@ -1301,15 +1778,6 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
   } else {
     run_boards(0, batch_size, 0);
   }
-#else
-  (void)batch_size;
-  (void)input_nhwc;
-  (void)biases;
-  (void)activation;
-  (void)output_nhwc;
-  (void)scratch;
-  throw Exception("DynamicConv3x3Int8 requires AVX-512 VNNI.");
-#endif
 }
 
 }  // namespace blas_backend

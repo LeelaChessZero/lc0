@@ -45,6 +45,9 @@ struct Int8Scratch {
   // Secondary uint8 buffer for fused producer->consumer pipelines (e.g. FFN1
   // writing quantized input directly for FFN2 without touching FP32 scratch).
   AlignedBuffer<uint8_t> quantized_input2;
+  // Int16 activation staging buffers for the AVX2 vpmaddwd kernel.
+  AlignedBuffer<int16_t> quantized_input_i16;
+  AlignedBuffer<int16_t> quantized_input2_i16;
   // Per-row dynamic activation scale/min buffers for dynamic W8A8 layers.
   std::vector<float> dynamic_scales;
   std::vector<float> dynamic_mins;
@@ -64,15 +67,22 @@ struct Int8Scratch {
   Int8ThreadPool* pool = nullptr;
 };
 
-// Fast NCHW <-> NHWC conversion helpers (uses AVX-512 8x8 tile transpose when
-// available and parallelizes across boards via `pool`).
+// Fast NCHW <-> NHWC conversion helpers (uses AVX-512 / AVX2 8x8 tile
+// transpose when available and parallelizes across boards via `pool`).
 void NchwToNhwcFast(size_t batch_size, size_t channels, const float* input,
-                    float* output, Int8ThreadPool* pool = nullptr);
+                    float* output, Int8ThreadPool* pool = nullptr,
+                    bool allow_avx512 = true);
 void NhwcToNchwFast(size_t batch_size, size_t channels, const float* input,
-                    float* output, Int8ThreadPool* pool = nullptr);
+                    float* output, Int8ThreadPool* pool = nullptr,
+                    bool allow_avx512 = true);
 
-// Parallel AVX-512 FP32 GEMM: output[rows][outputs] = act(input[rows][inputs] *
-// weights_transposed[inputs][outputs] + biases[outputs]).
+// Parallel AVX-512 / AVX2 FP32 GEMM: output[rows][outputs] =
+// act(input[rows][inputs] * weights_transposed[inputs][outputs] +
+// biases[outputs]).
+void RunGemmFp32(size_t rows, size_t outputs, size_t inputs, const float* input,
+                 const float* weights_transposed, const float* biases,
+                 ActivationFunction activation, float* output,
+                 Int8ThreadPool* pool, bool use_avx512 = true);
 void RunGemmFp32Avx512(size_t rows, size_t outputs, size_t inputs,
                        const float* input, const float* weights_transposed,
                        const float* biases, ActivationFunction activation,
@@ -99,27 +109,38 @@ class Int8Weights {
   Int8Kernel kernel() const { return kernel_; }
   float inverse_input_scale() const { return inverse_input_scale_; }
   uint8_t input_zero_point() const { return input_zero_point_; }
-  bool uses_vnni() const {
+  // True for the custom packed INT8 kernels (AVX-512 VNNI, AVX-VNNI, AVX2).
+  bool uses_custom_kernel() const {
     return kernel_ == Int8Kernel::kVnniAvx512 ||
-           kernel_ == Int8Kernel::kVnniAvx;
+           kernel_ == Int8Kernel::kVnniAvx || kernel_ == Int8Kernel::kAvx2;
   }
 
   // Quantizes `count` floats of this layer's input.
   void QuantizeInput(size_t count, const float* input, uint8_t* output,
                      Int8ThreadPool* pool = nullptr) const;
+  void QuantizeInputI16(size_t count, const float* input, int16_t* output,
+                        Int8ThreadPool* pool = nullptr) const;
 
   // output[r][o] = activation(y[r][o] + biases[o]) for `rows` rows of an
   // already quantized input [rows][inputs].
   void Forward(size_t rows, const uint8_t* quantized_input, const float* biases,
                ActivationFunction activation, float* output,
                Int8Scratch& scratch) const;
+  void ForwardI16(size_t rows, const int16_t* quantized_input,
+                  const float* biases, ActivationFunction activation,
+                  float* output, Int8Scratch& scratch) const;
 
-  // Fused GEMM + activation + requantization directly to uint8 output for a
-  // downstream INT8 layer (currently AVX-512 VNNI).
+  // Fused GEMM + activation + requantization directly to uint8/int16 output
+  // for a downstream INT8 layer.
   void ForwardQuantized(size_t rows, const uint8_t* quantized_input,
                         const float* biases, ActivationFunction activation,
                         float out_inverse_scale, uint8_t out_zero_point,
                         uint8_t* quantized_output, Int8Scratch& scratch) const;
+  void ForwardQuantizedI16(size_t rows, const int16_t* quantized_input,
+                           const float* biases, ActivationFunction activation,
+                           float out_inverse_scale, uint8_t out_zero_point,
+                           int16_t* quantized_output,
+                           Int8Scratch& scratch) const;
 
   // Quantizes `input` [rows][inputs] and runs Forward().
   void PrepareDynamicRows(size_t rows, const float* input,
@@ -176,6 +197,7 @@ class Int8Weights {
   Int8Kernel kernel_;
   size_t conv_nr_ = 32;
   AlignedBuffer<int8_t> packed_weights_;
+  AlignedBuffer<int16_t> packed_weights_i16_;
   std::vector<float> output_scales_;
   std::vector<int32_t> zero_point_corrections_;
   float inverse_input_scale_;
@@ -187,10 +209,12 @@ class Int8Weights {
 // network load time without requiring calibrated INT8 weights in the net file.
 class DynamicInt8Weights {
  public:
-  DynamicInt8Weights(const float* weights_fp32, size_t outputs, size_t inputs);
+  DynamicInt8Weights(const float* weights_fp32, size_t outputs, size_t inputs,
+                     Int8Kernel kernel);
 
   size_t inputs() const { return inputs_; }
   size_t outputs() const { return outputs_; }
+  Int8Kernel kernel() const { return kernel_; }
 
   void PrepareDynamicRows(size_t rows, const float* input,
                           Int8Scratch& scratch) const;
@@ -210,7 +234,9 @@ class DynamicInt8Weights {
  private:
   size_t inputs_;
   size_t outputs_;
+  Int8Kernel kernel_;
   AlignedBuffer<int8_t> packed_weights_;
+  AlignedBuffer<int16_t> packed_weights_i16_;
   std::vector<float> weight_scales_;
   std::vector<float> weight_sum_scaled_;
 };
@@ -220,7 +246,9 @@ class DynamicInt8Weights {
 class DynamicConv3x3Int8 {
  public:
   DynamicConv3x3Int8(const float* weights_oihw, size_t output_channels,
-                     size_t input_channels);
+                     size_t input_channels, Int8Kernel kernel);
+
+  Int8Kernel kernel() const { return kernel_; }
 
   void ForwardNhwc(size_t batch_size, const float* input_nhwc,
                    const float* biases, ActivationFunction activation,
@@ -229,7 +257,9 @@ class DynamicConv3x3Int8 {
  private:
   size_t input_channels_;
   size_t output_channels_;
+  Int8Kernel kernel_;
   AlignedBuffer<int8_t> packed_weights_;
+  AlignedBuffer<int16_t> packed_weights_i16_;
   std::vector<float> weight_scales_;
   std::vector<int32_t> weight_sums_;
 };

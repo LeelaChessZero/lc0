@@ -106,7 +106,9 @@ class ConvLayer : public BaseLayer<use_eigen> {
             const std::vector<float>* raw_int8_weights = nullptr,
             float plane109_scale = 1.0f, bool dynamic_int8_nhwc = false,
             bool convert_output_to_nchw = false, bool input_is_nhwc = false,
-            bool use_avx512_fp32 = false);
+            bool use_avx512_fp32 = false,
+            Int8Kernel int8_kernel = Int8Kernel::kVnniAvx512,
+            bool use_avx2_fp32 = false);
 
   void Eval(size_t batch_size, float* output, const float* input,
             const float* input2,
@@ -121,6 +123,7 @@ class ConvLayer : public BaseLayer<use_eigen> {
   const float plane109_scale_;
   const bool convert_output_to_nchw_;
   const bool input_is_nhwc_;
+  const bool use_avx512_fp32_;
   std::vector<float> nhwc_1x1_w_t_;
   std::vector<int8_t> int8_w_storage_;
   std::vector<float> int8_s_storage_;
@@ -161,7 +164,7 @@ class DenseLayer : public BaseLayer<use_eigen> {
   DenseLayer(const std::vector<float>& weights,
              const std::vector<float>& biases, size_t input_size,
              ActivationFunction activation, bool use_avx512_fp32 = false,
-             size_t nhwc_reorder_channels = 0);
+             size_t nhwc_reorder_channels = 0, bool use_avx2_fp32 = false);
 
   void Eval(size_t batch_size, float* output, const float* input,
             const float* input2,
@@ -172,6 +175,7 @@ class DenseLayer : public BaseLayer<use_eigen> {
   const std::vector<float>& biases_;
   const size_t input_size_;
   const ActivationFunction activation_;
+  const bool use_avx512_fp32_;
   std::vector<float> weights_t_;
 };
 
@@ -181,7 +185,8 @@ class EmbeddingLayer : public BaseLayer<use_eigen> {
  public:
   EmbeddingLayer(const std::vector<float>& weights,
                  const std::vector<float>& biases, size_t input_channels,
-                 ActivationFunction activation, bool use_avx512_fp32 = false);
+                 ActivationFunction activation, bool use_avx512_fp32 = false,
+                 bool use_avx2_fp32 = false);
 
   void Eval(size_t batch_size, float* output, const float* input,
             const float* input2,
@@ -192,6 +197,7 @@ class EmbeddingLayer : public BaseLayer<use_eigen> {
   const std::vector<float>& biases_;
   const size_t input_channels_;
   const ActivationFunction activation_;
+  const bool use_avx512_fp32_;
   std::vector<float> weights_t_;
 };
 
@@ -257,6 +263,9 @@ class EncoderBlock {
   const ActivationFunction ffn_activation_;
   const float alpha_;
   const float default_epsilon_;
+  const Int8Kernel int8_kernel_;
+  const bool use_avx512_simd_;
+  const bool use_avx2_simd_;
   std::optional<Int8Weights> q_int8_;
   std::optional<Int8Weights> k_int8_;
   std::optional<Int8Weights> v_int8_;
@@ -297,6 +306,9 @@ class AttentionBody : public BaseLayer<use_eigen> {
   const ActivationFunction default_activation_;
   const ActivationFunction ffn_activation_;
   const float alpha_;
+  const Int8Kernel int8_kernel_;
+  const bool use_avx512_simd_;
+  const bool use_avx2_simd_;
   std::optional<DynamicInt8Weights> ip_emb_ffn_d1_int8_;
   std::optional<DynamicInt8Weights> ip_emb_ffn_d2_int8_;
   std::optional<DynamicInt8Weights> smolgen_global_int8_;
@@ -331,6 +343,8 @@ class AttentionPolicyHead : public BaseLayer<use_eigen> {
   const bool attention_body_;
   const bool input_is_nhwc_;
   const ActivationFunction default_activation_;
+  const bool use_avx512_simd_;
+  const bool use_avx2_simd_;
   std::optional<DynamicInt8Weights> ip_pol_int8_;
   std::optional<DynamicInt8Weights> ip2_pol_int8_;
   std::optional<DynamicInt8Weights> ip3_pol_int8_;
@@ -346,7 +360,7 @@ class ValueHead : public BaseLayer<use_eigen> {
   ValueHead(const MultiHeadWeights::ValueHead& weights, size_t input_channels,
             bool attention_body, bool wdl,
             ActivationFunction default_activation, bool input_is_nhwc = false,
-            bool use_avx512_fp32 = false);
+            bool use_avx512_fp32 = false, bool use_avx2_fp32 = false);
 
   void Eval(size_t batch_size, float* output, const float* input,
             const float* input2,
@@ -358,7 +372,8 @@ class ValueHead : public BaseLayer<use_eigen> {
   const bool attention_body_;
   const bool wdl_;
   const ActivationFunction default_activation_;
-  const bool nhwc_avx512_;
+  const bool use_avx512_fp32_;
+  const bool nhwc_simd_;
   std::vector<float> conv_w_t_;
   std::vector<float> fc1_w_t_;
 };

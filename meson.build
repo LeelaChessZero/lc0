@@ -399,9 +399,11 @@ if get_option('build_backends')
       if cc.get_id() == 'msvc'
         avx512_vnni_args = ['/arch:AVX512']
         avx_vnni_args = ['/arch:AVX2']
+        avx2_int8_args = ['/arch:AVX2']
       else
         avx512_vnni_args = ['-mavx512f', '-mavx512dq', '-mavx512bw', '-mavx512vl', '-mavx512vnni']
         avx_vnni_args = ['-mavx2', '-mfma', '-mavxvnni']
+        avx2_int8_args = ['-mavx2', '-mfma']
       endif
       if cc.compiles('''#include <immintrin.h>
 __m512i f(__m512i a, __m512i b, __m512i c) { return _mm512_dpbusd_epi32(a, b, c); }''',
@@ -414,6 +416,12 @@ __m256i f(__m256i a, __m256i b, __m256i c) { return _mm256_dpbusd_avx_epi32(a, b
                      args: avx_vnni_args, name: 'AVX-VNNI intrinsics')
         add_project_arguments('-DLC0_HAS_AVX_VNNI', language : 'cpp')
         blas_vnni_avx_file = 'src/neural/backends/blas/int8/int8_vnni_avx.cc'
+      endif
+      if cc.compiles('''#include <immintrin.h>
+__m256i f(__m256i a, __m256i b) { return _mm256_madd_epi16(_mm256_maddubs_epi16(a, b), b); }''',
+                     args: avx2_int8_args, name: 'AVX2 integer intrinsics')
+        add_project_arguments('-DLC0_HAS_AVX2_INT8', language : 'cpp')
+        blas_avx2_int8_file = 'src/neural/backends/blas/int8/int8_avx2.cc'
       endif
     endif
 
@@ -1129,6 +1137,15 @@ if is_variable('blas_vnni_avx_file')
       include_directories: includes,
       install: false, build_by_default: false)
   blas_vnni_objects += blas_vnni_avx_lib.extract_objects(blas_vnni_avx_file)
+endif
+
+if is_variable('blas_avx2_int8_file')
+  blas_avx2_int8_lib = static_library(
+      'blas_avx2_int8', [blas_avx2_int8_file],
+      cpp_args: avx2_int8_args,
+      include_directories: includes,
+      install: false, build_by_default: false)
+  blas_vnni_objects += blas_avx2_int8_lib.extract_objects(blas_avx2_int8_file)
 endif
 
 backend_objects += blas_vnni_objects

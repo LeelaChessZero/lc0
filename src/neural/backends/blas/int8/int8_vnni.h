@@ -44,6 +44,7 @@ enum class Int8Kernel {
   kAuto,
   kVnniAvx512,
   kVnniAvx,
+  kAvx2,
   kMkl,
 };
 
@@ -51,11 +52,14 @@ enum class Int8Kernel {
 struct CpuVnniCaps {
   bool avx512_vnni = false;
   bool avx_vnni = false;
+  bool avx2 = false;  // AVX2 and FMA.
 };
 
 // Runtime x86-64 ISA detection (CPUID + XGETBV). Safe on all architectures.
 bool CpuSupportsAvx512Vnni();
 bool CpuSupportsAvxVnni();
+// AVX2 + FMA without VNNI: the exact int16 vpmaddwd kernel in int8_avx2.cc.
+bool CpuSupportsAvx2();
 
 // True if the host CPU has AVX-512 VNNI or AVX-VNNI hardware support,
 // regardless of which kernels were compiled into this binary.
@@ -67,11 +71,12 @@ bool IsVnniAvailable();
 // Pure helpers used by host detection and unit tests.
 bool IsInt8SupportedForCaps(const CpuVnniCaps& cpu_caps,
                             bool compiled_avx512_vnni, bool compiled_avx_vnni,
-                            bool allow_mkl);
+                            bool compiled_avx2, bool allow_mkl);
 Int8Kernel SelectInt8KernelForCaps(const std::string& requested,
                                    const CpuVnniCaps& cpu_caps,
                                    bool compiled_avx512_vnni,
-                                   bool compiled_avx_vnni, bool allow_mkl);
+                                   bool compiled_avx_vnni, bool compiled_avx2,
+                                   bool allow_mkl);
 
 // Resolves a user option ("auto" or "mkl") to an executable kernel, or throws
 // Exception if explicitly requested and unavailable.
@@ -245,10 +250,23 @@ void PackConv3x3Weights(const int8_t* source, size_t outputs,
                         size_t input_channels, size_t nr,
                         AlignedBuffer<int8_t>& destination);
 
+// Packs row-major int8 weights [outputs][inputs] into AVX2 int16 panel layout:
+// [ceil(outputs / nr)][ceil(inputs / 2)][nr][2], zero-padded on N and K tails.
+void PackGemmWeightsInt16(const int8_t* source, size_t outputs, size_t inputs,
+                          size_t nr, AlignedBuffer<int16_t>& destination);
+
+// Packs OIHW 3x3 int8 weights [outputs][input_channels][9] into AVX2 int16
+// layout: [ceil(outputs / nr)][9 taps][ceil(input_channels / 2)][nr][2].
+void PackConv3x3WeightsInt16(const int8_t* source, size_t outputs,
+                             size_t input_channels, size_t nr,
+                             AlignedBuffer<int16_t>& destination);
+
 // Per-thread owned scratch buffers for direct 9-tap NHWC convolutions.
 struct Conv3x3ThreadScratch {
   AlignedBuffer<uint8_t> pad1;        // 10 * 10 * padded_channels
   AlignedBuffer<uint8_t> pad2;        // 10 * 10 * padded_channels
+  AlignedBuffer<int16_t> pad1_i16;    // 10 * 10 * padded_channels_i16
+  AlignedBuffer<int16_t> pad2_i16;    // 10 * 10 * padded_channels_i16
   AlignedBuffer<float> conv2_output;  // 64 * channels
   AlignedBuffer<float> avg_pool;      // channels
   AlignedBuffer<float> se_fc1;        // se_fc_outputs

@@ -178,7 +178,7 @@ Then select the backend at runtime with `--backend=hip` (or `hip-fp16` for the h
 
 Lc0 can also run on CPU, using matrix multiplication functions from a BLAS library or Eigen. By default OpenBLAS is used if available as it seems to offer good performance on a wide range of processors. If your system doesn't offer an OpenBLAS package (e.g. `libopenblas-dev`), or you have a recent processor you can get DNNL from [here](<https://github.com/uxlfoundation/oneDNN/releases/v2.2>). To use DNNL you have to pass `-Ddnnl=true` to the build and specify the directory where it was installed using the `-Ddnnl_dir=` option. For macs, the Accelerate library will be used. Building without any BLAS library (Eigen) also runs INT8 on CPUs with VNNI.
 
-If the "Intel Implicit SPMD Program Compiler" (`ispc`) is [installed](<https://ispc.github.io/downloads.html>), some performance critical functions will use vectorized code for faster execution. On x86-64, the AVX-512 VNNI and AVX-VNNI INT8 kernels are compiled automatically when the compiler supports them and are selected at run time with no extra build option required. Pass `-Dnative_arch=false -Dispc_native_only=false` when building binaries meant for other machines.
+If the "Intel Implicit SPMD Program Compiler" (`ispc`) is [installed](<https://ispc.github.io/downloads.html>), some performance critical functions will use vectorized code for faster execution. On x86-64, the AVX-512 VNNI, AVX-VNNI and AVX2 INT8 kernels are compiled automatically when the compiler supports them and are selected at run time with no extra build option required. Pass `-Dnative_arch=false -Dispc_native_only=false` when building binaries meant for other machines.
 
 To build with Intel MKL, pass `-Dmkl=true` (and `-Dmkl_include` and `-Dmkl_libdirs` on Windows). MKL adds an INT8 fallback for CPUs with VNNI when compiled VNNI kernels are not present. On Windows, copy the MKL runtime DLLs and `libiomp5md.dll` next to `lc0.exe` to run without oneAPI on `PATH`.
 
@@ -200,7 +200,7 @@ ninja -C build-blas
 
 ### INT8 networks
 
-Networks with INT8-encoded weights (lc0 0.34.0 or later) load on every backend: the weights are converted to FP32 when the network is loaded. The `blas-auto` backend runs them in INT8 on CPUs with AVX-512 VNNI or AVX-VNNI, and in FP32 otherwise.
+Networks with INT8-encoded weights (lc0 0.34.0 or later) load on every backend: the weights are converted to FP32 when the network is loaded. The `blas-auto` backend runs them in INT8 on CPUs with AVX-512 VNNI, AVX-VNNI or AVX2, and in FP32 otherwise.
 
 Use `--backend=blas` (or `--backend-opts=int8=false` on `blas-auto`) to force FP32, `--backend=blas-int8` to request INT8 explicitly (with matching `eigen-auto`, `eigen`, and `eigen-int8` backends), and `--backend-opts=int8_kernel=auto|mkl` to override kernel selection.
 

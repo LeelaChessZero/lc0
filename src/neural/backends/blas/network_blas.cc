@@ -457,9 +457,9 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   const size_t int8_layers = CountInt8Layers(weights_, policy_weights);
 
   // Enable W8A8 INT8 only when precision is kInt8, INT8 isn't opted out
-  // (--backend-opts=int8=false forces FP32), and either a compiled VNNI kernel
-  // or VNNI hardware + MKL INT8 is available; otherwise fall back cleanly to
-  // dequantized FP32.
+  // (--backend-opts=int8=false forces FP32), and either a compiled VNNI or
+  // AVX2 kernel or VNNI hardware + MKL INT8 is available; otherwise fall back
+  // cleanly to dequantized FP32.
   const bool int8_opt = options.GetOrDefault<bool>("int8", true);
   const BlasPrecision effective_precision =
       int8_opt ? precision : BlasPrecision::kFp32;
@@ -485,13 +485,12 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     } else if (!IsInt8SupportedOnHost(allow_mkl)) {
       if (!CpuHasVnni()) {
         CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
-             << " requested, but this CPU lacks VNNI (AVX-512 VNNI or "
-                "AVX-VNNI) and MKL INT8 saturates without VNNI; falling back "
-                "to FP32.";
+             << " requested, but this CPU or build has no AVX2 INT8 kernel, "
+                "and MKL INT8 saturates without VNNI; falling back to FP32.";
       } else {
         CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
-             << " requested, but no VNNI or MKL INT8 kernel is available in "
-                "this build; falling back to FP32.";
+             << " requested, but no VNNI, AVX2 or MKL INT8 kernel is "
+                "available in this build; falling back to FP32.";
       }
     } else if (int8_layers == 0) {
       CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
@@ -504,18 +503,34 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   }
   const bool net_uses_int8 = use_int8 && int8_layers > 0;
 
-  const bool vnni_kernel = (int8_kernel_ == Int8Kernel::kVnniAvx512 ||
-                            int8_kernel_ == Int8Kernel::kVnniAvx);
-  if (net_uses_int8 && vnni_kernel && threads_ > 1) {
+  const bool custom_kernel = (int8_kernel_ == Int8Kernel::kVnniAvx512 ||
+                              int8_kernel_ == Int8Kernel::kVnniAvx ||
+                              int8_kernel_ == Int8Kernel::kAvx2);
+  if (net_uses_int8 && custom_kernel && threads_ > 1) {
     int8_pool_ = std::make_unique<Int8ThreadPool>(threads_);
   }
+
+  const bool simd_avx512 =
+#ifdef LC0_HAS_AVX512_VNNI
+      !use_eigen && CpuSupportsAvx512Vnni() &&
+      (!net_uses_int8 || int8_kernel_ != Int8Kernel::kAvx2);
+#else
+      false;
+#endif
+  const bool simd_avx2 =
+#ifdef LC0_HAS_AVX2_INT8
+      !use_eigen && !simd_avx512 && CpuSupportsAvx2();
+#else
+      false;
+#endif
+  const bool use_simd_fp32 = simd_avx512 || simd_avx2;
 
   // 1. Transform the 3x3 convolution filters for Winograd, in place.
   const size_t channels = weights_.input.biases.size();
   residual_channels_ = channels;
   num_residual_blocks_ = weights_.residual.size();
   if (num_residual_blocks_ > 0) {
-    bool all_res_int8 = use_int8 && vnni_kernel;
+    bool all_res_int8 = use_int8 && custom_kernel;
     for (const auto& residual : weights_.residual) {
       if (!residual.conv1.has_int8 || !residual.conv2.has_int8) {
         all_res_int8 = false;
@@ -523,11 +538,10 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
       }
     }
     use_nhwc_residual_tower_ = all_res_int8;
-#ifdef LC0_HAS_AVX512_VNNI
-    use_int8_input_conv_ = use_nhwc_residual_tower_ &&
-                           int8_kernel_ == Int8Kernel::kVnniAvx512 &&
-                           CpuSupportsAvx512Vnni();
-#endif
+    use_int8_input_conv_ =
+        use_nhwc_residual_tower_ &&
+        ((int8_kernel_ == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+         (int8_kernel_ == Int8Kernel::kAvx2 && CpuSupportsAvx2()));
 
     if (!use_int8_input_conv_) {
       weights_.input.weights = WinogradFilterTransformF(weights_.input.weights,
@@ -547,11 +561,10 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     max_convolution_output_channels_ = channels;
   }
   if (conv_policy_) {
-#ifdef LC0_HAS_AVX512_VNNI
-    use_int8_conv_policy_ = use_nhwc_residual_tower_ && !attn_body_ &&
-                            int8_kernel_ == Int8Kernel::kVnniAvx512 &&
-                            CpuSupportsAvx512Vnni();
-#endif
+    use_int8_conv_policy_ =
+        use_nhwc_residual_tower_ && !attn_body_ &&
+        ((int8_kernel_ == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) ||
+         (int8_kernel_ == Int8Kernel::kAvx2 && CpuSupportsAvx2()));
     const size_t policy_channels = policy_weights.policy.biases.size();
     if (!use_int8_conv_policy_) {
       policy_weights.policy1.weights = WinogradFilterTransformF(
@@ -563,16 +576,10 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
         std::max(max_convolution_output_channels_, policy_channels);
   }
 
-  const bool use_avx512_fp32 =
-#ifdef LC0_HAS_AVX512_VNNI
-      !use_eigen && CpuSupportsAvx512Vnni();
-#else
-      false;
-#endif
   const bool policy_supports_nhwc =
-      attn_policy_ || (conv_policy_ ? use_int8_conv_policy_ : use_avx512_fp32);
-  nhwc_all_heads_ = use_avx512_fp32 && use_nhwc_residual_tower_ &&
-                    !attn_body_ && policy_supports_nhwc;
+      attn_policy_ || (conv_policy_ ? use_int8_conv_policy_ : use_simd_fp32);
+  nhwc_all_heads_ = use_simd_fp32 && use_nhwc_residual_tower_ && !attn_body_ &&
+                    policy_supports_nhwc;
 
   // 2. Build the network.
   if (num_residual_blocks_ > 0) {
@@ -581,7 +588,10 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
           nf.input() >= NF::INPUT_112_WITH_CANONICALIZATION_HECTOPLIES;
       AddLayer(std::make_unique<ConvLayer<use_eigen>>(
           weights_.input, kInputPlanes, 3, default_activation,
-          &weights_.input.weights, hectoplies ? 1.0f : 0.01f));
+          &weights_.input.weights, hectoplies ? 1.0f : 0.01f,
+          /*dynamic_int8_nhwc=*/false, /*convert_output_to_nchw=*/false,
+          /*input_is_nhwc=*/false, /*use_avx512_fp32=*/simd_avx512,
+          int8_kernel_, /*use_avx2_fp32=*/simd_avx2));
     } else {
       AddLayer(std::make_unique<ConvLayer<use_eigen>>(
           weights_.input, kInputPlanes, 3, default_activation));
@@ -616,11 +626,15 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
       AddLayer(std::make_unique<ConvLayer<use_eigen>>(
           policy_weights.policy1, channels, 3, default_activation,
           &policy_weights.policy1.weights, 1.0f, /*dynamic_int8_nhwc=*/true,
-          /*convert_output_to_nchw=*/false));
+          /*convert_output_to_nchw=*/false, /*input_is_nhwc=*/false,
+          /*use_avx512_fp32=*/simd_avx512, int8_kernel_,
+          /*use_avx2_fp32=*/simd_avx2));
       const auto* policy_conv = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
           policy_weights.policy, channels, 3, ACTIVATION_NONE,
           &policy_weights.policy.weights, 1.0f, /*dynamic_int8_nhwc=*/true,
-          /*convert_output_to_nchw=*/true));
+          /*convert_output_to_nchw=*/true, /*input_is_nhwc=*/false,
+          /*use_avx512_fp32=*/simd_avx512, int8_kernel_,
+          /*use_avx2_fp32=*/simd_avx2));
       constexpr size_t kPolicyUsedPlanes = 73;
       AddLayer(std::make_unique<PolicyMapLayer<use_eigen>>(
           kConvPolicyMap, kPolicyUsedPlanes * kSquares,
@@ -642,20 +656,22 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     const auto* policy_conv = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
         policy_weights.policy, channels, 1, default_activation, nullptr, 1.0f,
         false, false, /*input_is_nhwc=*/nhwc_all_heads_,
-        /*use_avx512_fp32=*/use_avx512_fp32));
+        /*use_avx512_fp32=*/simd_avx512, int8_kernel_,
+        /*use_avx2_fp32=*/simd_avx2));
     AddLayer(std::make_unique<DenseLayer<use_eigen>>(
         policy_weights.ip_pol_w, policy_weights.ip_pol_b,
         policy_conv->GetOutputSize(), ACTIVATION_NONE,
-        /*use_avx512_fp32=*/use_avx512_fp32,
+        /*use_avx512_fp32=*/simd_avx512,
         /*nhwc_reorder_channels=*/
-        nhwc_all_heads_ ? policy_weights.policy.biases.size() : 0));
+        nhwc_all_heads_ ? policy_weights.policy.biases.size() : 0,
+        /*use_avx2_fp32=*/simd_avx2));
   }
 
   // Value head.
   AddLayer(std::make_unique<ValueHead<use_eigen>>(
       weights_.value_heads.at(value_head), body_channels, attn_body_, wdl_,
       default_activation, /*input_is_nhwc=*/nhwc_all_heads_,
-      /*use_avx512_fp32=*/use_avx512_fp32));
+      /*use_avx512_fp32=*/simd_avx512, /*use_avx2_fp32=*/simd_avx2));
 
   // Moves left head.
   if (moves_left_) {
@@ -663,25 +679,28 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     if (attn_body_) {
       moves_left_input = AddLayer(std::make_unique<EmbeddingLayer<use_eigen>>(
           weights_.ip_mov_w, weights_.ip_mov_b, body_channels,
-          default_activation, use_avx512_fp32));
+          default_activation, simd_avx512, simd_avx2));
     } else {
       moves_left_input = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
           weights_.moves_left, channels, 1, default_activation, nullptr, 1.0f,
           false, false, /*input_is_nhwc=*/nhwc_all_heads_,
-          /*use_avx512_fp32=*/use_avx512_fp32));
+          /*use_avx512_fp32=*/simd_avx512, int8_kernel_,
+          /*use_avx2_fp32=*/simd_avx2));
     }
     const auto* moves_left_hidden =
         AddLayer(std::make_unique<DenseLayer<use_eigen>>(
             weights_.ip1_mov_w, weights_.ip1_mov_b,
             moves_left_input->GetOutputSize(), default_activation,
-            /*use_avx512_fp32=*/use_avx512_fp32,
+            /*use_avx512_fp32=*/simd_avx512,
             /*nhwc_reorder_channels=*/
             (!attn_body_ && nhwc_all_heads_) ? weights_.moves_left.biases.size()
-                                             : 0));
+                                             : 0,
+            /*use_avx2_fp32=*/simd_avx2));
     AddLayer(std::make_unique<DenseLayer<use_eigen>>(
         weights_.ip2_mov_w, weights_.ip2_mov_b,
         moves_left_hidden->GetOutputSize(), ACTIVATION_RELU,
-        /*use_avx512_fp32=*/use_avx512_fp32, /*nhwc_reorder_channels=*/0));
+        /*use_avx512_fp32=*/simd_avx512, /*nhwc_reorder_channels=*/0,
+        /*use_avx2_fp32=*/simd_avx2));
   }
 
   // 3. Size the three tensors: the planes and every layer's output must fit.
@@ -841,11 +860,11 @@ std::unique_ptr<Network> MakeBlasNetworkAuto(
     CERR << "Switched to [" << base << "] (int8=false)...";
   } else if (has_int8 && !int8_supported) {
     if (!CpuHasVnni()) {
-      CERR << "No VNNI support on this CPU (MKL INT8 saturates without VNNI); "
-              "falling back to ["
+      CERR << "No AVX2 INT8 kernel for this CPU or build (MKL INT8 saturates "
+              "without VNNI); falling back to ["
            << base << "]...";
     } else {
-      CERR << "No VNNI" << (use_eigen ? "" : " or MKL INT8")
+      CERR << "No VNNI, AVX2" << (use_eigen ? "" : " or MKL INT8")
            << " kernel available; falling back to [" << base << "]...";
     }
   } else {

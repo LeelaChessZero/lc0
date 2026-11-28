@@ -53,6 +53,8 @@ struct ResidualSeParams {
 struct Conv3x3ScratchView {
   uint8_t* pad1 = nullptr;        // 10 * 10 * padded_channels
   uint8_t* pad2 = nullptr;        // 10 * 10 * padded_channels
+  int16_t* pad1_i16 = nullptr;    // 10 * 10 * padded_channels_i16
+  int16_t* pad2_i16 = nullptr;    // 10 * 10 * padded_channels_i16
   float* conv2_output = nullptr;  // 64 * channels
   float* avg_pool = nullptr;      // channels
   float* se_fc1 = nullptr;        // se_fc_outputs
@@ -211,6 +213,106 @@ void Conv3x3NhwcBoardAvx(size_t input_channels, size_t output_channels,
                          const int32_t* zero_point_corrections,
                          float inverse_scale, uint8_t zero_point,
                          float* output_nhwc, const Conv3x3ScratchView& scratch);
+#endif
+
+#ifdef LC0_HAS_AVX2_INT8
+void QuantizeToUint8Avx2(size_t count, const float* input, float inverse_scale,
+                         float zero_point, uint8_t* output);
+
+void QuantizeToInt16Avx2(size_t count, const float* input, float inverse_scale,
+                         float zero_point, int16_t* output);
+
+void Uint8ToInt16Avx2(size_t count, const uint8_t* input, int16_t* output);
+
+void GemmEpilogueAvx2I16(size_t row_begin, size_t row_end, size_t outputs,
+                         size_t inputs, const int16_t* quantized_input,
+                         const int16_t* packed_weights,
+                         const float* output_scales,
+                         const int32_t* zero_point_corrections,
+                         const float* biases, ActivationFunction activation,
+                         float* output);
+
+void GemmEpilogueQuantizeAvx2I16(
+    size_t row_begin, size_t row_end, size_t outputs, size_t inputs,
+    const int16_t* quantized_input, const int16_t* packed_weights,
+    const float* output_scales, const int32_t* zero_point_corrections,
+    const float* biases, ActivationFunction activation, float out_inverse_scale,
+    float out_zero_point, int16_t* quantized_output);
+
+void LayerNorm2DWithSkipAndQuantizeAvx2I16(
+    size_t rows, size_t channels, float* data, float alpha, const float* skip,
+    const float* gammas, const float* betas, float epsilon,
+    int16_t* quantized_out, float inverse_scale, float zero_point,
+    int16_t* dyn_quantized_out = nullptr, float* dyn_scales = nullptr,
+    float* dyn_mins = nullptr);
+
+void LayerNormAndDynamicQuantizeAvx2I16(size_t rows, size_t channels,
+                                        size_t quant_group_size,
+                                        const float* input, const float* gammas,
+                                        const float* betas, float epsilon,
+                                        int16_t* q_out, float* group_scales,
+                                        float* group_mins);
+
+void Softmax64Avx2(size_t rows, float* data);
+
+void QuantizeDynamicRowsAvx2I16(size_t rows, size_t inputs, const float* input,
+                                int16_t* q_out, float* row_scales,
+                                float* row_mins);
+
+void GemmDynamicEpilogueAvx2I16(
+    size_t row_begin, size_t row_end, size_t n_block_begin, size_t n_block_end,
+    size_t outputs, size_t inputs, const int16_t* quantized_input,
+    const float* row_scales, const float* row_mins,
+    const int16_t* packed_weights, const float* weight_scales,
+    const float* weight_sum_scaled, const float* biases,
+    ActivationFunction activation, float* output);
+
+void ResidualBlockBoardAvx2I16(
+    size_t channels, float* board_io, const int16_t* conv1_packed_weights,
+    const float* conv1_output_scales,
+    const int32_t* conv1_zero_point_corrections, const float* conv1_biases,
+    float conv1_inverse_scale, uint8_t conv1_zero_point,
+    const int16_t* conv2_packed_weights, const float* conv2_output_scales,
+    const int32_t* conv2_zero_point_corrections, const float* conv2_biases,
+    float conv2_inverse_scale, uint8_t conv2_zero_point,
+    ActivationFunction activation, const ResidualSeParams& se,
+    const Conv3x3ScratchView& scratch);
+
+void Conv3x3NhwcBoardAvx2I16(
+    size_t input_channels, size_t output_channels, const float* input_nhwc,
+    const int16_t* packed_weights, const float* output_scales,
+    const int32_t* zero_point_corrections, float inverse_scale,
+    uint8_t zero_point, float* output_nhwc, const Conv3x3ScratchView& scratch,
+    const float* biases = nullptr,
+    ActivationFunction activation = ACTIVATION_NONE, bool input_is_nchw = false,
+    float plane109_scale = 1.0f);
+
+void GemmFp32Avx2(size_t row_begin, size_t row_end, size_t col_begin,
+                  size_t col_end, size_t outputs, size_t inputs,
+                  const float* input, const float* weights_transposed,
+                  const float* biases, ActivationFunction activation,
+                  float* output);
+
+void NchwToNhwcAvx2(size_t batch_size, size_t channels, const float* input,
+                    float* output);
+void NhwcToNchwAvx2(size_t batch_size, size_t channels, const float* input,
+                    float* output);
+
+void PrepAttentionInputPeMapAvx2(size_t batch_size, size_t input_channels,
+                                 size_t pe_channels, const float* input_nchw,
+                                 const float* pos_encoding, float* output_nhwc);
+
+void ApplyInputGatingAvx2(size_t batch_size, size_t embedding_size,
+                          float* flow_nhwc, const float* mult_nhwc,
+                          const float* add_nhwc);
+
+void AttentionPolicyPromoAvx2(size_t policy_d_model, const float* k_board,
+                              const float* ip4_pol_w, float* logits_board);
+
+void MhaAttentionHead32Avx2(size_t d_model, float scaling, const float* q_board,
+                            const float* k_board, const float* v_board,
+                            const float* smolgen_bias, size_t head_idx,
+                            float* attn_board);
 #endif
 
 }  // namespace blas_backend

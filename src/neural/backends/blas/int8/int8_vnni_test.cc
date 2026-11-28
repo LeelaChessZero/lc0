@@ -152,6 +152,7 @@ std::vector<Int8Kernel> AvailableVnniKernels() {
   std::vector<Int8Kernel> ks;
   if (CpuSupportsAvx512Vnni()) ks.push_back(Int8Kernel::kVnniAvx512);
   if (CpuSupportsAvxVnni()) ks.push_back(Int8Kernel::kVnniAvx);
+  if (CpuSupportsAvx2()) ks.push_back(Int8Kernel::kAvx2);
   return ks;
 }
 
@@ -601,7 +602,8 @@ TEST(BlasInt8VnniTest, FusedLayerNormQuantizeAndSoftmaxAvx512) {
         }
       }
 
-      DynamicInt8Weights dyn(w.data(), outputs, inputs);
+      DynamicInt8Weights dyn(w.data(), outputs, inputs,
+                             Int8Kernel::kVnniAvx512);
       Int8Scratch scratch;
       scratch.pool = &pool;
       std::vector<float> got(rows * outputs, -999.0f);
@@ -714,7 +716,7 @@ TEST(BlasInt8VnniTest, FusedLayerNormQuantizeAndSoftmaxAvx512) {
       }
     }
 
-    DynamicConv3x3Int8 layer(w.data(), out_c, in_c);
+    DynamicConv3x3Int8 layer(w.data(), out_c, in_c, Int8Kernel::kVnniAvx512);
     Int8Scratch scratch;
     scratch.pool = &pool;
     std::vector<float> got(batch * kSquares * out_c, -999.0f);
@@ -748,8 +750,10 @@ TEST(BlasInt8VnniTest, SeluDynamicQuant192AndPreparedReuse) {
   for (auto& v : b_q) v = f_dist(rng) * 0.2f;
   for (auto& v : b_k) v = f_dist(rng) * 0.2f;
 
-  DynamicInt8Weights layer_q(w_q.data(), outputs, inputs);
-  DynamicInt8Weights layer_k(w_k.data(), outputs, inputs);
+  DynamicInt8Weights layer_q(w_q.data(), outputs, inputs,
+                             Int8Kernel::kVnniAvx512);
+  DynamicInt8Weights layer_k(w_k.data(), outputs, inputs,
+                             Int8Kernel::kVnniAvx512);
   Int8ThreadPool pool(4);
   Int8Scratch scratch;
   scratch.pool = &pool;
@@ -1209,41 +1213,65 @@ TEST(BlasInt8VnniTest, NonVnniFallbackAndKernelSelection) {
   const CpuVnniCaps avx_vnni_only{false, true};
 
   // Without hardware VNNI, MKL alone must NOT enable INT8 (it saturates).
-  EXPECT_FALSE(IsInt8SupportedForCaps(no_vnni, true, true, true));
-  EXPECT_FALSE(IsInt8SupportedForCaps(no_vnni, false, false, true));
-  EXPECT_FALSE(IsInt8SupportedForCaps(no_vnni, false, false, false));
+  EXPECT_FALSE(IsInt8SupportedForCaps(no_vnni, true, true, false, true));
+  EXPECT_FALSE(IsInt8SupportedForCaps(no_vnni, false, false, false, true));
+  EXPECT_FALSE(IsInt8SupportedForCaps(no_vnni, false, false, false, false));
 
   // VNNI CPUs without compiled VNNI kernels can still use MKL INT8 if allowed.
-  EXPECT_TRUE(IsInt8SupportedForCaps(avx512_only, false, false, true));
-  EXPECT_TRUE(IsInt8SupportedForCaps(avx_vnni_only, false, false, true));
-  EXPECT_FALSE(IsInt8SupportedForCaps(avx512_only, false, false, false));
-  EXPECT_FALSE(IsInt8SupportedForCaps(avx_vnni_only, false, false, false));
+  EXPECT_TRUE(IsInt8SupportedForCaps(avx512_only, false, false, false, true));
+  EXPECT_TRUE(IsInt8SupportedForCaps(avx_vnni_only, false, false, false, true));
+  EXPECT_FALSE(IsInt8SupportedForCaps(avx512_only, false, false, false, false));
+  EXPECT_FALSE(
+      IsInt8SupportedForCaps(avx_vnni_only, false, false, false, false));
 
-  EXPECT_EQ(SelectInt8KernelForCaps("auto", avx512_only, true, true, true),
-            Int8Kernel::kVnniAvx512);
-  EXPECT_EQ(SelectInt8KernelForCaps("auto", avx_vnni_only, true, true, true),
-            Int8Kernel::kVnniAvx);
-  EXPECT_EQ(SelectInt8KernelForCaps("auto", avx512_only, false, false, true),
-            Int8Kernel::kMkl);
-  EXPECT_EQ(SelectInt8KernelForCaps("mkl", avx_vnni_only, false, false, true),
-            Int8Kernel::kMkl);
+  EXPECT_EQ(
+      SelectInt8KernelForCaps("auto", avx512_only, true, true, false, true),
+      Int8Kernel::kVnniAvx512);
+  EXPECT_EQ(
+      SelectInt8KernelForCaps("auto", avx_vnni_only, true, true, false, true),
+      Int8Kernel::kVnniAvx);
+  EXPECT_EQ(
+      SelectInt8KernelForCaps("auto", avx512_only, false, false, false, true),
+      Int8Kernel::kMkl);
+  EXPECT_EQ(
+      SelectInt8KernelForCaps("mkl", avx_vnni_only, false, false, false, true),
+      Int8Kernel::kMkl);
 
-  EXPECT_THROW(SelectInt8KernelForCaps("auto", no_vnni, true, true, true),
-               Exception);
-  EXPECT_THROW(SelectInt8KernelForCaps("mkl", avx512_only, true, true, false),
-               Exception);
-  EXPECT_THROW(SelectInt8KernelForCaps("vnni", avx512_only, true, true, true),
-               Exception);
-  EXPECT_THROW(SelectInt8KernelForCaps("avx512", avx512_only, true, true, true),
-               Exception);
-  EXPECT_THROW(SelectInt8KernelForCaps("avx", avx_vnni_only, true, true, true),
-               Exception);
-  EXPECT_THROW(SelectInt8KernelForCaps("bogus", avx512_only, true, true, true),
-               Exception);
+  EXPECT_THROW(
+      SelectInt8KernelForCaps("auto", no_vnni, true, true, false, true),
+      Exception);
+  EXPECT_THROW(
+      SelectInt8KernelForCaps("mkl", avx512_only, true, true, false, false),
+      Exception);
+  EXPECT_THROW(
+      SelectInt8KernelForCaps("vnni", avx512_only, true, true, false, true),
+      Exception);
+  EXPECT_THROW(
+      SelectInt8KernelForCaps("avx512", avx512_only, true, true, false, true),
+      Exception);
+  EXPECT_THROW(
+      SelectInt8KernelForCaps("avx", avx_vnni_only, true, true, false, true),
+      Exception);
+  EXPECT_THROW(
+      SelectInt8KernelForCaps("bogus", avx512_only, true, true, false, true),
+      Exception);
+
+  // AVX2 without VNNI runs the int16 kernel, never MKL.
+  const CpuVnniCaps avx2_only{false, false, true};
+  EXPECT_TRUE(IsInt8SupportedForCaps(avx2_only, true, true, true, true));
+  EXPECT_FALSE(IsInt8SupportedForCaps(avx2_only, true, true, false, true));
+  EXPECT_EQ(SelectInt8KernelForCaps("auto", avx2_only, true, true, true, true),
+            Int8Kernel::kAvx2);
+  EXPECT_THROW(
+      SelectInt8KernelForCaps("mkl", avx2_only, true, true, true, true),
+      Exception);
+  EXPECT_THROW(
+      SelectInt8KernelForCaps("avx2", avx2_only, true, true, true, true),
+      Exception);
 
   bool threw_saturation = false;
   try {
-    SelectInt8KernelForCaps("mkl", no_vnni, true, true, true);
+    SelectInt8KernelForCaps("mkl", no_vnni, true, true, false, true);
   } catch (const Exception& e) {
     const std::string msg(e.what());
     threw_saturation = msg.find("saturates") != std::string::npos &&
@@ -1251,6 +1279,474 @@ TEST(BlasInt8VnniTest, NonVnniFallbackAndKernelSelection) {
   }
   EXPECT_TRUE(threw_saturation);
 }
+
+#ifdef LC0_HAS_AVX2_INT8
+TEST(BlasInt8VnniTest, Avx2I16QuantizeAndGemmQuantizeParity) {
+  if (!CpuSupportsAvx2()) GTEST_SKIP();
+  std::mt19937 rng(314159);
+  std::uniform_real_distribution<float> f_dist(-2.0f, 2.0f);
+  std::uniform_int_distribution<int> w_dist(-127, 127);
+
+  // 1. QuantizeToInt16Avx2 & Uint8ToInt16Avx2 across odd/unaligned sizes.
+  for (size_t count : {size_t{7}, size_t{15}, size_t{256}, size_t{1019}}) {
+    std::vector<float> x(count);
+    for (auto& v : x) v = f_dist(rng);
+    const float inv_s = 37.0f;
+    const float zp = 128.0f;
+    std::vector<uint8_t> u8(count);
+    std::vector<int16_t> i16(count, -1), i16_from_u8(count, -1);
+    QuantizeToUint8Avx2(count, x.data(), inv_s, zp, u8.data());
+    QuantizeToInt16Avx2(count, x.data(), inv_s, zp, i16.data());
+    Uint8ToInt16Avx2(count, u8.data(), i16_from_u8.data());
+    for (size_t i = 0; i < count; ++i) {
+      EXPECT_EQ(i16[i], static_cast<int16_t>(u8[i])) << "idx=" << i;
+      EXPECT_EQ(i16_from_u8[i], static_cast<int16_t>(u8[i])) << "idx=" << i;
+    }
+  }
+
+  // 2. ForwardQuantizedI16 across odd M/N/K and activations (exact match to
+  // Forward + QuantizeToInt16Avx2).
+  Int8ThreadPool pool(4);
+  for (auto [rows, outputs, inputs] :
+       std::vector<std::tuple<size_t, size_t, size_t>>{
+           {1, 1, 1}, {13, 17, 7}, {67, 100, 256}, {64, 256, 255}}) {
+    for (ActivationFunction act :
+         {ACTIVATION_RELU_2, ACTIVATION_MISH, ACTIVATION_SELU}) {
+      std::vector<int8_t> w(outputs * inputs);
+      for (auto& v : w) v = static_cast<int8_t>(w_dist(rng));
+      std::vector<float> scales(outputs), bias(outputs);
+      for (auto& v : scales) v = 0.002f + std::abs(f_dist(rng)) * 0.004f;
+      for (auto& v : bias) v = f_dist(rng) * 0.2f;
+      std::vector<float> x(rows * inputs);
+      for (auto& v : x) v = f_dist(rng);
+
+      Int8Weights layer(w, scales, 0.02f, 128, Int8Kernel::kAvx2);
+      Int8Scratch scratch;
+      scratch.pool = &pool;
+      std::vector<float> fp_out(rows * outputs);
+      layer.Forward(rows, x.data(), bias.data(), act, fp_out.data(), scratch);
+
+      const float out_inv_scale = 18.0f;
+      const uint8_t out_zp = 12;
+      std::vector<int16_t> ref_q(rows * outputs);
+      QuantizeToInt16Avx2(fp_out.size(), fp_out.data(), out_inv_scale,
+                          static_cast<float>(out_zp), ref_q.data());
+
+      std::vector<int16_t> in_q(rows * inputs);
+      layer.QuantizeInputI16(x.size(), x.data(), in_q.data(), &pool);
+      std::vector<int16_t> got_q(rows * outputs, 0x1234);
+      layer.ForwardQuantizedI16(rows, in_q.data(), bias.data(), act,
+                                out_inv_scale, out_zp, got_q.data(), scratch);
+      EXPECT_EQ(got_q, ref_q);
+    }
+  }
+}
+
+TEST(BlasInt8VnniTest, Avx2DynamicGemmAndConv3Parity) {
+  if (!CpuSupportsAvx2()) GTEST_SKIP();
+  std::mt19937 rng(271828);
+  std::uniform_real_distribution<float> f_dist(-2.0f, 2.0f);
+  Int8ThreadPool pool(4);
+
+  // 1. DynamicInt8Weights (kAvx2) across row/N shapes + SELU/SWISH.
+  for (auto [rows, inputs, outputs] :
+       std::vector<std::tuple<size_t, size_t, size_t>>{
+           {16, 256, 2048}, {16, 2048, 256}, {128, 192, 192}, {17, 191, 99}}) {
+    std::vector<float> w(outputs * inputs), b(outputs), x(rows * inputs);
+    for (auto& v : w) v = f_dist(rng) * 0.25f;
+    for (auto& v : b) v = f_dist(rng) * 0.1f;
+    for (auto& v : x) v = f_dist(rng);
+
+    std::vector<float> ref(rows * outputs, 0.0f);
+    for (size_t r = 0; r < rows; ++r) {
+      for (size_t o = 0; o < outputs; ++o) {
+        float acc = b[o];
+        for (size_t k = 0; k < inputs; ++k) {
+          acc += x[r * inputs + k] * w[o * inputs + k];
+        }
+        ref[r * outputs + o] = Activate(acc, ACTIVATION_SWISH);
+      }
+    }
+
+    DynamicInt8Weights dyn(w.data(), outputs, inputs, Int8Kernel::kAvx2);
+    Int8Scratch scratch;
+    scratch.pool = &pool;
+    std::vector<float> got(rows * outputs, -999.0f);
+    dyn.Forward(rows, x.data(), b.data(), ACTIVATION_SWISH, got.data(),
+                scratch);
+
+    double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+      sum_sq_err += d * d;
+      sum_sq_ref += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    EXPECT_LT(std::sqrt(sum_sq_err / (sum_sq_ref + 1e-12)), 0.02);
+  }
+
+  // 2. DynamicConv3x3Int8 (kAvx2).
+  {
+    const size_t batch = 3, in_c = 128, out_c = 80;
+    std::vector<float> w(out_c * in_c * 9), bias(out_c);
+    for (auto& v : w) v = f_dist(rng) * 0.1f;
+    for (auto& v : bias) v = f_dist(rng) * 0.2f;
+    std::vector<float> x_nhwc(batch * kSquares * in_c);
+    for (auto& v : x_nhwc) v = std::max(0.0f, f_dist(rng));
+
+    std::vector<float> ref(batch * kSquares * out_c, 0.0f);
+    for (size_t b = 0; b < batch; ++b) {
+      const float* in_b = x_nhwc.data() + b * kSquares * in_c;
+      float* out_b = ref.data() + b * kSquares * out_c;
+      for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+          for (size_t o = 0; o < out_c; ++o) {
+            float acc = bias[o];
+            for (size_t c = 0; c < in_c; ++c) {
+              for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                  int sy = y + dy, sx = x + dx;
+                  if (sy >= 0 && sy < 8 && sx >= 0 && sx < 8) {
+                    int tap = (dy + 1) * 3 + (dx + 1);
+                    acc += in_b[(sy * 8 + sx) * in_c + c] *
+                           w[(o * in_c + c) * 9 + tap];
+                  }
+                }
+              }
+            }
+            out_b[(y * 8 + x) * out_c + o] = acc;
+          }
+        }
+      }
+    }
+
+    DynamicConv3x3Int8 layer(w.data(), out_c, in_c, Int8Kernel::kAvx2);
+    Int8Scratch scratch;
+    scratch.pool = &pool;
+    std::vector<float> got(batch * kSquares * out_c, -999.0f);
+    layer.ForwardNhwc(batch, x_nhwc.data(), bias.data(), ACTIVATION_NONE,
+                      got.data(), scratch);
+    double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+      sum_sq_err += d * d;
+      sum_sq_ref += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    EXPECT_LT(std::sqrt(sum_sq_err / (sum_sq_ref + 1e-12)), 0.02);
+  }
+
+  // 3. Convolve3NchwToNhwc (SQ109, kAvx2) & PreTransposed SE parity.
+  {
+    const size_t batch = 4, in_c = 112, out_c = 192;
+    std::uniform_int_distribution<int> w_dist(-30, 30);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+    std::vector<int8_t> w(out_c * in_c * 9);
+    for (auto& v : w) v = static_cast<int8_t>(w_dist(rng));
+    std::vector<float> scales(out_c), bias(out_c);
+    for (size_t o = 0; o < out_c; ++o) {
+      scales[o] = 0.01f + 0.002f * static_cast<float>(o % 5);
+      bias[o] = f_dist(rng) * 0.2f;
+    }
+    std::vector<float> x_nchw(batch * in_c * kSquares);
+    for (auto& v : x_nchw) v = u01(rng);
+    for (size_t b = 0; b < batch; ++b) {
+      for (size_t sq = 0; sq < kSquares; ++sq) {
+        x_nchw[(b * in_c + 109) * kSquares + sq] = 50.0f * u01(rng);
+      }
+    }
+
+    Int8Weights conv(w, scales, 1.0f / 255.0f, uint8_t{0}, Int8Kernel::kAvx2,
+                     /*is_conv3x3=*/true);
+    Int8Scratch scratch;
+    scratch.pool = &pool;
+    std::vector<float> fused_nhwc(batch * kSquares * out_c, -999.0f);
+    conv.Convolve3NchwToNhwc(batch, x_nchw.data(), 0.01f, fused_nhwc.data(),
+                             scratch, bias.data(), ACTIVATION_MISH);
+
+    std::vector<float> staged_in(batch * kSquares * in_c);
+    NchwToNhwcAvx2(batch, in_c, x_nchw.data(), staged_in.data());
+    for (size_t sq = 0; sq < batch * kSquares; ++sq) {
+      staged_in[sq * in_c + 109] *= 0.01f;
+    }
+    std::vector<float> ref_nhwc(batch * kSquares * out_c, -888.0f);
+    conv.Convolve3Nhwc(batch, staged_in.data(), ref_nhwc.data(), scratch,
+                       bias.data(), ACTIVATION_MISH);
+    for (size_t i = 0; i < ref_nhwc.size(); ++i) {
+      ASSERT_FLOAT_EQ(fused_nhwc[i], ref_nhwc[i]) << "idx=" << i;
+    }
+  }
+}
+
+TEST(BlasInt8VnniTest, Avx2LayerNormSoftmaxMhaGemmFp32AndPrepParity) {
+  if (!CpuSupportsAvx2()) GTEST_SKIP();
+  std::mt19937 rng(20261128);
+  std::uniform_real_distribution<float> f_dist(-2.0f, 2.0f);
+  Int8ThreadPool pool(4);
+
+  // 1. LayerNorm2DWithSkipAndQuantizeAvx2I16 (static + dynamic int16).
+  for (size_t channels : {size_t{256}, size_t{37}, size_t{512}}) {
+    for (bool with_skip : {false, true}) {
+      const size_t rows = 17;
+      const float alpha = 0.75f, eps = 1e-3f, inv_scale = 23.5f, zp = 128.0f;
+      std::vector<float> data(rows * channels), skip(rows * channels),
+          gamma(channels), beta(channels);
+      for (auto& v : data) v = f_dist(rng);
+      for (auto& v : skip) v = f_dist(rng);
+      for (auto& v : gamma) v = 0.5f + std::abs(f_dist(rng));
+      for (auto& v : beta) v = f_dist(rng) * 0.25f;
+
+      std::vector<float> ref = data;
+      std::vector<int16_t> ref_q(rows * channels, 0);
+      for (size_t r = 0; r < rows; ++r) {
+        float mean = 0.0f;
+        for (size_t c = 0; c < channels; ++c) {
+          float x = ref[r * channels + c] * alpha +
+                    (with_skip ? skip[r * channels + c] : 0.0f);
+          ref[r * channels + c] = x;
+          mean += x;
+        }
+        mean /= static_cast<float>(channels);
+        float var = 0.0f;
+        for (size_t c = 0; c < channels; ++c) {
+          float d = ref[r * channels + c] - mean;
+          var += d * d;
+        }
+        var /= static_cast<float>(channels);
+        const float inv_std = 1.0f / std::sqrt(var + eps);
+        for (size_t c = 0; c < channels; ++c) {
+          float y =
+              beta[c] + gamma[c] * (ref[r * channels + c] - mean) * inv_std;
+          ref[r * channels + c] = y;
+          float s = std::clamp(y * inv_scale + zp, 0.0f, 255.0f);
+          ref_q[r * channels + c] = static_cast<int16_t>(std::nearbyint(s));
+        }
+      }
+
+      std::vector<float> got = data;
+      std::vector<int16_t> got_q(rows * channels, -1),
+          dyn_q(rows * channels, -1);
+      std::vector<float> dyn_s(rows), dyn_m(rows);
+      LayerNorm2DWithSkipAndQuantizeAvx2I16(
+          rows, channels, got.data(), alpha, with_skip ? skip.data() : nullptr,
+          gamma.data(), beta.data(), eps, got_q.data(), inv_scale, zp,
+          dyn_q.data(), dyn_s.data(), dyn_m.data());
+
+      for (size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_NEAR(got[i], ref[i], 1e-5f * std::max(1.0f, std::abs(ref[i])));
+        ASSERT_LE(std::abs(int(got_q[i]) - int(ref_q[i])), 1);
+      }
+      std::vector<int16_t> ref_dyn_q(rows * channels);
+      std::vector<float> ref_dyn_s(rows), ref_dyn_m(rows);
+      QuantizeDynamicRowsAvx2I16(rows, channels, got.data(), ref_dyn_q.data(),
+                                 ref_dyn_s.data(), ref_dyn_m.data());
+      EXPECT_EQ(dyn_s, ref_dyn_s);
+      EXPECT_EQ(dyn_m, ref_dyn_m);
+      EXPECT_EQ(dyn_q, ref_dyn_q);
+    }
+  }
+
+  // 2. LayerNormAndDynamicQuantizeAvx2I16 + Softmax64Avx2.
+  for (size_t channels : {size_t{256}, size_t{2048}}) {
+    const size_t rows = 7, group = 256, num_groups = channels / group;
+    std::vector<float> x(rows * channels), gamma(channels), beta(channels);
+    for (auto& v : x) v = f_dist(rng);
+    for (auto& v : gamma) v = 0.5f + 0.5f * f_dist(rng);
+    for (auto& v : beta) v = f_dist(rng) * 0.25f;
+
+    std::vector<int16_t> got_q(rows * channels);
+    std::vector<float> got_s(rows * num_groups), got_m(rows * num_groups);
+    LayerNormAndDynamicQuantizeAvx2I16(
+        rows, channels, group, x.data(), gamma.data(), beta.data(), 1e-3f,
+        got_q.data(), got_s.data(), got_m.data());
+    std::vector<float> ref_ln = x;
+    LayerNorm2DWithSkipAndQuantizeAvx2I16(rows, channels, ref_ln.data(), 1.0f,
+                                          nullptr, gamma.data(), beta.data(),
+                                          1e-3f, nullptr, 0.0f, 0.0f);
+    std::vector<int16_t> ref_q(rows * channels);
+    std::vector<float> ref_s(rows * num_groups), ref_m(rows * num_groups);
+    QuantizeDynamicRowsAvx2I16(rows * num_groups, group, ref_ln.data(),
+                               ref_q.data(), ref_s.data(), ref_m.data());
+    for (size_t i = 0; i < ref_q.size(); ++i) {
+      ASSERT_LE(std::abs(int(got_q[i]) - int(ref_q[i])), 1);
+    }
+  }
+
+  {
+    const size_t rows = 33;
+    std::vector<float> data(rows * 64);
+    for (auto& v : data) v = f_dist(rng) * 3.0f;
+    std::vector<float> ref = data;
+    for (size_t r = 0; r < rows; ++r) {
+      float mx = ref[r * 64];
+      for (size_t c = 1; c < 64; ++c) mx = std::max(mx, ref[r * 64 + c]);
+      float sum = 0.0f;
+      for (size_t c = 0; c < 64; ++c) {
+        ref[r * 64 + c] = std::exp(ref[r * 64 + c] - mx);
+        sum += ref[r * 64 + c];
+      }
+      for (size_t c = 0; c < 64; ++c) ref[r * 64 + c] /= sum;
+    }
+    std::vector<float> got = data;
+    Softmax64Avx2(rows, got.data());
+    for (size_t i = 0; i < ref.size(); ++i) {
+      ASSERT_NEAR(got[i], ref[i], 1e-6f);
+    }
+  }
+
+  // 3. MhaAttentionHead32Avx2 (with & without smolgen).
+  {
+    const size_t d_model = 256, heads = 8, depth = 32;
+    const float scaling = 1.0f / std::sqrt(static_cast<float>(depth));
+    std::vector<float> q(kSquares * d_model), k(kSquares * d_model),
+        v(kSquares * d_model), smol(heads * kSquares * kSquares);
+    for (auto& x : q) x = f_dist(rng);
+    for (auto& x : k) x = f_dist(rng);
+    for (auto& x : v) x = f_dist(rng);
+    for (auto& x : smol) x = f_dist(rng) * 0.5f;
+
+    for (bool with_smolgen : {false, true}) {
+      std::vector<float> ref(kSquares * d_model, 0.0f);
+      for (size_t h = 0; h < heads; ++h) {
+        for (size_t r = 0; r < kSquares; ++r) {
+          double logits[kSquares];
+          double mx = -1e30;
+          for (size_t c = 0; c < kSquares; ++c) {
+            double dot = 0.0;
+            for (size_t d = 0; d < depth; ++d) {
+              dot += static_cast<double>(q[r * d_model + h * depth + d]) *
+                     static_cast<double>(k[c * d_model + h * depth + d]);
+            }
+            logits[c] =
+                dot * static_cast<double>(scaling) +
+                (with_smolgen ? static_cast<double>(smol[h * 4096 + r * 64 + c])
+                              : 0.0);
+            if (logits[c] > mx) mx = logits[c];
+          }
+          double sum = 0.0;
+          for (size_t c = 0; c < kSquares; ++c) {
+            logits[c] = std::exp(logits[c] - mx);
+            sum += logits[c];
+          }
+          for (size_t d = 0; d < depth; ++d) {
+            double acc = 0.0;
+            for (size_t c = 0; c < kSquares; ++c) {
+              acc += (logits[c] / sum) *
+                     static_cast<double>(v[c * d_model + h * depth + d]);
+            }
+            ref[r * d_model + h * depth + d] = static_cast<float>(acc);
+          }
+        }
+      }
+      std::vector<float> out = q;
+      for (size_t h = 0; h < heads; ++h) {
+        MhaAttentionHead32Avx2(
+            d_model, scaling, out.data(), k.data(), v.data(),
+            with_smolgen ? &smol[h * kSquares * kSquares] : nullptr, h,
+            out.data());
+      }
+      for (size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_NEAR(out[i], ref[i], 2e-4f);
+      }
+    }
+  }
+
+  // 4. RunGemmFp32 (AVX2 path), Nchw<->NhwcAvx2, PrepPeMapAvx2, Gating, Promo.
+  {
+    struct ShapeCase {
+      size_t rows, outputs, inputs;
+      ActivationFunction act;
+    };
+    const ShapeCase cases[] = {
+        {1, 1, 128, ACTIVATION_RELU},
+        {7, 15, 33, ACTIVATION_NONE},
+        {16, 128, 256, ACTIVATION_MISH},
+        {64, 48, 192, ACTIVATION_SELU},
+    };
+    for (const auto& sc : cases) {
+      std::vector<float> a(sc.rows * sc.inputs), w_t(sc.inputs * sc.outputs),
+          bias(sc.outputs);
+      for (auto& v : a) v = f_dist(rng) * 0.2f;
+      for (auto& v : w_t) v = f_dist(rng) * 0.1f;
+      for (auto& v : bias) v = f_dist(rng) * 0.2f;
+      std::vector<float> got(sc.rows * sc.outputs, -999.0f);
+      RunGemmFp32(sc.rows, sc.outputs, sc.inputs, a.data(), w_t.data(),
+                  bias.data(), sc.act, got.data(), &pool,
+                  /*use_avx512=*/false);
+      for (size_t r = 0; r < sc.rows; ++r) {
+        for (size_t o = 0; o < sc.outputs; ++o) {
+          double acc = bias[o];
+          for (size_t k = 0; k < sc.inputs; ++k) {
+            acc += static_cast<double>(a[r * sc.inputs + k]) *
+                   static_cast<double>(w_t[k * sc.outputs + o]);
+          }
+          const float expected = Activate(static_cast<float>(acc), sc.act);
+          ASSERT_NEAR(got[r * sc.outputs + o], expected,
+                      1e-3f * std::max(1.0f, std::abs(expected)));
+        }
+      }
+    }
+
+    const size_t batch = 3, in_c = 112, pe_c = 64, emb_in = in_c + pe_c;
+    std::vector<float> planes(batch * kSquares * in_c), pe(kSquares * pe_c);
+    for (auto& v : planes) v = f_dist(rng);
+    for (auto& v : pe) v = f_dist(rng);
+    std::vector<float> nhwc(planes.size()), back(planes.size());
+    NchwToNhwcAvx2(batch, in_c, planes.data(), nhwc.data());
+    NhwcToNchwAvx2(batch, in_c, nhwc.data(), back.data());
+    EXPECT_EQ(planes, back);
+
+    std::vector<float> prep(batch * kSquares * emb_in, -999.0f);
+    PrepAttentionInputPeMapAvx2(batch, in_c, pe_c, planes.data(), pe.data(),
+                                prep.data());
+    for (size_t b = 0; b < batch; ++b) {
+      for (size_t sq = 0; sq < kSquares; ++sq) {
+        const float* row = prep.data() + (b * kSquares + sq) * emb_in;
+        for (size_t c = 0; c < in_c; ++c) {
+          ASSERT_FLOAT_EQ(row[c],
+                          planes[b * kSquares * in_c + c * kSquares + sq]);
+        }
+        for (size_t c = 0; c < pe_c; ++c) {
+          ASSERT_FLOAT_EQ(row[in_c + c], pe[sq * pe_c + c]);
+        }
+      }
+    }
+
+    const size_t pol_d = 256;
+    std::vector<float> k_board(kSquares * pol_d), ip4_w(4 * pol_d),
+        logits(64 * 64 + 8 * 24);
+    for (auto& v : k_board) v = f_dist(rng);
+    for (auto& v : ip4_w) v = f_dist(rng);
+    for (auto& v : logits) v = f_dist(rng);
+    std::vector<float> logits_ref = logits;
+    float promo[4][8];
+    for (int i = 0; i < 4; ++i) {
+      for (int j = 0; j < 8; ++j) {
+        float sum = 0.0f;
+        for (size_t k = 0; k < pol_d; ++k) {
+          sum += k_board[(56 + j) * pol_d + k] * ip4_w[i * pol_d + k];
+        }
+        promo[i][j] = sum;
+      }
+    }
+    for (int i = 0; i < 3; ++i) {
+      for (int j = 0; j < 8; ++j) promo[i][j] += promo[3][j];
+    }
+    for (int k = 0; k < 8; ++k) {
+      for (int j = 0; j < 8; ++j) {
+        for (int i = 0; i < 3; ++i) {
+          logits_ref[64 * 64 + 24 * k + 3 * j + i] =
+              logits_ref[(48 + k) * 64 + 56 + j] + promo[i][j];
+        }
+      }
+    }
+    AttentionPolicyPromoAvx2(pol_d, k_board.data(), ip4_w.data(),
+                             logits.data());
+    for (size_t i = 0; i < logits.size(); ++i) {
+      ASSERT_NEAR(logits[i], logits_ref[i],
+                  1e-4f * std::max(1.0f, std::abs(logits_ref[i])));
+    }
+  }
+}
+#endif
 
 }  // namespace
 }  // namespace blas_backend
