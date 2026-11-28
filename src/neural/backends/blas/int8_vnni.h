@@ -73,9 +73,8 @@ Int8Kernel SelectInt8KernelForCaps(const std::string& requested,
                                    bool compiled_avx512_vnni,
                                    bool compiled_avx_vnni, bool allow_mkl);
 
-// Resolves a user option ("auto", "vnni", "avx512", "avx", "mkl") to an
-// executable kernel, or throws Exception if explicitly requested and
-// unavailable.
+// Resolves a user option ("auto" or "mkl") to an executable kernel, or throws
+// Exception if explicitly requested and unavailable.
 Int8Kernel SelectInt8Kernel(const std::string& requested, bool allow_mkl);
 
 const char* Int8KernelName(Int8Kernel kernel);

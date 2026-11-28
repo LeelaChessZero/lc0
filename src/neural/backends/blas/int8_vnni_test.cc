@@ -1226,6 +1226,14 @@ TEST(BlasInt8VnniTest, NonVnniFallbackAndKernelSelection) {
                Exception);
   EXPECT_THROW(SelectInt8KernelForCaps("mkl", avx512_only, true, true, false),
                Exception);
+  EXPECT_THROW(SelectInt8KernelForCaps("vnni", avx512_only, true, true, true),
+               Exception);
+  EXPECT_THROW(SelectInt8KernelForCaps("avx512", avx512_only, true, true, true),
+               Exception);
+  EXPECT_THROW(SelectInt8KernelForCaps("avx", avx_vnni_only, true, true, true),
+               Exception);
+  EXPECT_THROW(SelectInt8KernelForCaps("bogus", avx512_only, true, true, true),
+               Exception);
 
   bool threw_saturation = false;
   try {
