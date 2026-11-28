@@ -35,7 +35,8 @@ constexpr bool kMklInt8Available = true;
 constexpr bool kMklInt8Available = false;
 #endif
 
-// Backward-compatible compile-time/runtime helper: true if MKL or VNNI can run.
+// True if a compiled VNNI kernel can run on this CPU, or if the host CPU has
+// hardware VNNI support and MKL INT8 is allowed and available.
 bool IsInt8SupportedOnHost(bool allow_mkl);
 
 // Temporaries of the INT8 layers, kept in the computation's workspace.

@@ -109,10 +109,17 @@ uint64_t ReadXcr0() {
 }
 #endif
 
-struct CpuVnniCaps {
-  bool avx512_vnni = false;
-  bool avx_vnni = false;
-};
+#ifdef LC0_HAS_AVX512_VNNI
+constexpr bool kCompiledAvx512Vnni = true;
+#else
+constexpr bool kCompiledAvx512Vnni = false;
+#endif
+
+#ifdef LC0_HAS_AVX_VNNI
+constexpr bool kCompiledAvxVnni = true;
+#else
+constexpr bool kCompiledAvxVnni = false;
+#endif
 
 CpuVnniCaps DetectCpuVnniCaps() {
   CpuVnniCaps caps;
@@ -202,43 +209,81 @@ bool CpuSupportsAvxVnni() {
 #endif
 }
 
+bool CpuHasVnni() {
+  const CpuVnniCaps& caps = GetCpuVnniCaps();
+  return caps.avx512_vnni || caps.avx_vnni;
+}
+
 bool IsVnniAvailable() {
   return CpuSupportsAvx512Vnni() || CpuSupportsAvxVnni();
 }
 
-bool IsInt8SupportedOnHost(bool allow_mkl) {
-  return IsVnniAvailable() || (allow_mkl && kMklInt8Available);
+bool IsInt8SupportedForCaps(const CpuVnniCaps& cpu_caps,
+                            bool compiled_avx512_vnni, bool compiled_avx_vnni,
+                            bool allow_mkl) {
+  const bool has_compiled_vnni =
+      (compiled_avx512_vnni && cpu_caps.avx512_vnni) ||
+      (compiled_avx_vnni && cpu_caps.avx_vnni);
+  const bool cpu_has_vnni = cpu_caps.avx512_vnni || cpu_caps.avx_vnni;
+  return has_compiled_vnni || (cpu_has_vnni && allow_mkl);
 }
 
-Int8Kernel SelectInt8Kernel(const std::string& requested, bool allow_mkl) {
+bool IsInt8SupportedOnHost(bool allow_mkl) {
+  return IsInt8SupportedForCaps(GetCpuVnniCaps(), kCompiledAvx512Vnni,
+                                kCompiledAvxVnni,
+                                allow_mkl && kMklInt8Available);
+}
+
+Int8Kernel SelectInt8KernelForCaps(const std::string& requested,
+                                   const CpuVnniCaps& cpu_caps,
+                                   bool compiled_avx512_vnni,
+                                   bool compiled_avx_vnni, bool allow_mkl) {
+  const bool can_avx512_vnni = compiled_avx512_vnni && cpu_caps.avx512_vnni;
+  const bool can_avx_vnni = compiled_avx_vnni && cpu_caps.avx_vnni;
+  const bool cpu_has_vnni = cpu_caps.avx512_vnni || cpu_caps.avx_vnni;
   if (requested.empty() || requested == "auto") {
-    if (CpuSupportsAvx512Vnni()) return Int8Kernel::kVnniAvx512;
-    if (CpuSupportsAvxVnni()) return Int8Kernel::kVnniAvx;
-    if (allow_mkl && kMklInt8Available) return Int8Kernel::kMkl;
-    return Int8Kernel::kMkl;
+    if (can_avx512_vnni) return Int8Kernel::kVnniAvx512;
+    if (can_avx_vnni) return Int8Kernel::kVnniAvx;
+    if (cpu_has_vnni && allow_mkl) return Int8Kernel::kMkl;
+    throw Exception(
+        "No supported INT8 kernel is available on this CPU (VNNI required).");
   }
   if (requested == "vnni") {
-    if (CpuSupportsAvx512Vnni()) return Int8Kernel::kVnniAvx512;
-    if (CpuSupportsAvxVnni()) return Int8Kernel::kVnniAvx;
+    if (can_avx512_vnni) return Int8Kernel::kVnniAvx512;
+    if (can_avx_vnni) return Int8Kernel::kVnniAvx;
     throw Exception(
         "int8_kernel=vnni requested, but this CPU/build lacks VNNI.");
   }
   if (requested == "avx512") {
-    if (CpuSupportsAvx512Vnni()) return Int8Kernel::kVnniAvx512;
+    if (can_avx512_vnni) return Int8Kernel::kVnniAvx512;
     throw Exception(
         "int8_kernel=avx512 requested, but this CPU/build lacks AVX-512 VNNI.");
   }
   if (requested == "avx") {
-    if (CpuSupportsAvxVnni()) return Int8Kernel::kVnniAvx;
+    if (can_avx_vnni) return Int8Kernel::kVnniAvx;
     throw Exception(
         "int8_kernel=avx requested, but this CPU/build lacks AVX-VNNI.");
   }
   if (requested == "mkl") {
-    if (allow_mkl && kMklInt8Available) return Int8Kernel::kMkl;
-    throw Exception("int8_kernel=mkl requested, but MKL is not available.");
+    if (!allow_mkl) {
+      throw Exception(
+          "int8_kernel=mkl requested, but MKL INT8 is not available.");
+    }
+    if (!cpu_has_vnni) {
+      throw Exception(
+          "int8_kernel=mkl requested, but MKL INT8 saturates on CPUs without "
+          "VNNI (AVX-512 VNNI or AVX-VNNI).");
+    }
+    return Int8Kernel::kMkl;
   }
   throw Exception("Unknown int8_kernel '" + requested +
                   "' (expected auto, vnni, avx512, avx, or mkl).");
+}
+
+Int8Kernel SelectInt8Kernel(const std::string& requested, bool allow_mkl) {
+  return SelectInt8KernelForCaps(requested, GetCpuVnniCaps(),
+                                 kCompiledAvx512Vnni, kCompiledAvxVnni,
+                                 allow_mkl && kMklInt8Available);
 }
 
 const char* Int8KernelName(Int8Kernel kernel) {

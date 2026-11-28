@@ -47,12 +47,31 @@ enum class Int8Kernel {
   kMkl,
 };
 
+// Runtime x86-64 VNNI capabilities detected via CPUID + XGETBV.
+struct CpuVnniCaps {
+  bool avx512_vnni = false;
+  bool avx_vnni = false;
+};
+
 // Runtime x86-64 ISA detection (CPUID + XGETBV). Safe on all architectures.
 bool CpuSupportsAvx512Vnni();
 bool CpuSupportsAvxVnni();
 
+// True if the host CPU has AVX-512 VNNI or AVX-VNNI hardware support,
+// regardless of which kernels were compiled into this binary.
+bool CpuHasVnni();
+
 // True if any compiled VNNI kernel is supported on the current CPU.
 bool IsVnniAvailable();
+
+// Pure helpers used by host detection and unit tests.
+bool IsInt8SupportedForCaps(const CpuVnniCaps& cpu_caps,
+                            bool compiled_avx512_vnni, bool compiled_avx_vnni,
+                            bool allow_mkl);
+Int8Kernel SelectInt8KernelForCaps(const std::string& requested,
+                                   const CpuVnniCaps& cpu_caps,
+                                   bool compiled_avx512_vnni,
+                                   bool compiled_avx_vnni, bool allow_mkl);
 
 // Resolves a user option ("auto", "vnni", "avx512", "avx", "mkl") to an
 // executable kernel, or throws Exception if explicitly requested and

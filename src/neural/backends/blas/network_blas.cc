@@ -456,9 +456,10 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   auto& policy_weights = weights_.policy_heads.at(policy_head);
   const size_t int8_layers = CountInt8Layers(weights_, policy_weights);
 
-  // Layers stored in INT8 run in INT8 when effective precision is kInt8
-  // (--backend-opts=int8=false forces FP32) and the host/build supports a VNNI
-  // or MKL INT8 kernel; otherwise fall back cleanly to dequantized FP32.
+  // Enable W8A8 INT8 only when precision is kInt8, INT8 isn't opted out
+  // (--backend-opts=int8=false forces FP32), and either a compiled VNNI kernel
+  // or VNNI hardware + MKL INT8 is available; otherwise fall back cleanly to
+  // dequantized FP32.
   const bool int8_opt = options.GetOrDefault<bool>("int8", true);
   const BlasPrecision effective_precision =
       int8_opt ? precision : BlasPrecision::kFp32;
@@ -467,11 +468,31 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     const std::string int8_kernel_opt =
         options.GetOrDefault<std::string>("int8_kernel", "auto");
     const bool allow_mkl = !use_eigen && kMklInt8Available;
-    const bool int8_supported = IsInt8SupportedOnHost(allow_mkl);
-    if (!int8_supported) {
-      CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
-           << " requested, but no VNNI" << (use_eigen ? "" : " or MKL INT8")
-           << " kernel is available; falling back to FP32.";
+    const bool explicit_kernel =
+        !int8_kernel_opt.empty() && int8_kernel_opt != "auto";
+    if (explicit_kernel) {
+      // Validate explicit int8_kernel selection first (e.g. int8_kernel=mkl
+      // on a CPU without VNNI throws because MKL INT8 saturates there).
+      const Int8Kernel selected = SelectInt8Kernel(int8_kernel_opt, allow_mkl);
+      if (int8_layers == 0) {
+        CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
+             << " requested, but the net has no INT8 layers; falling back to "
+                "FP32.";
+      } else {
+        int8_kernel_ = selected;
+        use_int8 = true;
+      }
+    } else if (!IsInt8SupportedOnHost(allow_mkl)) {
+      if (!CpuHasVnni()) {
+        CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
+             << " requested, but this CPU lacks VNNI (AVX-512 VNNI or "
+                "AVX-VNNI) and MKL INT8 saturates without VNNI; falling back "
+                "to FP32.";
+      } else {
+        CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
+             << " requested, but no VNNI or MKL INT8 kernel is available in "
+                "this build; falling back to FP32.";
+      }
     } else if (int8_layers == 0) {
       CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
            << " requested, but the net has no INT8 layers; falling back to "
@@ -800,6 +821,17 @@ std::unique_ptr<Network> MakeBlasNetworkAuto(
   const bool int8_opt = options.GetOrDefault<bool>("int8", true);
   const bool allow_mkl = !use_eigen && kMklInt8Available;
   const bool has_int8 = WeightsHaveInt8(w->weights());
+  const std::string int8_kernel_opt =
+      options.GetOrDefault<std::string>("int8_kernel", "auto");
+  const bool explicit_kernel =
+      !int8_kernel_opt.empty() && int8_kernel_opt != "auto";
+  if (int8_opt && has_int8 && explicit_kernel) {
+    // Validate explicit int8_kernel before auto fallback (e.g. mkl on non-VNNI
+    // CPU throws saturation error).
+    SelectInt8Kernel(int8_kernel_opt, allow_mkl);
+    CERR << "Switched to [" << base << "-int8]...";
+    return MakeBlasNetwork<use_eigen, BlasPrecision::kInt8>(w, options);
+  }
   const bool int8_supported = IsInt8SupportedOnHost(allow_mkl);
   if (int8_opt && has_int8 && int8_supported) {
     CERR << "Switched to [" << base << "-int8]...";
@@ -808,8 +840,14 @@ std::unique_ptr<Network> MakeBlasNetworkAuto(
   if (!int8_opt) {
     CERR << "Switched to [" << base << "-fp32] (int8=false)...";
   } else if (has_int8 && !int8_supported) {
-    CERR << "No VNNI" << (use_eigen ? "" : " or MKL INT8")
-         << " kernel available; falling back to [" << base << "-fp32]...";
+    if (!CpuHasVnni()) {
+      CERR << "No VNNI support on this CPU (MKL INT8 saturates without VNNI); "
+              "falling back to ["
+           << base << "-fp32]...";
+    } else {
+      CERR << "No VNNI" << (use_eigen ? "" : " or MKL INT8")
+           << " kernel available; falling back to [" << base << "-fp32]...";
+    }
   } else {
     CERR << "Switched to [" << base << "-fp32]...";
   }
