@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "neural/backends/blas/int8_layers.h"
+#include "utils/exception.h"
 
 namespace lczero {
 namespace blas_backend {
@@ -1195,6 +1196,47 @@ TEST(BlasInt8VnniTest, SmolgenFusionAndSmallMGemmParity) {
   }
 }
 #endif
+
+TEST(BlasInt8VnniTest, NonVnniFallbackAndKernelSelection) {
+  const CpuVnniCaps no_vnni{false, false};
+  const CpuVnniCaps avx512_only{true, false};
+  const CpuVnniCaps avx_vnni_only{false, true};
+
+  // Without hardware VNNI, MKL alone must NOT enable INT8 (it saturates).
+  EXPECT_FALSE(IsInt8SupportedForCaps(no_vnni, true, true, true));
+  EXPECT_FALSE(IsInt8SupportedForCaps(no_vnni, false, false, true));
+  EXPECT_FALSE(IsInt8SupportedForCaps(no_vnni, false, false, false));
+
+  // VNNI CPUs without compiled VNNI kernels can still use MKL INT8 if allowed.
+  EXPECT_TRUE(IsInt8SupportedForCaps(avx512_only, false, false, true));
+  EXPECT_TRUE(IsInt8SupportedForCaps(avx_vnni_only, false, false, true));
+  EXPECT_FALSE(IsInt8SupportedForCaps(avx512_only, false, false, false));
+  EXPECT_FALSE(IsInt8SupportedForCaps(avx_vnni_only, false, false, false));
+
+  EXPECT_EQ(SelectInt8KernelForCaps("auto", avx512_only, true, true, true),
+            Int8Kernel::kVnniAvx512);
+  EXPECT_EQ(SelectInt8KernelForCaps("auto", avx_vnni_only, true, true, true),
+            Int8Kernel::kVnniAvx);
+  EXPECT_EQ(SelectInt8KernelForCaps("auto", avx512_only, false, false, true),
+            Int8Kernel::kMkl);
+  EXPECT_EQ(SelectInt8KernelForCaps("mkl", avx_vnni_only, false, false, true),
+            Int8Kernel::kMkl);
+
+  EXPECT_THROW(SelectInt8KernelForCaps("auto", no_vnni, true, true, true),
+               Exception);
+  EXPECT_THROW(SelectInt8KernelForCaps("mkl", avx512_only, true, true, false),
+               Exception);
+
+  bool threw_saturation = false;
+  try {
+    SelectInt8KernelForCaps("mkl", no_vnni, true, true, true);
+  } catch (const Exception& e) {
+    const std::string msg(e.what());
+    threw_saturation = msg.find("saturates") != std::string::npos &&
+                       msg.find("VNNI") != std::string::npos;
+  }
+  EXPECT_TRUE(threw_saturation);
+}
 
 }  // namespace
 }  // namespace blas_backend
