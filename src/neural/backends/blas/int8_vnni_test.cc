@@ -731,6 +731,7 @@ TEST(BlasInt8VnniTest, FusedLayerNormQuantizeAndSoftmaxAvx512) {
 }
 
 TEST(BlasInt8VnniTest, SeluDynamicQuant192AndPreparedReuse) {
+  if (!CpuSupportsAvx512Vnni()) GTEST_SKIP();
   std::mt19937 rng(791556);
   std::uniform_real_distribution<float> f_dist(-3.5f, 3.5f);
 
@@ -780,6 +781,7 @@ TEST(BlasInt8VnniTest, SeluDynamicQuant192AndPreparedReuse) {
 }
 
 TEST(BlasInt8VnniTest, PreTransposedSeAndMishExpAccuracy) {
+  if (!CpuSupportsAvx512Vnni()) GTEST_SKIP();
   std::mt19937 rng(202611);
   std::uniform_real_distribution<float> f_dist(-1.5f, 1.5f);
   std::uniform_int_distribution<int> w_dist(-25, 25);
@@ -866,6 +868,7 @@ TEST(BlasInt8VnniTest, PreTransposedSeAndMishExpAccuracy) {
 }
 
 TEST(BlasInt8VnniTest, GemmFp32Avx512AndConvolve3NchwToNhwc) {
+  if (!CpuSupportsAvx512Vnni()) GTEST_SKIP();
   std::mt19937 rng(98765);
   std::uniform_real_distribution<float> f_dist(-4.0f, 4.0f);
   std::uniform_real_distribution<float> wide_dist(-20.0f, 20.0f);
@@ -957,6 +960,7 @@ TEST(BlasInt8VnniTest, GemmFp32Avx512AndConvolve3NchwToNhwc) {
 }
 
 TEST(BlasInt8VnniTest, AttentionPrepGatingAndPromoParity) {
+  if (!CpuSupportsAvx512Vnni()) GTEST_SKIP();
   std::mt19937 rng(20261128);
   std::uniform_real_distribution<float> f_dist(-2.0f, 2.0f);
 
@@ -1055,6 +1059,7 @@ TEST(BlasInt8VnniTest, AttentionPrepGatingAndPromoParity) {
 }
 
 TEST(BlasInt8VnniTest, MhaAttentionHead32Avx512Parity) {
+  if (!CpuSupportsAvx512Vnni()) GTEST_SKIP();
   std::mt19937 rng(20261129);
   std::uniform_real_distribution<float> f_dist(-1.5f, 1.5f);
 
@@ -1123,6 +1128,7 @@ TEST(BlasInt8VnniTest, MhaAttentionHead32Avx512Parity) {
 }
 
 TEST(BlasInt8VnniTest, SmolgenFusionAndSmallMGemmParity) {
+  if (!CpuSupportsAvx512Vnni()) GTEST_SKIP();
   std::mt19937 rng(20261130);
   std::uniform_real_distribution<float> f_dist(-2.0f, 2.0f);
 
