@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -296,6 +297,39 @@ Int8ThreadPool::Int8ThreadPool(int num_threads)
   }
 }
 
+namespace {
+
+// std::atomic::wait and notify_all need __cpp_lib_atomic_wait (GCC 11 and
+// newer). Older standard libraries poll instead: kernel jobs follow each other
+// within microseconds during a batch and a sleep can last a whole timer tick,
+// so a worker yields for a while before it starts sleeping.
+void NotifyWorkers(std::atomic<uint64_t>& generation) {
+#ifdef __cpp_lib_atomic_wait
+  generation.notify_all();
+#else
+  static_cast<void>(generation);
+#endif
+}
+
+void WaitForNewGeneration(const std::atomic<uint64_t>& generation,
+                          uint64_t seen_generation) {
+#ifdef __cpp_lib_atomic_wait
+  generation.wait(seen_generation, std::memory_order_seq_cst);
+#else
+  const auto sleep_after =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+  while (generation.load(std::memory_order_seq_cst) == seen_generation) {
+    if (std::chrono::steady_clock::now() < sleep_after) {
+      std::this_thread::yield();
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+#endif
+}
+
+}  // namespace
+
 Int8ThreadPool::~Int8ThreadPool() {
   if (workers_.empty()) return;
   stop_.store(true, std::memory_order_release);
@@ -303,7 +337,7 @@ Int8ThreadPool::~Int8ThreadPool() {
       (generation_.load(std::memory_order_relaxed) >> kActiveBits) + 1;
   // Publish active=0 on shutdown so waking workers never read job fields.
   generation_.store(next_epoch << kActiveBits, std::memory_order_seq_cst);
-  generation_.notify_all();
+  NotifyWorkers(generation_);
   for (auto& worker : workers_) {
     if (worker.joinable()) worker.join();
   }
@@ -321,10 +355,10 @@ void Int8ThreadPool::RunParallel(size_t total_items, size_t active,
   const uint64_t next_gen = (next_epoch << kActiveBits) |
                             (static_cast<uint64_t>(active) & kActiveMask);
   // seq_cst pairs with sleeping_workers_.fetch_add(seq_cst) and
-  // generation_.wait(..., seq_cst) in WorkerLoop for zero lost wakeups.
+  // the seq_cst wait in WorkerLoop for zero lost wakeups.
   generation_.store(next_gen, std::memory_order_seq_cst);
   if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
-    generation_.notify_all();
+    NotifyWorkers(generation_);
   }
 
   // Main thread runs slice 0.
@@ -352,7 +386,7 @@ void Int8ThreadPool::WorkerLoop(size_t tid) {
       }
       if (cur_gen == seen_gen) {
         sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
-        generation_.wait(seen_gen, std::memory_order_seq_cst);
+        WaitForNewGeneration(generation_, seen_gen);
         sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
         cur_gen = generation_.load(std::memory_order_acquire);
       }
