@@ -29,6 +29,9 @@
 
 #include <absl/base/optimization.h>
 
+#include <cmath>
+#include <string>
+
 #include "utils/bf16_utils.h"
 #include "utils/exception.h"
 #include "utils/fp16_utils.h"
@@ -50,6 +53,12 @@ float LayerAdapter::Iterator::ExtractValue(const std::byte* ptr,
     case pblczero::Weights::Layer::FLOAT32: {
       return *reinterpret_cast<const float*>(ptr);
     }
+    case pblczero::Weights::Layer::INT8: {
+      const size_t idx = static_cast<size_t>(ptr - adapter->data_);
+      const size_t row = idx / adapter->row_size_;
+      return static_cast<float>(*reinterpret_cast<const int8_t*>(ptr)) *
+             (*adapter->scales_)[row];
+    }
     [[unlikely]] default:  // To silence a couple of warnings.
 #if defined(ABSL_UNREACHABLE)
       ABSL_UNREACHABLE();
@@ -61,12 +70,15 @@ float LayerAdapter::Iterator::ExtractValue(const std::byte* ptr,
   }
 }
 
-LayerAdapter::LayerAdapter(const pblczero::Weights::Layer& layer)
+LayerAdapter::LayerAdapter(const pblczero::Weights::Layer& layer,
+                           const char* name)
     : encoding_(layer.has_encoding() ? layer.encoding()
                                      : pblczero::Weights::Layer::LINEAR16),
       element_size_(encoding_ == pblczero::Weights::Layer::FLOAT32
                         ? sizeof(float)
-                        : sizeof(uint16_t)),
+                        : (encoding_ == pblczero::Weights::Layer::INT8
+                               ? sizeof(int8_t)
+                               : sizeof(uint16_t))),
       data_(reinterpret_cast<const std::byte*>(layer.params().data())),
       size_(layer.params().size() / element_size_),
       min_(layer.min_val()),
@@ -77,6 +89,21 @@ LayerAdapter::LayerAdapter(const pblczero::Weights::Layer& layer)
     case pblczero::Weights::Layer::BFLOAT16:
     case pblczero::Weights::Layer::FLOAT32:
       break;
+    case pblczero::Weights::Layer::INT8: {
+      const std::string label = name ? std::string(name) : "INT8 layer";
+      if (layer.scales().empty() || size_ == 0 ||
+          size_ % layer.scales().size() != 0) {
+        throw Exception("Invalid INT8 weight/scale dimensions for " + label);
+      }
+      for (float scale : layer.scales()) {
+        if (!std::isfinite(scale) || scale <= 0.0f) {
+          throw Exception("Invalid INT8 weight scale for " + label);
+        }
+      }
+      scales_ = &layer.scales();
+      row_size_ = size_ / scales_->size();
+      break;
+    }
     default:
       throw Exception("Unknown layer encoding " +
                       pblczero::Weights::Layer::Encoding_Name(encoding_));
@@ -84,7 +111,28 @@ LayerAdapter::LayerAdapter(const pblczero::Weights::Layer& layer)
 }
 
 std::vector<float> LayerAdapter::as_vector() const {
+  if (encoding_ == pblczero::Weights::Layer::INT8) {
+    std::vector<float> result(size_);
+    const auto* ptr = reinterpret_cast<const int8_t*>(data_);
+    const size_t num_rows = scales_->size();
+    for (size_t row = 0; row < num_rows; ++row) {
+      const float scale = (*scales_)[row];
+      const size_t base = row * row_size_;
+      for (size_t col = 0; col < row_size_; ++col) {
+        result[base + col] = static_cast<float>(ptr[base + col]) * scale;
+      }
+    }
+    return result;
+  }
   return std::vector<float>(begin(), end());
+}
+
+std::vector<int8_t> LayerAdapter::as_int8_vector() const {
+  if (encoding_ != pblczero::Weights::Layer::INT8) {
+    throw Exception("LayerAdapter::as_int8_vector called on non-INT8 layer");
+  }
+  const auto* ptr = reinterpret_cast<const int8_t*>(data_);
+  return std::vector<int8_t>(ptr, ptr + size_);
 }
 float LayerAdapter::Iterator::operator*() const {
   return ExtractValue(data_, adapter_);
