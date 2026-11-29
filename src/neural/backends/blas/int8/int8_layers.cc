@@ -16,7 +16,7 @@
  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "neural/backends/blas/int8_layers.h"
+#include "neural/backends/blas/int8/int8_layers.h"
 
 #include <algorithm>
 #include <array>

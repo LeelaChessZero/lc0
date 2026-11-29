@@ -22,7 +22,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "neural/backends/blas/int8_vnni.h"
+#include "neural/backends/blas/int8/int8_vnni.h"
 #include "neural/backends/shared/activation.h"
 
 namespace lczero {

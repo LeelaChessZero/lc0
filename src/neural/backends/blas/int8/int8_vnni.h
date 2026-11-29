@@ -34,7 +34,7 @@
 #include <malloc.h>
 #endif
 
-#include "neural/backends/blas/int8_vnni_kernels.h"
+#include "neural/backends/blas/int8/int8_vnni_kernels.h"
 
 namespace lczero {
 namespace blas_backend {

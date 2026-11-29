@@ -380,7 +380,7 @@ if get_option('build_backends')
     blas_files = [
     'src/neural/backends/blas/convolution1.cc',
     'src/neural/backends/blas/fully_connected_layer.cc',
-    'src/neural/backends/blas/int8_layers.cc',
+    'src/neural/backends/blas/int8/int8_layers.cc',
     'src/neural/backends/blas/layers.cc',
     'src/neural/backends/blas/se_unit.cc',
     'src/neural/backends/blas/network_blas.cc',
@@ -407,20 +407,20 @@ if get_option('build_backends')
 __m512i f(__m512i a, __m512i b, __m512i c) { return _mm512_dpbusd_epi32(a, b, c); }''',
                      args: avx512_vnni_args, name: 'AVX-512 VNNI intrinsics')
         add_project_arguments('-DLC0_HAS_AVX512_VNNI', language : 'cpp')
-        blas_vnni_avx512_file = 'src/neural/backends/blas/int8_vnni_avx512.cc'
+        blas_vnni_avx512_file = 'src/neural/backends/blas/int8/int8_vnni_avx512.cc'
       endif
       if cc.compiles('''#include <immintrin.h>
 __m256i f(__m256i a, __m256i b, __m256i c) { return _mm256_dpbusd_avx_epi32(a, b, c); }''',
                      args: avx_vnni_args, name: 'AVX-VNNI intrinsics')
         add_project_arguments('-DLC0_HAS_AVX_VNNI', language : 'cpp')
-        blas_vnni_avx_file = 'src/neural/backends/blas/int8_vnni_avx.cc'
+        blas_vnni_avx_file = 'src/neural/backends/blas/int8/int8_vnni_avx.cc'
       endif
     endif
 
     if get_option('ispc') and ispc.found()
       files += iscp_gen.process('src/neural/backends/blas/winograd_transform.ispc')
       files += iscp_gen.process('src/neural/backends/blas/layer_norm.ispc')
-      files += iscp_gen.process('src/neural/backends/blas/int8_layers.ispc')
+      files += iscp_gen.process('src/neural/backends/blas/int8/int8_layers.ispc')
       files += iscp_gen.process('src/neural/backends/shared/activation.ispc')
       add_project_arguments('-DUSE_ISPC', language : 'cpp')
     endif
@@ -1246,12 +1246,12 @@ if get_option('gtest')
 
   if get_option('build_backends') and get_option('blas')
     blas_int8_test_files = [
-      'src/neural/backends/blas/int8_vnni_test.cc',
-      'src/neural/backends/blas/int8_layers.cc',
+      'src/neural/backends/blas/int8/int8_vnni_test.cc',
+      'src/neural/backends/blas/int8/int8_layers.cc',
       'src/neural/backends/shared/activation.cc',
     ]
     if get_option('ispc') and ispc.found()
-      blas_int8_test_files += iscp_gen.process('src/neural/backends/blas/int8_layers.ispc')
+      blas_int8_test_files += iscp_gen.process('src/neural/backends/blas/int8/int8_layers.ispc')
       blas_int8_test_files += iscp_gen.process('src/neural/backends/shared/activation.ispc')
     endif
     test('BlasInt8VnniTest',
