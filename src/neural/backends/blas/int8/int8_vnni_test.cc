@@ -1265,9 +1265,18 @@ TEST(BlasInt8VnniTest, NonVnniFallbackAndKernelSelection) {
   EXPECT_THROW(
       SelectInt8KernelForCaps("mkl", avx2_only, true, true, true, true),
       Exception);
+  EXPECT_EQ(SelectInt8KernelForCaps("avx2", avx2_only, true, true, true, true),
+            Int8Kernel::kAvx2);
+  // int8_kernel=avx2 overrides VNNI on a CPU that has both.
+  const CpuVnniCaps avx512_and_avx2{true, false, true};
+  EXPECT_EQ(
+      SelectInt8KernelForCaps("avx2", avx512_and_avx2, true, true, true, true),
+      Int8Kernel::kAvx2);
   EXPECT_THROW(
-      SelectInt8KernelForCaps("avx2", avx2_only, true, true, true, true),
+      SelectInt8KernelForCaps("avx2", avx2_only, true, true, false, true),
       Exception);
+  EXPECT_THROW(SelectInt8KernelForCaps("avx2", no_vnni, true, true, true, true),
+               Exception);
 
   bool threw_saturation = false;
   try {

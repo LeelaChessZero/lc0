@@ -202,7 +202,7 @@ ninja -C build-blas
 
 Networks with INT8-encoded weights (lc0 0.34.0 or later) load on every backend: the weights are converted to FP32 when the network is loaded. The `blas-auto` backend runs them in INT8 on CPUs with AVX-512 VNNI, AVX-VNNI or AVX2, and in FP32 otherwise.
 
-Use `--backend=blas` (or `--backend-opts=int8=false` on `blas-auto`) to force FP32, `--backend=blas-int8` to request INT8 explicitly (with matching `eigen-auto`, `eigen`, and `eigen-int8` backends), and `--backend-opts=int8_kernel=auto|mkl` to override kernel selection.
+Use `--backend=blas` (or `--backend-opts=int8=false` on `blas-auto`) to force FP32, `--backend=blas-int8` to request INT8 explicitly (with matching `eigen-auto`, `eigen`, and `eigen-int8` backends), and `--backend-opts=int8_kernel=auto|mkl|avx2` to override kernel selection.
 
 ## Getting help
 

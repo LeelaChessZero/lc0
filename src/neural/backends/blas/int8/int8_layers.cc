@@ -283,8 +283,16 @@ Int8Kernel SelectInt8KernelForCaps(const std::string& requested,
     }
     return Int8Kernel::kMkl;
   }
+  if (requested == "avx2") {
+    if (!compiled_avx2 || !cpu_caps.avx2) {
+      throw Exception(
+          "int8_kernel=avx2 requested, but this CPU or build has no AVX2 INT8 "
+          "kernel.");
+    }
+    return Int8Kernel::kAvx2;
+  }
   throw Exception("Unknown int8_kernel '" + requested +
-                  "' (expected auto or mkl).");
+                  "' (expected auto, mkl or avx2).");
 }
 
 Int8Kernel SelectInt8Kernel(const std::string& requested, bool allow_mkl) {
