@@ -23,7 +23,7 @@
 #include <optional>
 #include <vector>
 
-#include "neural/backends/blas/int8_layers.h"
+#include "neural/backends/blas/int8/int8_layers.h"
 #include "neural/backends/blas/winograd_convolution3.h"
 #include "neural/backends/shared/activation.h"
 #include "neural/network_legacy.h"

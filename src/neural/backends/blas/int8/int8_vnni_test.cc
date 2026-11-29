@@ -16,7 +16,7 @@
  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "neural/backends/blas/int8_vnni.h"
+#include "neural/backends/blas/int8/int8_vnni.h"
 
 #include <gtest/gtest.h>
 
@@ -28,7 +28,7 @@
 #include <thread>
 #include <vector>
 
-#include "neural/backends/blas/int8_layers.h"
+#include "neural/backends/blas/int8/int8_layers.h"
 #include "utils/exception.h"
 
 namespace lczero {
