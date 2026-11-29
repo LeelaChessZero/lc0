@@ -116,6 +116,12 @@ class AlignedBuffer {
       const size_t bytes = ((count * sizeof(T) + 63) / 64) * 64;
 #if defined(_MSC_VER) || defined(_WIN32)
       data_ = static_cast<T*>(_aligned_malloc(bytes, 64));
+#elif defined(__ANDROID__) && __ANDROID_API__ < 28
+      // Android has std::aligned_alloc only from API 28.
+      void* memory = nullptr;
+      if (posix_memalign(&memory, 64, bytes) == 0) {
+        data_ = static_cast<T*>(memory);
+      }
 #else
       data_ = static_cast<T*>(std::aligned_alloc(64, bytes));
 #endif
