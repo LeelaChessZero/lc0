@@ -331,12 +331,22 @@ if get_option('build_backends')
     ispc_extra_args = []
     if get_option('ispc') and ispc.found()
       ispc_native_only = get_option('ispc_native_only') and not meson.is_cross_build()  
+      # ISPC 1.26 removed the Knights Landing target. `ispc --version` prints
+      # "Intel(r) ... (Intel(r) ISPC), 1.32.0 (build commit ...".
+      ispc_has_knights_landing_target = false
+      ispc_version_parts = run_command(ispc, '--version', check: false).stdout().split(', ')
+      if ispc_version_parts.length() > 1
+        ispc_has_knights_landing_target = ispc_version_parts[1].split(' ')[0].version_compare('<1.26')
+      endif
       if host_machine.system() == 'windows'
         outputnames = [ '@BASENAME@.obj']
         if not ispc_native_only
           outputnames += ['@BASENAME@_sse2.obj', '@BASENAME@_sse4.obj',
                           '@BASENAME@_avx.obj', '@BASENAME@_avx2.obj',
-                          '@BASENAME@_avx512knl.obj', '@BASENAME@_avx512skx.obj' ]
+                          '@BASENAME@_avx512skx.obj' ]
+          if ispc_has_knights_landing_target
+            outputnames += ['@BASENAME@_avx512knl.obj']
+          endif
         endif
       else
         ispc_extra_args += ['--pic']
@@ -344,10 +354,16 @@ if get_option('build_backends')
         if not ispc_native_only
           outputnames += ['@BASENAME@_sse2.o', '@BASENAME@_sse4.o',
                           '@BASENAME@_avx.o', '@BASENAME@_avx2.o',
-                          '@BASENAME@_avx512knl.o', '@BASENAME@_avx512skx.o' ]
+                          '@BASENAME@_avx512skx.o' ]
+          if ispc_has_knights_landing_target
+            outputnames += ['@BASENAME@_avx512knl.o']
+          endif
         endif
       endif
-      ispc_target = 'sse2-i32x8,sse4-i32x8,avx1-i32x8,avx2-i32x8,avx512knl-i32x16,avx512skx-i32x16'
+      ispc_target = 'sse2-i32x8,sse4-i32x8,avx1-i32x8,avx2-i32x8,avx512skx-i32x16'
+      if ispc_has_knights_landing_target
+        ispc_target += ',avx512knl-i32x16'
+      endif
 
       if host_machine.system() == 'android'
         ispc_extra_args += ['--target-os=android']
