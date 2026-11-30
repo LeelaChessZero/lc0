@@ -685,6 +685,17 @@ if get_option('build_backends')
 
     hip_cxxargs = ['-DUSE_HIP', '-D__HIP_PLATFORM_AMD__']
 
+    # Optional hipBLASLt acceleration: on newer AMD GPUs (e.g. gfx1200 / RDNA 4),
+    # rocBLAS ships only fallback kernels while tuned WMMA kernels live in
+    # hipBLASLt. Auto-enable when both library and header are present.
+    hipblaslt_dep = cc.find_library('hipblaslt', dirs: hip_libdirs, required: false)
+    use_hipblaslt = hipblaslt_dep.found() and cc.has_header('hipblaslt/hipblaslt.h', required: false, args: hip_args)
+    if use_hipblaslt
+      hip_deps += hipblaslt_dep
+      hip_cxxargs += '-DUSE_HIPBLASLT'
+      message('HIP: hipBLASLt enabled for accelerated GEMM dispatch')
+    endif
+
     # Resolve the target architecture: explicit -Damd_gfx wins, else autodetect
     # via rocm_agent_enumerator. The same source builds any AMD GPU architecture
     # with only -Damd_gfx changed (no source edit).
@@ -726,6 +737,9 @@ if get_option('build_backends')
 
     hip_files = ['src/neural/backends/cuda/layers.cc',
                   'src/neural/backends/cuda/network_cuda.cc']
+    if use_hipblaslt
+      hip_files += 'src/neural/backends/cuda/hipblaslt_gemm.cc'
+    endif
 
     hip_files += custom_target('hip fp32 code',
       input : 'src/neural/backends/cuda/common_kernels.cu',
