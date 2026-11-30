@@ -461,10 +461,10 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
   std::swap(encoder_buffer3, encoder_buffer);
 
   // FFN.
-  if (!(packed_ffn && batch_size == 1 &&
-        packed_ffn->Forward(layer.ffn, ffn_activation, encoder_buffer.data(),
-                            encoder_buffer4.data(), encoder_buffer3.data(),
-                            ffn_scratch_))) {
+  if (!(packed_ffn &&
+        packed_ffn->Forward(batch_size, layer.ffn, ffn_activation,
+                            encoder_buffer.data(), encoder_buffer4.data(),
+                            encoder_buffer3.data(), ffn_scratch_))) {
     FullyConnectedLayer<use_eigen>::Forward1D(
         batch_size * kSquares, embedding_size, dff_size, encoder_buffer.data(),
         layer.ffn.dense1_w.data(), layer.ffn.dense1_b.data(), ffn_activation,

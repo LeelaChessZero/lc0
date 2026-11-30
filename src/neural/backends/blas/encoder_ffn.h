@@ -78,15 +78,19 @@ class PackedFfnMatrix {
     }
   }
 
-  bool CanMultiply() const {
+  bool CanMultiply(size_t batch) const {
     if (packed_.empty()) return false;
-    Index kc = inputs_, mc = outputs_, nc = 64;
+    Index kc = inputs_, mc = outputs_, nc = 64 * batch;
     Eigen::internal::computeProductBlockingSizes<float, float>(kc, mc, nc);
-    return kc == kc_ && mc == mc_ && nc == 64;
+    // Interior row blocks must end on a full Eigen 48-row microtile.
+    // With a 4-column boundary, the last 16 rows always take Eigen's
+    // same four-column reduction, including when nc splits a board.
+    return kc == kc_ && (mc == outputs_ || mc % 48 == 0) && nc % 4 == 0;
   }
 
   // One board is 64 square tokens. The caller owns the input packing scratch.
-  void Multiply(const float* input, float* output, Buffer& scratch) const {
+  void Multiply(const float* input, float* output, Buffer& scratch,
+                bool wide) const {
     RhsMapper input_map(input, inputs_);
     OutMapper output_map(output, outputs_, 1);
     scratch.resize(kc_ * 64);
@@ -97,7 +101,19 @@ class PackedFfnMatrix {
       const int chunk = std::min<Index>(kc_, inputs_ - s);
       for (int o = 0; o < outputs_; o += 64) {
         const float* weights = packed_.data() + o * inputs_ + s * 64;
-        for (int i = 0; i < 64; i += 4) {
+        int i = 0;
+        if (wide) {
+          for (; i + 6 <= 64; i += 6) {
+            const float* x = input + i * inputs_ + s;
+            float* y = output + i * outputs_ + o;
+            if (o + 64 == outputs_) {
+              MultiplyTile<3, 6>(x, weights, y, s != 0, chunk);
+            } else {
+              MultiplyTile<4, 6>(x, weights, y, s != 0, chunk);
+            }
+          }
+        }
+        for (; i < 64; i += 4) {
           const float* x = input + i * inputs_ + s;
           float* y = output + i * outputs_ + o;
           if (o + 64 == outputs_) {
@@ -132,23 +148,23 @@ class PackedFfnMatrix {
   using MultiplyTail =
       Eigen::internal::gebp_kernel<float, float, Index, OutMapper, Traits::mr,
                                    Traits::nr, false, false>;
-  template <int Vectors>
+  template <int Vectors, int Rows = 4>
   void MultiplyTile(const float* input, const float* weights, float* output,
                     bool add, int chunk) const {
-    __m512 sums[4][Vectors];
+    __m512 sums[Rows][Vectors];
     for (auto& row : sums)
       for (auto& sum : row) sum = _mm512_setzero_ps();
     for (int j = 0; j < chunk; ++j) {
       __m512 panel[Vectors];
       for (int v = 0; v < Vectors; ++v)
         panel[v] = _mm512_loadu_ps(weights + j * 64 + v * 16);
-      for (int row = 0; row < 4; ++row) {
+      for (int row = 0; row < Rows; ++row) {
         const __m512 x = _mm512_set1_ps(input[row * inputs_ + j]);
         for (int v = 0; v < Vectors; ++v)
           sums[row][v] = _mm512_fmadd_ps(x, panel[v], sums[row][v]);
       }
     }
-    for (int row = 0; row < 4; ++row) {
+    for (int row = 0; row < Rows; ++row) {
       for (int v = 0; v < Vectors; ++v) {
         float* y = output + row * outputs_ + v * 16;
         const auto sum = sums[row][v];
@@ -169,14 +185,20 @@ class PackedEncoderFfn {
   PackedEncoderFfn(const BaseWeights::FFN& ffn, int embedding)
       : first_(ffn.dense1_w, embedding, ffn.dense1_b.size()),
         second_(ffn.dense2_w, ffn.dense1_b.size(), ffn.dense2_b.size()) {}
-  bool Forward(const BaseWeights::FFN& ffn, ActivationFunction activation,
-               const float* input, float* hidden, float* output,
-               Buffer& scratch) const {
-    if (!first_.CanMultiply() || !second_.CanMultiply()) return false;
-    first_.Multiply(input, hidden, scratch);
-    ApplyBias(ffn.dense1_b, activation, hidden);
-    second_.Multiply(hidden, output, scratch);
-    ApplyBias(ffn.dense2_b, ACTIVATION_NONE, output);
+  bool Forward(size_t batch, const BaseWeights::FFN& ffn,
+               ActivationFunction activation, const float* input, float* hidden,
+               float* output, Buffer& scratch) const {
+    if (!first_.CanMultiply(batch) || !second_.CanMultiply(batch)) return false;
+    const size_t input_stride = 64 * ffn.dense2_b.size();
+    const size_t hidden_stride = 64 * ffn.dense1_b.size();
+    for (size_t b = 0; b < batch; ++b) {
+      float* h = hidden + b * hidden_stride;
+      float* y = output + b * input_stride;
+      first_.Multiply(input + b * input_stride, h, scratch, batch != 1);
+      ApplyBias(ffn.dense1_b, activation, h);
+      second_.Multiply(h, y, scratch, batch != 1);
+      ApplyBias(ffn.dense2_b, ACTIVATION_NONE, y);
+    }
     return true;
   }
 
@@ -190,8 +212,8 @@ class PackedEncoderFfn {
   }
   PackedFfnMatrix first_, second_;
 #else
-  bool Forward(const BaseWeights::FFN&, ActivationFunction, const float*,
-               float*, float*, Buffer&) const {
+  bool Forward(size_t, const BaseWeights::FFN&, ActivationFunction,
+               const float*, float*, float*, Buffer&) const {
     return false;
   }
 #endif
