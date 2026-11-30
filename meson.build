@@ -735,6 +735,13 @@ if get_option('build_backends')
     endif
     hipcc_io_args = ['-c', '@INPUT@', '-o', '@OUTPUT@']
 
+    use_hip_fused_mha = hip_gfx.startswith('gfx12')
+    if use_hip_fused_mha
+      hip_cxxargs += '-DUSE_HIP_FUSED_MHA'
+      hipcc_args += '-DUSE_HIP_FUSED_MHA'
+      message('HIP: native gfx12 Wave32 WMMA fused MHA enabled')
+    endif
+
     hip_files = ['src/neural/backends/cuda/layers.cc',
                   'src/neural/backends/cuda/network_cuda.cc']
     if use_hipblaslt
@@ -754,6 +761,14 @@ if get_option('build_backends')
       depend_files: 'src/neural/backends/cuda/winograd_helper.inc',
       command : [hipcc, hipcc_args, hipcc_io_args]
     )
+
+    if use_hip_fused_mha
+      hip_files += custom_target('hip fused mha code',
+        input : 'src/neural/backends/cuda/hip_fused_mha.cu',
+        output : 'hip_fused_mha.hip.o',
+        command : [hipcc, hipcc_args, hipcc_io_args]
+      )
+    endif
 
     has_backends = true
   endif
