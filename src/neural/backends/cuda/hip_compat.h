@@ -37,6 +37,9 @@
 #include <hip/hip_runtime.h>
 #include <hip/library_types.h>
 #include <hipblas/hipblas.h>
+#if defined(USE_HIPBLASLT)
+#include "neural/backends/cuda/hipblaslt_gemm.h"
+#endif
 
 // fp16_kernels.cu and the fp16 bodies in winograd_helper.inc gate their device
 // code on HAS_FP16_SUPPORT. The NVIDIA build defines it only for compute
@@ -176,10 +179,7 @@ using __nv_bfloat16 = __hip_bfloat16;
 #define cublasCreate hipblasCreate
 #define cublasDestroy hipblasDestroy
 #define cublasSetStream hipblasSetStream
-#define cublasSgemm hipblasSgemm
-#define cublasSgemmStridedBatched hipblasSgemmStridedBatched
 #define cublasSgemmBatched hipblasSgemmBatched
-#define cublasGemmEx hipblasGemmEx
 #define cublasGemmBatchedEx hipblasGemmBatchedEx
 
 #define NS_BACKEND hip_backend
@@ -188,22 +188,121 @@ using __nv_bfloat16 = __hip_bfloat16;
 namespace lczero {
 namespace hip_backend {
 
+#if defined(USE_HIPBLASLT)
+inline float lc0HalfToFloat(const void* ptr) {
+  uint16_t h = 0;
+  std::memcpy(&h, ptr, sizeof(h));
+  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+  const uint32_t exp = (h >> 10) & 0x1Fu;
+  const uint32_t frac = h & 0x03FFu;
+  uint32_t f = 0;
+  if (exp == 0) {
+    if (frac != 0) {
+      // Subnormal FP16 -> normalized FP32.
+      uint32_t m = frac;
+      int e = -14;
+      while ((m & 0x0400u) == 0) {
+        m <<= 1;
+        --e;
+      }
+      f = sign | (static_cast<uint32_t>(e + 127) << 23) | ((m & 0x03FFu) << 13);
+    } else {
+      f = sign;
+    }
+  } else if (exp == 31) {
+    f = sign | 0x7F800000u | (frac << 13);
+  } else {
+    f = sign | ((exp + 112u) << 23) | (frac << 13);
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &f, sizeof(out));
+  return out;
+}
+#endif
+
 // CUDA's cublasHgemm / cublasHgemmBatched take __half*, but hipBLAS types its
 // fp16 GEMMs on hipblasHalf (uint16_t). The bit layouts are identical; these
 // shims accept the __half* the call sites already cast to and reinterpret to
-// hipblasHalf so the call sites stay unchanged.
+// hipblasHalf so the call sites stay unchanged. When hipBLASLt is enabled,
+// dispatch through hipBLASLt first to unlock tuned matrix-core kernels.
 inline hipblasStatus_t lc0HipHgemm(hipblasHandle_t handle,
                                    hipblasOperation_t transa,
                                    hipblasOperation_t transb, int m, int n,
                                    int k, const __half* alpha, const __half* A,
                                    int lda, const __half* B, int ldb,
                                    const __half* beta, __half* C, int ldc) {
+#if defined(USE_HIPBLASLT)
+  if (HipblasLtGemm(handle, transa, transb, m, n, k, lc0HalfToFloat(alpha), A,
+                    HIP_R_16F, lda, 0, B, HIP_R_16F, ldb, 0,
+                    lc0HalfToFloat(beta), C, HIP_R_16F, ldc, 0,
+                    1) == HIPBLAS_STATUS_SUCCESS) {
+    return HIPBLAS_STATUS_SUCCESS;
+  }
+#endif
   return hipblasHgemm(handle, transa, transb, m, n, k,
                       reinterpret_cast<const hipblasHalf*>(alpha),
                       reinterpret_cast<const hipblasHalf*>(A), lda,
                       reinterpret_cast<const hipblasHalf*>(B), ldb,
                       reinterpret_cast<const hipblasHalf*>(beta),
                       reinterpret_cast<hipblasHalf*>(C), ldc);
+}
+
+inline hipblasStatus_t lc0HipSgemm(hipblasHandle_t handle,
+                                   hipblasOperation_t transa,
+                                   hipblasOperation_t transb, int m, int n,
+                                   int k, const float* alpha, const float* A,
+                                   int lda, const float* B, int ldb,
+                                   const float* beta, float* C, int ldc) {
+#if defined(USE_HIPBLASLT)
+  if (HipblasLtGemm(handle, transa, transb, m, n, k, *alpha, A, HIP_R_32F, lda,
+                    0, B, HIP_R_32F, ldb, 0, *beta, C, HIP_R_32F, ldc, 0,
+                    1) == HIPBLAS_STATUS_SUCCESS) {
+    return HIPBLAS_STATUS_SUCCESS;
+  }
+#endif
+  return hipblasSgemm(handle, transa, transb, m, n, k, alpha, A, lda, B, ldb,
+                      beta, C, ldc);
+}
+
+inline hipblasStatus_t lc0HipSgemmStridedBatched(
+    hipblasHandle_t handle, hipblasOperation_t transa,
+    hipblasOperation_t transb, int m, int n, int k, const float* alpha,
+    const float* A, int lda, long long int strideA, const float* B, int ldb,
+    long long int strideB, const float* beta, float* C, int ldc,
+    long long int strideC, int batchCount) {
+#if defined(USE_HIPBLASLT)
+  if (HipblasLtGemm(handle, transa, transb, m, n, k, *alpha, A, HIP_R_32F, lda,
+                    strideA, B, HIP_R_32F, ldb, strideB, *beta, C, HIP_R_32F,
+                    ldc, strideC, batchCount) == HIPBLAS_STATUS_SUCCESS) {
+    return HIPBLAS_STATUS_SUCCESS;
+  }
+#endif
+  return hipblasSgemmStridedBatched(handle, transa, transb, m, n, k, alpha, A,
+                                    lda, strideA, B, ldb, strideB, beta, C, ldc,
+                                    strideC, batchCount);
+}
+
+inline hipblasStatus_t lc0HipGemmEx(
+    hipblasHandle_t handle, hipblasOperation_t transa,
+    hipblasOperation_t transb, int m, int n, int k, const void* alpha,
+    const void* A, hipDataType aType, int lda, const void* B, hipDataType bType,
+    int ldb, const void* beta, void* C, hipDataType cType, int ldc,
+    hipblasComputeType_t computeType, hipblasGemmAlgo_t algo) {
+#if defined(USE_HIPBLASLT)
+  const float alpha_f = (computeType == HIPBLAS_COMPUTE_16F)
+                            ? lc0HalfToFloat(alpha)
+                            : *static_cast<const float*>(alpha);
+  const float beta_f = (computeType == HIPBLAS_COMPUTE_16F)
+                           ? lc0HalfToFloat(beta)
+                           : *static_cast<const float*>(beta);
+  if (HipblasLtGemm(handle, transa, transb, m, n, k, alpha_f, A, aType, lda, 0,
+                    B, bType, ldb, 0, beta_f, C, cType, ldc, 0,
+                    1) == HIPBLAS_STATUS_SUCCESS) {
+    return HIPBLAS_STATUS_SUCCESS;
+  }
+#endif
+  return hipblasGemmEx(handle, transa, transb, m, n, k, alpha, A, aType, lda, B,
+                       bType, ldb, beta, C, cType, ldc, computeType, algo);
 }
 
 inline hipblasStatus_t lc0HipHgemmBatched(
@@ -244,6 +343,19 @@ inline hipblasStatus_t lc0HipGemmStridedBatchedEx(
     const void* beta, void* C, hipDataType cType, int ldc,
     long long int strideC, int batchCount, hipDataType computeType,
     hipblasGemmAlgo_t algo) {
+#if defined(USE_HIPBLASLT)
+  const float alpha_f = (computeType == HIP_R_16F)
+                            ? lc0HalfToFloat(alpha)
+                            : *static_cast<const float*>(alpha);
+  const float beta_f = (computeType == HIP_R_16F)
+                           ? lc0HalfToFloat(beta)
+                           : *static_cast<const float*>(beta);
+  if (HipblasLtGemm(handle, transa, transb, m, n, k, alpha_f, A, aType, lda,
+                    strideA, B, bType, ldb, strideB, beta_f, C, cType, ldc,
+                    strideC, batchCount) == HIPBLAS_STATUS_SUCCESS) {
+    return HIPBLAS_STATUS_SUCCESS;
+  }
+#endif
   return hipblasGemmStridedBatchedEx(
       handle, transa, transb, m, n, k, alpha, A, aType, lda, strideA, B, bType,
       ldb, strideB, beta, C, cType, ldc, strideC, batchCount,
@@ -253,9 +365,13 @@ inline hipblasStatus_t lc0HipGemmStridedBatchedEx(
 }  // namespace hip_backend
 }  // namespace lczero
 
+#define cublasGemmEx ::lczero::hip_backend::lc0HipGemmEx
 #define cublasGemmStridedBatchedEx \
   ::lczero::hip_backend::lc0HipGemmStridedBatchedEx
 #define cublasHgemm ::lczero::hip_backend::lc0HipHgemm
 #define cublasHgemmBatched ::lczero::hip_backend::lc0HipHgemmBatched
+#define cublasSgemm ::lczero::hip_backend::lc0HipSgemm
+#define cublasSgemmStridedBatched \
+  ::lczero::hip_backend::lc0HipSgemmStridedBatched
 
 #endif  // USE_HIP

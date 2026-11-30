@@ -303,7 +303,7 @@ inline CudaGraphExec<DataType>& CudaGraphExec<DataType>::operator=(
   }
   ReportCUDAErrors(
       cudaGraphInstantiate(&graph_exec_, graph.graph_, nullptr, nullptr, 0));
-#if CUDART_VERSION >= 11010
+#if CUDART_VERSION >= 11010 || defined(USE_HIP)
   ReportCUDAErrors(cudaGraphUpload(graph_exec_, graph.io_.exec_stream_));
 #endif
   return *this;

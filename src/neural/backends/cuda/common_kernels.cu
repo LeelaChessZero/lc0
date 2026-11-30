@@ -820,18 +820,16 @@ __global__ void softmax_opt_64_kernel(T* output, const T* input,
     x[0] = clamp(x[0], -kTwiceHalfMax, kTwiceHalfMax);
     x[1] = clamp(x[1], -kTwiceHalfMax, kTwiceHalfMax);
   }
-  float threadMax = max(x[0], x[1]);
+  float threadMax = fmaxf(x[0], x[1]);
   float maxval = warpMax(threadMax);
-  maxval = subgroupBroadcast0(maxval);
 
-  ex[0] = exp(x[0] - maxval);
-  ex[1] = exp(x[1] - maxval);
+  ex[0] = __expf(x[0] - maxval);
+  ex[1] = __expf(x[1] - maxval);
 
   float threadSum = ex[0] + ex[1];
   float Sum = warpReduce(threadSum);
-  Sum = subgroupBroadcast0(Sum);
 
-  const float inv_sum = 1.0f / Sum;
+  const float inv_sum = __frcp_rn(Sum);
   ex[0] = ex[0] * inv_sum;
   ex[1] = ex[1] * inv_sum;
 
@@ -913,8 +911,9 @@ void Softmax(int N, int C, T* output, const T* input, const T* input2,
 }
 
 __device__ __forceinline__ float shared_sum_for_layer_norm(float x) {
-  // compute warp-wide sum
+  // compute warp-wide sum (full butterfly leaves identical sum in all 32 lanes)
   float s = warpReduce(x);
+  if (blockDim.y == 1) return s;
 
   // warp-wide sums
   // Max product of the two dimension for the below array is 16 (512/32), but
@@ -1058,11 +1057,10 @@ __global__ void layer_norm_kernel(int N, int C, T* output, const T* input,
   }
 
   // 3. Normalize
+  const float inv_std = rsqrtf(var + ep);
+#pragma unroll
   for (int i = 0; i < 16; i++) {
-    float d = val[i] - mean;
-    float norm = d / sqrt(var + ep);
-    float op = norm * oth[i];
-    val[i] = op;
+    val[i] = (val[i] - mean) * inv_std * oth[i];
   }
 
   if (!oobThread) {

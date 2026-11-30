@@ -383,9 +383,16 @@ class CudaNetwork : public Network {
     }
 
     bool use_fused_mha = false;
-#if !defined(USE_HIP)
-    // The fused-MHA kernel is CUTLASS-only (USE_CUTLASS), which does not build on
-    // ROCm; HIP always takes the cuBLAS attention fallback, so keep this false.
+#if defined(USE_HIP)
+#if defined(USE_HIP_FUSED_MHA)
+    // Native gfx12 Wave32 WMMA fused MHA kernel (FP16 and BF16 with FP32
+    // accumulation, avoiding the FP16 overflow issue that affects CUTLASS on
+    // RELU_2 networks).
+    if (deviceProp.major == 12 && (fp16 || is_bf16)) {
+      use_fused_mha = options.GetOrDefault<bool>("fused_mha", true);
+    }
+#endif
+#else
     if (deviceProp.major >= 8 && (fp16 || is_bf16)) {
       use_fused_mha = options.GetOrDefault<bool>(
           "fused_mha",
