@@ -17,6 +17,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -26,6 +27,7 @@
 #include "neural/backends/blas/encoder.h"
 #include "neural/backends/blas/fully_connected_layer.h"
 #include "neural/backends/blas/se_unit.h"
+#include "neural/backends/blas/smolgen.h"
 #include "neural/backends/blas/winograd_convolution3.h"
 #include "neural/backends/shared/activation.h"
 #include "neural/backends/shared/winograd_filter.h"
@@ -170,6 +172,8 @@ class BlasNetwork : public Network {
     return capabilities_;
   }
 
+  const PackedSmolgen& GetSmolgen() const { return smolgen_; }
+
   int GetMiniBatchSize() const override { return 7; }
 
   bool IsCpu() const override { return true; }
@@ -196,6 +200,7 @@ class BlasNetwork : public Network {
   // A cap on the max batch size since it consumes a lot of memory
   static constexpr auto kHardMaxBatchSize = 2048;
 
+  PackedSmolgen smolgen_;
   const NetworkCapabilities capabilities_;
   MultiHeadWeights weights_;
   size_t max_batch_size_;
@@ -297,6 +302,13 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
   vec_adjust(encoder_buffer4,
              batch_size * kSquares * std::max(kSquares * heads, dff_size));
 
+  const auto& smolgen = network_->GetSmolgen();
+  const bool fuse_smolgen =
+      use_eigen && batch_size == 1 && smolgen.available() &&
+      heads == PackedSmolgen::kHeads &&
+      gen_sz_outputs == PackedSmolgen::kHeads * PackedSmolgen::kCoefficients;
+  std::array<float, PackedSmolgen::kHeads * PackedSmolgen::kCoefficients>
+      coefficients;
   // Smolgen.
   if (layer.mha.has_smolgen) {
     const float* input = &encoder_buffer[0];
@@ -332,10 +344,15 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
         layer.mha.smolgen.ln2_betas.data(), 1e-3);
 
     // Global smolgen weights.
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size * heads, gen_sz_outputs / heads, kSquares * kSquares,
-        encoder_buffer2.data(), weights_.smolgen_w.data(),
-        (const float*)nullptr, ACTIVATION_NONE, QK);
+    if (fuse_smolgen) {
+      std::copy_n(encoder_buffer2.data(), coefficients.size(),
+                  coefficients.data());
+    } else {
+      FullyConnectedLayer<use_eigen>::Forward1D(
+          batch_size * heads, gen_sz_outputs / heads, kSquares * kSquares,
+          encoder_buffer2.data(), weights_.smolgen_w.data(),
+          (const float*)nullptr, ACTIVATION_NONE, QK);
+    }
   }
 
   // Q
@@ -371,14 +388,18 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
       const float beta = layer.mha.has_smolgen ? 1.0f : 0.0f;
       if (use_eigen) {
         auto C_mat = EigenMatrixMap<float>(C, kSquares, kSquares);
-        C_mat.noalias() =
-            beta * C_mat +
+        const auto product =
             scaling *
-                ConstEigenStridedMatrixMap<float>(
-                    B, depth, kSquares, Eigen::OuterStride<>(heads * depth))
-                    .transpose() *
-                ConstEigenStridedMatrixMap<float>(
-                    A, depth, kSquares, Eigen::OuterStride<>(heads * depth));
+            ConstEigenStridedMatrixMap<float>(
+                B, depth, kSquares, Eigen::OuterStride<>(heads * depth))
+                .transpose() *
+            ConstEigenStridedMatrixMap<float>(
+                A, depth, kSquares, Eigen::OuterStride<>(heads * depth));
+        if (fuse_smolgen) {
+          C_mat.noalias() = product;
+        } else {
+          C_mat.noalias() = beta * C_mat + product;
+        }
       } else {
 #ifdef USE_BLAS
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, kSquares, kSquares,
@@ -394,15 +415,19 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
 
   // Apply Softmax.
   float* QK = &encoder_buffer4[0];
-  for (size_t h = 0; h < batch_size * heads * kSquares * kSquares;
-       h += kSquares) {
+  if (fuse_smolgen) {
+    smolgen.AddAndSoftmax(coefficients.data(), QK);
+  } else {
+    for (size_t h = 0; h < batch_size * heads * kSquares * kSquares;
+         h += kSquares) {
 #if defined(USE_ISPC)
-    if (!use_eigen) {
-      ispc::SoftmaxActivation(kSquares, QK + h, QK + h);
-      continue;
-    }
+      if (!use_eigen) {
+        ispc::SoftmaxActivation(kSquares, QK + h, QK + h);
+        continue;
+      }
 #endif
-    SoftmaxActivation(kSquares, QK + h, QK + h);
+      SoftmaxActivation(kSquares, QK + h, QK + h);
+    }
   }
 
   // V
@@ -1060,6 +1085,14 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   if (weights_.value_heads.count(value_head_) == 0) {
     throw Exception("The value head you specified '" + value_head_ +
                     "' does not exist in this net.");
+  }
+
+  if constexpr (use_eigen) {
+    if (weights_.encoder_head_count == PackedSmolgen::kHeads ||
+        weights_.policy_heads.at(policy_head_).pol_encoder_head_count ==
+            PackedSmolgen::kHeads) {
+      smolgen_.Pack(weights_.smolgen_w);
+    }
   }
 
   if (conv_policy_) {
