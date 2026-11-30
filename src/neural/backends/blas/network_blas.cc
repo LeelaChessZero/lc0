@@ -17,7 +17,6 @@
  */
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -133,6 +132,7 @@ class BlasComputation : public NetworkComputation {
   // Number of used planes with convolutional policy.
   // The real number of planes is higher because of padding.
   static constexpr auto kPolicyUsedPlanes = 73;
+  std::vector<float> smolgen_coefficients_;
 
   const MultiHeadWeights& weights_;
   size_t max_batch_size_;
@@ -304,11 +304,8 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
 
   const auto& smolgen = network_->GetSmolgen();
   const bool fuse_smolgen =
-      use_eigen && batch_size == 1 && smolgen.available() &&
-      heads == PackedSmolgen::kHeads &&
+      use_eigen && smolgen.available() && heads == PackedSmolgen::kHeads &&
       gen_sz_outputs == PackedSmolgen::kHeads * PackedSmolgen::kCoefficients;
-  std::array<float, PackedSmolgen::kHeads * PackedSmolgen::kCoefficients>
-      coefficients;
   // Smolgen.
   if (layer.mha.has_smolgen) {
     const float* input = &encoder_buffer[0];
@@ -345,8 +342,10 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
 
     // Global smolgen weights.
     if (fuse_smolgen) {
-      std::copy_n(encoder_buffer2.data(), coefficients.size(),
-                  coefficients.data());
+      // The Q projection reuses encoder_buffer2 before the bias is consumed.
+      const size_t count = batch_size * gen_sz_outputs;
+      smolgen_coefficients_.assign(encoder_buffer2.data(),
+                                   encoder_buffer2.data() + count);
     } else {
       FullyConnectedLayer<use_eigen>::Forward1D(
           batch_size * heads, gen_sz_outputs / heads, kSquares * kSquares,
@@ -416,7 +415,12 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
   // Apply Softmax.
   float* QK = &encoder_buffer4[0];
   if (fuse_smolgen) {
-    smolgen.AddAndSoftmax(coefficients.data(), QK);
+    // Both tensors store all heads of a board consecutively.
+    if (batch_size == 1) {
+      smolgen.AddAndSoftmax(smolgen_coefficients_.data(), QK);
+    } else {
+      smolgen.AddBatchAndSoftmax(batch_size, smolgen_coefficients_.data(), QK);
+    }
   } else {
     for (size_t h = 0; h < batch_size * heads * kSquares * kSquares;
          h += kSquares) {
