@@ -492,20 +492,38 @@ class HipblasLtManager {
     float best_ms = std::numeric_limits<float>::max();
     int best_idx = 0;
 
+    // Warm up the GPU clocks and hipBLASLt module loader before timing
+    // candidate 0 so early candidates aren't penalized by cold clocks.
+    for (int i = 0; i < count; ++i) {
+      if (results[i].state == HIPBLAS_STATUS_SUCCESS &&
+          results[i].workspaceSize <= kWorkspaceBytes) {
+        (void)hipblasLtMatmul(dev->lt_handle, desc, &alpha, ptrA, layA, ptrB,
+                              layB, &beta, ptrC, layC, ptrC, layC,
+                              &results[i].algo, dev->tune_ws, kWorkspaceBytes,
+                              dev->tune_stream);
+        (void)hipStreamSynchronize(dev->tune_stream);
+        break;
+      }
+    }
+
     for (int i = 0; i < count; ++i) {
       if (results[i].state != HIPBLAS_STATUS_SUCCESS) continue;
       if (results[i].workspaceSize > kWorkspaceBytes) continue;
 
-      // 1 warmup + 2 timed iterations keeps startup tuning fast while reliably
-      // separating fast WMMA tiles from suboptimal candidates.
-      hipblasStatus_t st = hipblasLtMatmul(
-          dev->lt_handle, desc, &alpha, ptrA, layA, ptrB, layB, &beta, ptrC,
-          layC, ptrC, layC, &results[i].algo, dev->tune_ws, kWorkspaceBytes,
-          dev->tune_stream);
+      // 2 warmup + 4 timed iterations reliably separate fast WMMA tiles from
+      // suboptimal candidates even for small shapes and dynamic GPU clocks.
+      hipblasStatus_t st = HIPBLAS_STATUS_SUCCESS;
+      for (int w = 0; w < 2; ++w) {
+        st = hipblasLtMatmul(dev->lt_handle, desc, &alpha, ptrA, layA, ptrB,
+                             layB, &beta, ptrC, layC, ptrC, layC,
+                             &results[i].algo, dev->tune_ws, kWorkspaceBytes,
+                             dev->tune_stream);
+        if (st != HIPBLAS_STATUS_SUCCESS) break;
+      }
       if (st != HIPBLAS_STATUS_SUCCESS) continue;
 
       if (hipEventRecord(dev->ev_start, dev->tune_stream) != hipSuccess) break;
-      constexpr int kIters = 2;
+      constexpr int kIters = 4;
       for (int it = 0; it < kIters; ++it) {
         st = hipblasLtMatmul(dev->lt_handle, desc, &alpha, ptrA, layA, ptrB,
                              layB, &beta, ptrC, layC, ptrC, layC,
