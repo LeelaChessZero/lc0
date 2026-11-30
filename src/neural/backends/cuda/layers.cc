@@ -1918,23 +1918,33 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   DataType* mha_k;
   DataType* mha_v;
 
+#if defined(USE_HIP_FUSED_MHA)
+  const bool fuse_qkv_bias = use_fused_mha_ && hipFusedMHASupported(depth);
+#else
+  constexpr bool fuse_qkv_bias = false;
+#endif
+
   {
     const int num_inputs = embedding_op_size_;
     const int num_outputs = d_model;
     const int batch = N * 64;
-    const int max_batch = max_batch_size_ * 64;
+    // When fused MHA runs, Q/K/V don't need the max_batch_size stride required
+    // by the precomputed pointer arrays, improving cache/TLB locality.
+    const int qkv_stride = fuse_qkv_bias ? batch : (max_batch_size_ * 64);
 
     mha_q = scratch;
-    mha_k = mha_q + num_outputs * max_batch;
-    mha_v = mha_k + num_outputs * max_batch;
+    mha_k = mha_q + num_outputs * qkv_stride;
+    mha_v = mha_k + num_outputs * qkv_stride;
 
     cublasXGemmStridedBatched<DataType>(
         cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch, num_inputs, 1.0f,
         mha_qkv_w, num_inputs, num_inputs * num_outputs, in_out_tensor,
-        num_inputs, 0, 0.0f, mha_q, num_outputs, num_outputs * max_batch, 3,
+        num_inputs, 0, 0.0f, mha_q, num_outputs, num_outputs * qkv_stride, 3,
         use_gemm_ex_);
-    addBiasBatched<DataType>(mha_q, mha_q, mha_qkv_b, 3, batch, num_outputs,
-                             max_batch, ACTIVATION_NONE, stream);
+    if (!fuse_qkv_bias) {
+      addBiasBatched<DataType>(mha_q, mha_q, mha_qkv_b, 3, batch, num_outputs,
+                               qkv_stride, ACTIVATION_NONE, stream);
+    }
   }
 
   // Apply split_heads() to q, k and v
@@ -1967,9 +1977,16 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     // Write attention output to buffer1 so it never aliases the smolgen bias
     // held in buffer2.
     attn_out = buffer1;
+#if defined(USE_HIP_FUSED_MHA)
+    hipFusedMHAWithQkvBias<DataType>(attn_out, mha_q, mha_k, mha_v, mha_q_b,
+                                     mha_k_b, mha_v_b,
+                                     has_smolgen_ ? buffer2 : nullptr, N,
+                                     encoder_heads_, depth, stream);
+#else
     fusedMHA<DataType>(attn_out, mha_q, mha_k, mha_v,
                        has_smolgen_ ? buffer2 : nullptr, N, encoder_heads_,
                        depth, stream);
+#endif
   } else
 #endif
   // matmul_qk = tf.matmul(q, k, transpose_b=True)
