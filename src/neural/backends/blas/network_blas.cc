@@ -24,6 +24,7 @@
 #include "neural/backends/blas/blas.h"
 #include "neural/backends/blas/convolution1.h"
 #include "neural/backends/blas/encoder.h"
+#include "neural/backends/blas/encoder_ffn.h"
 #include "neural/backends/blas/fully_connected_layer.h"
 #include "neural/backends/blas/se_unit.h"
 #include "neural/backends/blas/winograd_convolution3.h"
@@ -122,7 +123,8 @@ class BlasComputation : public NetworkComputation {
       std::vector<float>& encoder_buffer3, std::vector<float>& encoder_buffer4,
       size_t batch_size, const MultiHeadWeights::EncoderLayer& layer,
       int embedding_size, int heads, ActivationFunction smolgen_activation,
-      ActivationFunction ffn_activation, float alpha, float default_eps);
+      ActivationFunction ffn_activation, float alpha, float default_eps,
+      const PackedEncoderFfn* packed_ffn = nullptr);
 
   static constexpr auto kWidth = 8;
   static constexpr auto kHeight = 8;
@@ -132,6 +134,7 @@ class BlasComputation : public NetworkComputation {
   // The real number of planes is higher because of padding.
   static constexpr auto kPolicyUsedPlanes = 73;
 
+  PackedEncoderFfn::Buffer ffn_scratch_;
   const MultiHeadWeights& weights_;
   size_t max_batch_size_;
   std::vector<InputPlanes> planes_;
@@ -187,6 +190,10 @@ class BlasNetwork : public Network {
     }
   }
 
+  const PackedEncoderFfn* GetPackedFfn(size_t layer) const {
+    return layer < packed_ffn_.size() ? &packed_ffn_[layer] : nullptr;
+  }
+
   void ReleaseBuffers(std::unique_ptr<Buffers> buffers) {
     std::lock_guard<std::mutex> lock(buffers_lock_);
     free_buffers_.push_back(std::move(buffers));
@@ -211,6 +218,7 @@ class BlasNetwork : public Network {
   ActivationFunction ffn_activation_ = ACTIVATION_NONE;
   std::string policy_head_;
   std::string value_head_;
+  std::vector<PackedEncoderFfn> packed_ffn_;
   std::mutex buffers_lock_;
   std::vector<std::unique_ptr<Buffers>> free_buffers_;
 };
@@ -274,7 +282,8 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
     std::vector<float>& encoder_buffer3, std::vector<float>& encoder_buffer4,
     size_t batch_size, const MultiHeadWeights::EncoderLayer& layer,
     int embedding_size, int heads, ActivationFunction smolgen_activation,
-    ActivationFunction ffn_activation, float alpha, float default_eps) {
+    ActivationFunction ffn_activation, float alpha, float default_eps,
+    const PackedEncoderFfn* packed_ffn) {
   const int d_model = layer.mha.q_b.size();
   const int dff_size = layer.ffn.dense1_b.size();
   const int hidden_channels =
@@ -452,15 +461,20 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
   std::swap(encoder_buffer3, encoder_buffer);
 
   // FFN.
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, embedding_size, dff_size, encoder_buffer.data(),
-      layer.ffn.dense1_w.data(), layer.ffn.dense1_b.data(), ffn_activation,
-      encoder_buffer4.data());
+  if (!(packed_ffn && batch_size == 1 &&
+        packed_ffn->Forward(layer.ffn, ffn_activation, encoder_buffer.data(),
+                            encoder_buffer4.data(), encoder_buffer3.data(),
+                            ffn_scratch_))) {
+    FullyConnectedLayer<use_eigen>::Forward1D(
+        batch_size * kSquares, embedding_size, dff_size, encoder_buffer.data(),
+        layer.ffn.dense1_w.data(), layer.ffn.dense1_b.data(), ffn_activation,
+        encoder_buffer4.data());
 
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, dff_size, layer.ffn.dense2_b.size(),
-      encoder_buffer4.data(), layer.ffn.dense2_w.data(),
-      layer.ffn.dense2_b.data(), ACTIVATION_NONE, encoder_buffer3.data());
+    FullyConnectedLayer<use_eigen>::Forward1D(
+        batch_size * kSquares, dff_size, layer.ffn.dense2_b.size(),
+        encoder_buffer4.data(), layer.ffn.dense2_w.data(),
+        layer.ffn.dense2_b.data(), ACTIVATION_NONE, encoder_buffer3.data());
+  }
 
   // Layer Norm + skip connection.
   LayerNorm2DWithSkipConnection(batch_size * kSquares, embedding_size,
@@ -712,11 +726,12 @@ void BlasComputation<use_eigen>::ComputeBlocking() {
       }
 
       // Attention body encoders.
-      for (auto& layer : weights_.encoder) {
-        ForwardEncoderLayer(buffer1, buffer2, buffer3, head_buffer, batch_size,
-                            layer, embedding_size, weights_.encoder_head_count,
-                            smolgen_activation_, ffn_activation_, alpha,
-                            is_pe_dense_embedding_ ? 1e-3 : 1e-6);
+      for (size_t i = 0; i < weights_.encoder.size(); ++i) {
+        ForwardEncoderLayer(
+            buffer1, buffer2, buffer3, head_buffer, batch_size,
+            weights_.encoder[i], embedding_size, weights_.encoder_head_count,
+            smolgen_activation_, ffn_activation_, alpha,
+            is_pe_dense_embedding_ ? 1e-3 : 1e-6, network_->GetPackedFfn(i));
       }
     }
 
@@ -1026,6 +1041,15 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
                           ? default_activation_
                           : static_cast<ActivationFunction>(ffn_act);
   }
+
+#ifdef LC0_EIGEN_PACKED_FFN
+  if (use_eigen && attn_body_ && weights_.ip_emb_b.size() == 256) {
+    packed_ffn_.reserve(weights_.encoder.size());
+    for (const auto& layer : weights_.encoder) {
+      packed_ffn_.emplace_back(layer.ffn, weights_.ip_emb_b.size());
+    }
+  }
+#endif
 
   if (max_batch_size_ > kHardMaxBatchSize) {
     max_batch_size_ = kHardMaxBatchSize;
