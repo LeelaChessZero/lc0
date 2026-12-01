@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <unordered_map>
 #include <vector>
 
@@ -30,7 +31,9 @@ struct BaseWeights {
 
   using Vec = std::vector<float>;
   struct ConvBlock {
-    explicit ConvBlock(const pblczero::Weights::ConvBlock& block);
+    explicit ConvBlock(const pblczero::Weights::ConvBlock& block,
+                       const pblczero::Weights::Int8Site* site = nullptr,
+                       const char* name = "conv");
 
     Vec weights;
     Vec biases;
@@ -38,6 +41,14 @@ struct BaseWeights {
     Vec bn_betas;
     Vec bn_means;
     Vec bn_stddivs;
+
+    // Optional W8A8 static INT8 quantization payloads (populated when weight
+    // scales and activation quantization parameters are present and valid).
+    bool has_int8 = false;
+    std::vector<int8_t> weights_i8;
+    Vec w_scales;
+    float act_scale = 0.0f;
+    uint8_t act_zp = 0;
   };
 
   struct SEunit {
@@ -49,7 +60,10 @@ struct BaseWeights {
   };
 
   struct Residual {
-    explicit Residual(const pblczero::Weights::Residual& residual);
+    explicit Residual(const pblczero::Weights::Residual& residual,
+                      const pblczero::Weights::Int8Site* conv1_site = nullptr,
+                      const pblczero::Weights::Int8Site* conv2_site = nullptr,
+                      int block_idx = -1);
     ConvBlock conv1;
     ConvBlock conv2;
     SEunit se;
@@ -70,7 +84,10 @@ struct BaseWeights {
   };
 
   struct MHA {
-    explicit MHA(const pblczero::Weights::MHA& mha);
+    explicit MHA(const pblczero::Weights::MHA& mha,
+                 const pblczero::Weights::Int8Site* attn_in_site = nullptr,
+                 const pblczero::Weights::Int8Site* attn_out_site = nullptr,
+                 const char* name = "mha");
     Vec q_w;
     Vec q_b;
     Vec k_w;
@@ -81,18 +98,57 @@ struct BaseWeights {
     Vec dense_b;
     Smolgen smolgen;
     bool has_smolgen;
+
+    // Optional W8A8 static INT8 quantization payloads (populated when weight
+    // scales and activation quantization parameters are present and valid).
+    bool has_qkv_int8 = false;
+    bool has_dense_int8 = false;
+    std::vector<int8_t> q_w_i8;
+    std::vector<int8_t> k_w_i8;
+    std::vector<int8_t> v_w_i8;
+    std::vector<int8_t> dense_w_i8;
+    Vec q_w_scales;
+    Vec k_w_scales;
+    Vec v_w_scales;
+    Vec dense_w_scales;
+    float qkv_act_scale = 0.0f;
+    uint8_t qkv_act_zp = 0;
+    float dense_act_scale = 0.0f;
+    uint8_t dense_act_zp = 0;
   };
 
   struct FFN {
-    explicit FFN(const pblczero::Weights::FFN& mha);
+    explicit FFN(const pblczero::Weights::FFN& ffn,
+                 const pblczero::Weights::Int8Site* ffn_in_site = nullptr,
+                 const pblczero::Weights::Int8Site* ffn_mid_site = nullptr,
+                 const char* name = "ffn");
     Vec dense1_w;
     Vec dense1_b;
     Vec dense2_w;
     Vec dense2_b;
+
+    // Optional W8A8 static INT8 quantization payloads (populated when weight
+    // scales and activation quantization parameters are present and valid).
+    bool has_dense1_int8 = false;
+    bool has_dense2_int8 = false;
+    std::vector<int8_t> dense1_w_i8;
+    std::vector<int8_t> dense2_w_i8;
+    Vec dense1_w_scales;
+    Vec dense2_w_scales;
+    float dense1_act_scale = 0.0f;
+    uint8_t dense1_act_zp = 0;
+    float dense2_act_scale = 0.0f;
+    uint8_t dense2_act_zp = 0;
   };
 
   struct EncoderLayer {
-    explicit EncoderLayer(const pblczero::Weights::EncoderLayer& encoder);
+    explicit EncoderLayer(
+        const pblczero::Weights::EncoderLayer& encoder,
+        const pblczero::Weights::Int8Site* attn_in_site = nullptr,
+        const pblczero::Weights::Int8Site* attn_out_site = nullptr,
+        const pblczero::Weights::Int8Site* ffn_in_site = nullptr,
+        const pblczero::Weights::Int8Site* ffn_mid_site = nullptr,
+        int block_idx = -1);
     MHA mha;
     Vec ln1_gammas;
     Vec ln1_betas;
@@ -233,5 +289,10 @@ enum InputEmbedding {
   INPUT_EMBEDDING_PE_MAP = 1,
   INPUT_EMBEDDING_PE_DENSE = 2,
 };
+
+// Fast protobuf-only checks (no weight decoding) for W8A8 INT8 layers.
+bool WeightsHaveInt8Residual(const pblczero::Weights& weights);
+bool WeightsHaveInt8Encoders(const pblczero::Weights& weights);
+bool WeightsHaveInt8(const pblczero::Weights& weights);
 
 }  // namespace lczero

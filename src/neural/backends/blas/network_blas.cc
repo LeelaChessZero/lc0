@@ -1,6 +1,6 @@
 /*
  This file is part of Leela Chess Zero.
- Copyright (C) 2018-2023 The LCZero Authors
+ Copyright (C) 2018-2026 The LCZero Authors
 
  Leela Chess is free software: you can redistribute it and/or modify
  it under the terms of the GNU General Public License as published by
@@ -20,13 +20,11 @@
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <memory>
+#include <mutex>
 
 #include "neural/backends/blas/blas.h"
-#include "neural/backends/blas/convolution1.h"
-#include "neural/backends/blas/encoder.h"
-#include "neural/backends/blas/fully_connected_layer.h"
-#include "neural/backends/blas/se_unit.h"
-#include "neural/backends/blas/winograd_convolution3.h"
+#include "neural/backends/blas/layers.h"
 #include "neural/backends/shared/activation.h"
 #include "neural/backends/shared/winograd_filter.h"
 #include "neural/factory.h"
@@ -40,19 +38,30 @@
 #include <omp.h>
 #endif
 
-#ifdef USE_ISPC
-#include "activation_ispc.h"
-#endif
-
 namespace lczero {
+namespace blas_backend {
 namespace {
 
-struct Buffers {
-  std::vector<float> buffer1;
-  std::vector<float> buffer2;
-  std::vector<float> buffer3;
-  std::vector<float> buffer4;
-};
+// Number of layers stored with INT8 weights.
+size_t CountInt8Layers(const MultiHeadWeights& weights,
+                       const MultiHeadWeights::PolicyHead& policy_head) {
+  size_t layers = 0;
+  for (const auto& residual : weights.residual) {
+    layers += residual.conv1.has_int8 + residual.conv2.has_int8;
+  }
+  const auto count_encoders =
+      [&layers](const std::vector<MultiHeadWeights::EncoderLayer>& encoders) {
+        for (const auto& encoder : encoders) {
+          layers += 3 * encoder.mha.has_qkv_int8 + encoder.mha.has_dense_int8 +
+                    encoder.ffn.has_dense1_int8 + encoder.ffn.has_dense2_int8;
+        }
+      };
+  count_encoders(weights.encoder);
+  count_encoders(policy_head.pol_encoder);
+  return layers;
+}
+
+enum class BlasPrecision { kFp32, kInt8 };
 
 template <bool use_eigen>
 class BlasNetwork;
@@ -60,18 +69,7 @@ class BlasNetwork;
 template <bool use_eigen>
 class BlasComputation : public NetworkComputation {
  public:
-  BlasComputation(BlasNetwork<use_eigen>* network,
-                  const MultiHeadWeights& weights,
-                  const std::string policy_head, const std::string value_head,
-                  const size_t max_batch_size, const bool wdl,
-                  const bool moves_left, const bool conv_policy,
-                  const ActivationFunction default_activation,
-                  const ActivationFunction smolgen_activation,
-                  const ActivationFunction ffn_activation,
-                  const bool attn_policy, const bool attn_body,
-                  bool is_pe_dense_embedding, int threads);
-
-  virtual ~BlasComputation() {}
+  BlasComputation(BlasNetwork<use_eigen>* network, int threads);
 
   // Adds a sample to the batch.
   void AddInput(InputPlanes&& input) override { planes_.emplace_back(input); }
@@ -85,85 +83,43 @@ class BlasComputation : public NetworkComputation {
   // Returns Q value of @sample.
   float GetQVal(int sample) const override {
     if (wdl_) {
-      auto w = q_values_[3 * sample + 0];
-      auto l = q_values_[3 * sample + 2];
-      return w - l;
+      return values_[3 * sample + 0] - values_[3 * sample + 2];
     } else {
-      return q_values_[sample];
+      return values_[sample];
     }
   }
 
   float GetDVal(int sample) const override {
-    if (wdl_) {
-      auto d = q_values_[3 * sample + 1];
-      return d;
-    } else {
-      return 0.0f;
-    }
+    return wdl_ ? values_[3 * sample + 1] : 0.0f;
   }
 
   float GetMVal(int sample) const override {
-    if (moves_left_) {
-      return m_values_[sample];
-    } else {
-      return 0.0f;
-    }
+    return moves_left_ ? moves_left_values_[sample] : 0.0f;
   }
 
   // Returns P value @move_id of @sample.
   float GetPVal(int sample, int move_id) const override {
-    return policies_[sample][move_id];
+    return policies_[sample * kNumOutputPolicy + move_id];
   }
 
  private:
-  void EncodePlanes(const InputPlanes& sample, float* buffer);
-  void ForwardEncoderLayer(
-      std::vector<float>& encoder_buffer, std::vector<float>& encoder_buffer2,
-      std::vector<float>& encoder_buffer3, std::vector<float>& encoder_buffer4,
-      size_t batch_size, const MultiHeadWeights::EncoderLayer& layer,
-      int embedding_size, int heads, ActivationFunction smolgen_activation,
-      ActivationFunction ffn_activation, float alpha, float default_eps);
-
-  static constexpr auto kWidth = 8;
-  static constexpr auto kHeight = 8;
-  static constexpr auto kSquares = kWidth * kHeight;
-  static constexpr auto kPolicyOutputs = 1858;
-  // Number of used planes with convolutional policy.
-  // The real number of planes is higher because of padding.
-  static constexpr auto kPolicyUsedPlanes = 73;
-
-  const MultiHeadWeights& weights_;
-  size_t max_batch_size_;
-  std::vector<InputPlanes> planes_;
-  std::vector<std::vector<float>> policies_;
-  std::vector<float> q_values_;
-  std::vector<float> m_values_;
-  bool wdl_;
-  bool moves_left_;
-  bool conv_policy_;
-  bool attn_policy_;
-  bool attn_body_;
-  bool is_pe_dense_embedding_;
-  ActivationFunction default_activation_;
-  ActivationFunction smolgen_activation_;
-  ActivationFunction ffn_activation_;
-  std::string policy_head_;
-  std::string value_head_;
   BlasNetwork<use_eigen>* network_;
+  const bool wdl_;
+  const bool moves_left_;
+  std::vector<InputPlanes> planes_;
+  std::vector<float> policies_;
+  std::vector<float> values_;
+  std::vector<float> moves_left_values_;
 };
 
 template <bool use_eigen>
 class BlasNetwork : public Network {
  public:
-  BlasNetwork(const WeightsFile& weights, const OptionsDict& options);
-  virtual ~BlasNetwork() {};
+  BlasNetwork(const WeightsFile& weights, const OptionsDict& options,
+              BlasPrecision precision);
 
   std::unique_ptr<NetworkComputation> NewComputation() override {
-    return std::make_unique<BlasComputation<use_eigen>>(
-        this, weights_, policy_head_, value_head_, max_batch_size_, wdl_,
-        moves_left_, conv_policy_, default_activation_, smolgen_activation_,
-        ffn_activation_, attn_policy_, attn_body_, is_pe_dense_embedding_,
-        threads_);
+    return std::make_unique<BlasComputation<use_eigen>>(this, threads_);
   }
 
   const NetworkCapabilities& GetCapabilities() const override {
@@ -176,25 +132,31 @@ class BlasNetwork : public Network {
 
   void InitThread(int id) override { Numa::BindThread(id); }
 
-  std::unique_ptr<Buffers> GetBuffers() {
-    std::lock_guard<std::mutex> lock(buffers_lock_);
-    if (free_buffers_.empty()) {
-      return std::make_unique<Buffers>();
-    } else {
-      auto buffers = std::move(free_buffers_.back());
-      free_buffers_.pop_back();
-      return buffers;
-    }
-  }
+  bool wdl() const { return wdl_; }
+  bool moves_left() const { return moves_left_; }
 
-  void ReleaseBuffers(std::unique_ptr<Buffers> buffers) {
-    std::lock_guard<std::mutex> lock(buffers_lock_);
-    free_buffers_.push_back(std::move(buffers));
-  }
+  // Runs the network on `batch_size` samples whose planes are already encoded
+  // into the first of the workspace's tensors.
+  void Forward(size_t batch_size, float* policies, float* values,
+               float* moves_left_values, Workspace<use_eigen>& workspace) const;
+
+  std::unique_ptr<Workspace<use_eigen>> GetWorkspace();
+  void ReleaseWorkspace(std::unique_ptr<Workspace<use_eigen>> workspace);
+
+  // Largest batch evaluated in one pass; bigger batches are split.
+  size_t max_batch_size() const { return max_batch_size_; }
+
+  // Floats each of the three tensors holds per sample.
+  size_t tensor_size() const { return tensor_size_; }
 
  private:
   // A cap on the max batch size since it consumes a lot of memory
   static constexpr auto kHardMaxBatchSize = 2048;
+
+  BaseLayer<use_eigen>* AddLayer(std::unique_ptr<BaseLayer<use_eigen>> layer) {
+    network_.emplace_back(std::move(layer));
+    return network_.back().get();
+  }
 
   const NetworkCapabilities capabilities_;
   MultiHeadWeights weights_;
@@ -205,784 +167,228 @@ class BlasNetwork : public Network {
   bool conv_policy_;
   bool attn_policy_;
   bool attn_body_;
-  bool is_pe_dense_embedding_;
-  ActivationFunction default_activation_ = ACTIVATION_NONE;
-  ActivationFunction smolgen_activation_ = ACTIVATION_NONE;
-  ActivationFunction ffn_activation_ = ACTIVATION_NONE;
-  std::string policy_head_;
-  std::string value_head_;
-  std::mutex buffers_lock_;
-  std::vector<std::unique_ptr<Buffers>> free_buffers_;
+  size_t num_residual_blocks_;
+  size_t residual_channels_ = 0;
+  bool use_nhwc_residual_tower_ = false;
+  bool use_int8_input_conv_ = false;
+  bool use_int8_conv_policy_ = false;
+  bool nhwc_all_heads_ = false;
+  Int8Kernel int8_kernel_ = Int8Kernel::kMkl;
+  std::unique_ptr<Int8ThreadPool> int8_pool_;
+  size_t max_convolution_input_channels_ = 0;
+  size_t max_convolution_output_channels_ = 0;
+  size_t tensor_size_ = 0;
+  // The layers, in the order Forward() runs them. Declared after weights_,
+  // since the layers hold references into it.
+  std::vector<std::unique_ptr<BaseLayer<use_eigen>>> network_;
+  std::mutex workspaces_lock_;
+  std::vector<std::unique_ptr<Workspace<use_eigen>>> free_workspaces_;
 };
 
 template <bool use_eigen>
-BlasComputation<use_eigen>::BlasComputation(
-    BlasNetwork<use_eigen>* network, const MultiHeadWeights& weights,
-    const std::string policy_head, const std::string value_head,
-    const size_t max_batch_size, const bool wdl, const bool moves_left,
-    const bool conv_policy, const ActivationFunction default_activation,
-    const ActivationFunction smolgen_activation,
-    const ActivationFunction ffn_activation, const bool attn_policy,
-    const bool attn_body, bool is_pe_dense_embedding,
-    [[maybe_unused]] int threads)
-    : weights_(weights),
-      max_batch_size_(max_batch_size),
-      policies_(0),
-      q_values_(0),
-      wdl_(wdl),
-      moves_left_(moves_left),
-      conv_policy_(conv_policy),
-      attn_policy_(attn_policy),
-      attn_body_(attn_body),
-      is_pe_dense_embedding_(is_pe_dense_embedding),
-      default_activation_(default_activation),
-      smolgen_activation_(smolgen_activation),
-      ffn_activation_(ffn_activation),
-      policy_head_(policy_head),
-      value_head_(value_head),
-      network_(network) {
+BlasComputation<use_eigen>::BlasComputation(BlasNetwork<use_eigen>* network,
+                                            [[maybe_unused]] int threads)
+    : network_(network),
+      wdl_(network->wdl()),
+      moves_left_(network->moves_left()) {
 #ifdef USE_DNNL
   omp_set_num_threads(threads);
 #endif
 }
 
-template <typename T>
-using EigenMatrixMap =
-    Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>>;
-template <typename T>
-using ConstEigenMatrixMap =
-    Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>>;
-template <typename T>
-using EigenStridedMatrixMap =
-    Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>, 0,
-               Eigen::OuterStride<>>;
-template <typename T>
-using ConstEigenStridedMatrixMap =
-    Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>, 0,
-               Eigen::OuterStride<>>;
-
-void vec_adjust(std::vector<float>& vec, size_t size) {
-  if (vec.size() < size) {
-    vec.clear();
-    vec.resize(size);
-  }
-}
-
-template <bool use_eigen>
-void BlasComputation<use_eigen>::ForwardEncoderLayer(
-    std::vector<float>& encoder_buffer, std::vector<float>& encoder_buffer2,
-    std::vector<float>& encoder_buffer3, std::vector<float>& encoder_buffer4,
-    size_t batch_size, const MultiHeadWeights::EncoderLayer& layer,
-    int embedding_size, int heads, ActivationFunction smolgen_activation,
-    ActivationFunction ffn_activation, float alpha, float default_eps) {
-  const int d_model = layer.mha.q_b.size();
-  const int dff_size = layer.ffn.dense1_b.size();
-  const int hidden_channels =
-      layer.mha.has_smolgen ? layer.mha.smolgen.compress.size() / embedding_size
-                            : 0;
-  const int hidden_sz =
-      layer.mha.has_smolgen ? layer.mha.smolgen.dense1_b.size() : 0;
-  const int gen_sz_outputs =
-      layer.mha.has_smolgen ? layer.mha.smolgen.dense2_b.size() : 0;
-
-  const int largest_batch_size = std::min(max_batch_size_, planes_.size());
-
-  vec_adjust(encoder_buffer, largest_batch_size * d_model * kSquares);
-  vec_adjust(encoder_buffer2,
-             largest_batch_size *
-                 std::max(std::max(d_model, hidden_channels) * kSquares,
-                          gen_sz_outputs));
-  vec_adjust(encoder_buffer3,
-             largest_batch_size * std::max(d_model * kSquares, hidden_sz));
-  vec_adjust(encoder_buffer4,
-             batch_size * kSquares * std::max(kSquares * heads, dff_size));
-
-  // Smolgen.
-  if (layer.mha.has_smolgen) {
-    const float* input = &encoder_buffer[0];
-    float* QK = &encoder_buffer4[0];
-
-    // Compress.
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size * kSquares, embedding_size, hidden_channels, input,
-        layer.mha.smolgen.compress.data(), (const float*)nullptr,
-        ACTIVATION_NONE, encoder_buffer2.data());
-
-    // Dense 1.
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size, kSquares * hidden_channels, hidden_sz,
-        encoder_buffer2.data(), layer.mha.smolgen.dense1_w.data(),
-        layer.mha.smolgen.dense1_b.data(), smolgen_activation,
-        encoder_buffer3.data());
-    // Layer Norm.
-    LayerNorm2DWithSkipConnection(batch_size, hidden_sz, encoder_buffer3.data(),
-                                  1.0f, (const float*)nullptr,
-                                  layer.mha.smolgen.ln1_gammas.data(),
-                                  layer.mha.smolgen.ln1_betas.data(), 1e-3);
-
-    // Dense 2.
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size, hidden_sz, gen_sz_outputs, encoder_buffer3.data(),
-        layer.mha.smolgen.dense2_w.data(), layer.mha.smolgen.dense2_b.data(),
-        smolgen_activation, encoder_buffer2.data());
-    // Layer Norm.
-    LayerNorm2DWithSkipConnection(
-        batch_size, gen_sz_outputs, encoder_buffer2.data(), 1.0f,
-        (const float*)nullptr, layer.mha.smolgen.ln2_gammas.data(),
-        layer.mha.smolgen.ln2_betas.data(), 1e-3);
-
-    // Global smolgen weights.
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size * heads, gen_sz_outputs / heads, kSquares * kSquares,
-        encoder_buffer2.data(), weights_.smolgen_w.data(),
-        (const float*)nullptr, ACTIVATION_NONE, QK);
-  }
-
-  // Q
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, embedding_size, d_model, encoder_buffer.data(),
-      layer.mha.q_w.data(), layer.mha.q_b.data(), ACTIVATION_NONE,
-      encoder_buffer2.data());
-  // K
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, embedding_size, d_model, encoder_buffer.data(),
-      layer.mha.k_w.data(), layer.mha.k_b.data(), ACTIVATION_NONE,
-      encoder_buffer3.data());
-
-  // MHA (Q, K, V)
-  const int depth = d_model / heads;
-  const float scaling = 1.0f / sqrtf(depth);
-
-  // MHA is done per batch since there's a fourth dimension introduced.
-  for (auto batch = size_t{0}; batch < batch_size; batch++) {
-    auto batchStart = batch * kSquares * d_model;
-
-    float* QK = &encoder_buffer4[batch * kSquares * kSquares * heads];
-
-    const float* Q = &encoder_buffer2[batchStart];
-    const float* K = &encoder_buffer3[batchStart];
-
-    // matmul(Q, K) for all heads per batch.
-
-    for (auto h = 0; h < heads; h++) {
-      const float* A = &Q[h * depth];
-      const float* B = &K[h * depth];
-      float* C = &QK[h * kSquares * kSquares];
-      const float beta = layer.mha.has_smolgen ? 1.0f : 0.0f;
-      if (use_eigen) {
-        auto C_mat = EigenMatrixMap<float>(C, kSquares, kSquares);
-        C_mat.noalias() =
-            beta * C_mat +
-            scaling *
-                ConstEigenStridedMatrixMap<float>(
-                    B, depth, kSquares, Eigen::OuterStride<>(heads * depth))
-                    .transpose() *
-                ConstEigenStridedMatrixMap<float>(
-                    A, depth, kSquares, Eigen::OuterStride<>(heads * depth));
-      } else {
-#ifdef USE_BLAS
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, kSquares, kSquares,
-                    depth, scaling, A, heads * depth, B, heads * depth, beta, C,
-                    kSquares);
-#else
-        // Should never get here.
-        throw Exception("Blas backend internal error");
-#endif
-      }
-    }
-  }
-
-  // Apply Softmax.
-  float* QK = &encoder_buffer4[0];
-  for (size_t h = 0; h < batch_size * heads * kSquares * kSquares;
-       h += kSquares) {
-#if defined(USE_ISPC)
-    if (!use_eigen) {
-      ispc::SoftmaxActivation(kSquares, QK + h, QK + h);
-      continue;
-    }
-#endif
-    SoftmaxActivation(kSquares, QK + h, QK + h);
-  }
-
-  // V
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, embedding_size, d_model, encoder_buffer.data(),
-      layer.mha.v_w.data(), layer.mha.v_b.data(), ACTIVATION_NONE,
-      encoder_buffer3.data());
-
-  for (auto batch = size_t{0}; batch < batch_size; batch++) {
-    auto batchStart = batch * kSquares * d_model;
-    // matmul(softmax(QK), V) for all heads per batch.
-    float* attn = &encoder_buffer2[batchStart];
-    const float* V = &encoder_buffer3[batchStart];
-    const float* QK = &encoder_buffer4[batch * kSquares * kSquares * heads];
-    for (auto h = 0; h < heads; h++) {
-      const float* A = &QK[h * kSquares * kSquares];
-      const float* B = &V[h * depth];
-      float* C = &attn[h * depth];
-      if (use_eigen) {
-        auto C_mat = EigenStridedMatrixMap<float>(
-            C, depth, kSquares, Eigen::OuterStride<>(heads * depth));
-        C_mat.noalias() =
-            ConstEigenStridedMatrixMap<float>(
-                B, depth, kSquares, Eigen::OuterStride<>(heads * depth)) *
-            ConstEigenMatrixMap<float>(A, kSquares, kSquares);
-      } else {
-#ifdef USE_BLAS
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, kSquares, depth,
-                    kSquares, 1.0f, A, kSquares, B, heads * depth, 0.0f, C,
-                    heads * depth);
-#endif
-      }
-    }
-  }
-
-  // Fully connected final MHA layer.
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, d_model, embedding_size, encoder_buffer2.data(),
-      layer.mha.dense_w.data(), layer.mha.dense_b.data(), ACTIVATION_NONE,
-      encoder_buffer3.data());
-
-  // Layer Norm + skip connection.
-  LayerNorm2DWithSkipConnection(batch_size * kSquares, embedding_size,
-                                encoder_buffer3.data(), alpha,
-                                encoder_buffer.data(), layer.ln1_gammas.data(),
-                                layer.ln1_betas.data(), default_eps);
-  std::swap(encoder_buffer3, encoder_buffer);
-
-  // FFN.
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, embedding_size, dff_size, encoder_buffer.data(),
-      layer.ffn.dense1_w.data(), layer.ffn.dense1_b.data(), ffn_activation,
-      encoder_buffer4.data());
-
-  FullyConnectedLayer<use_eigen>::Forward1D(
-      batch_size * kSquares, dff_size, layer.ffn.dense2_b.size(),
-      encoder_buffer4.data(), layer.ffn.dense2_w.data(),
-      layer.ffn.dense2_b.data(), ACTIVATION_NONE, encoder_buffer3.data());
-
-  // Layer Norm + skip connection.
-  LayerNorm2DWithSkipConnection(batch_size * kSquares, embedding_size,
-                                encoder_buffer3.data(), alpha,
-                                encoder_buffer.data(), layer.ln2_gammas.data(),
-                                layer.ln2_betas.data(), default_eps);
-  std::swap(encoder_buffer3, encoder_buffer);
-}
-
 template <bool use_eigen>
 void BlasComputation<use_eigen>::ComputeBlocking() {
-  const auto& value_head = weights_.value_heads.at(value_head_);
-  const auto& policy_head = weights_.policy_heads.at(policy_head_);
-  // Retrieve network key dimensions from the weights structure.
-  const auto num_value_channels = value_head.ip1_val_b.size();
-  const auto num_moves_channels = weights_.ip1_mov_b.size();
-  const auto num_value_input_planes =
-      attn_body_ ? value_head.ip_val_b.size() : value_head.value.biases.size();
-  const auto num_policy_input_planes = policy_head.policy.biases.size();
-  const auto num_moves_input_planes =
-      attn_body_ ? weights_.ip_mov_b.size() : weights_.moves_left.biases.size();
-  const auto num_output_policy = static_cast<size_t>(kPolicyOutputs);
-  const auto output_channels =
-      attn_body_ ? weights_.ip_emb_b.size() : weights_.input.biases.size();
-  const auto num_res_blocks = weights_.residual.size();
+  const size_t total_batches = planes_.size();
+  const size_t largest_batch_size =
+      std::min(network_->max_batch_size(), total_batches);
 
-  // max_channels is the maximum number of input channels of any
-  // convolution.
-  // Residual blocks are identical, but the first convolution might be bigger
-  // when the network has very few filters
-  // For attention body nets, input channel size is increased by positional
-  // encoding.
-  const auto enc_channels = is_pe_dense_embedding_
-                                ? weights_.ip_emb_preproc_b.size() / 64
-                                : kNumPosEncodingChannels;
-  const auto input_channels =
-      static_cast<size_t>(kInputPlanes + (attn_body_ ? enc_channels : 0));
-  const auto input_embed_dff = weights_.ip_emb_ffn.dense1_b.size();
+  policies_.resize(total_batches * kNumOutputPolicy);
+  values_.resize(total_batches * (wdl_ ? 3 : 1));
+  if (moves_left_) moves_left_values_.resize(total_batches);
 
-  const auto max_channels =
-      std::max(std::max(output_channels, input_channels), input_embed_dff);
-
-  // The policy head may increase convolution max output size.
-  const auto max_output_channels =
-      (conv_policy_ && policy_head.policy.biases.size() > output_channels)
-          ? policy_head.policy.biases.size()
-          : output_channels;
-
-  // Determine the largest batch for allocations.
-  const auto total_batches = planes_.size();
-  const auto largest_batch_size = std::min(max_batch_size_, total_batches);
-
-  /* Typically
-   input_channels = 112
-   position encoding = 64 (512 for new encoding)
-   output_channels = 192
-   max_channels = 192
-   num_value_input_planes = 32
-   num_policy_input_planes = 32
-   num_value_channels = 128
-   num_output_policy = 1858
-   */
-
-  size_t max_fc_channels = std::max(
-      num_value_channels, std::max(num_output_policy, num_moves_channels));
-  size_t max_head_planes =
-      std::max(num_policy_input_planes,
-               std::max(num_value_input_planes, num_moves_input_planes));
-  if (attn_policy_) {
-    max_head_planes = std::max(std::max(max_head_planes, size_t{67}),
-                               policy_head.ip_pol_b.size());
+  auto workspace = network_->GetWorkspace();
+  for (auto& tensor : workspace->tensors) {
+    GrowBuffer(tensor, largest_batch_size * network_->tensor_size());
   }
-
-  std::unique_ptr<Buffers> buffers = network_->GetBuffers();
-
-  // Allocate data for the whole batch.
-  std::vector<float>& buffer1 = buffers->buffer1;
-  vec_adjust(buffer1, largest_batch_size * max_channels * kSquares);
-  std::vector<float>& buffer2 = buffers->buffer2;
-  vec_adjust(buffer2, largest_batch_size * max_channels * kSquares);
-  std::vector<float>& buffer3 = buffers->buffer3;
-  vec_adjust(buffer3, largest_batch_size *
-                          std::max(max_channels * kSquares, max_fc_channels));
-  std::vector<float>& head_buffer = buffers->buffer4;
-  vec_adjust(head_buffer, largest_batch_size * max_head_planes * kSquares);
-
-  // Output values.
-  q_values_.reserve(wdl_ ? 3 * total_batches : total_batches);
-  policies_.reserve(total_batches);
-  if (moves_left_) m_values_.resize(total_batches);
-
-  WinogradConvolution3<use_eigen> convolve3(largest_batch_size, max_channels,
-                                            max_output_channels);
 
   for (size_t start = 0; start < total_batches; start += largest_batch_size) {
-    const auto batch_size = std::min(total_batches - start, largest_batch_size);
+    const size_t batch_size =
+        std::min(total_batches - start, largest_batch_size);
+    float* planes = workspace->tensors[0].data();
     for (size_t j = 0; j < batch_size; j++) {
-      EncodePlanes(planes_[start + j], &buffer1[j * kSquares * kInputPlanes]);
-    }
-
-    if (num_res_blocks > 0) {
-      // Input convolution
-      convolve3.Forward(batch_size, kInputPlanes, output_channels,
-                        buffer1.data(), weights_.input.weights.data(),
-                        buffer2.data());
-
-      BiasActivate(batch_size, output_channels, buffer2.data(),
-                   weights_.input.biases.data(), default_activation_);
-
-      // Residual tower
-      for (auto& residual : weights_.residual) {
-        const auto& conv1 = residual.conv1;
-        const auto& conv2 = residual.conv2;
-        const auto& se = residual.se;
-
-        convolve3.Forward(batch_size, output_channels, output_channels,
-                          buffer2.data(), conv1.weights.data(), buffer1.data());
-
-        BiasActivate(batch_size, output_channels, buffer1.data(),
-                     conv1.biases.data(), default_activation_);
-
-        convolve3.Forward(batch_size, output_channels, output_channels,
-                          buffer1.data(), conv2.weights.data(), buffer3.data());
-
-        if (residual.has_se) {
-          // No relu if followed by SE-unit and residual/bias is added later
-          auto se_fc_outputs = se.b1.size();
-          ApplySEUnit<use_eigen>(
-              batch_size, output_channels, se_fc_outputs, buffer3.data(),
-              conv2.biases.data(), buffer2.data(), se.w1.data(), se.b1.data(),
-              se.w2.data(), se.b2.data(), buffer2.data(), default_activation_);
-        } else {
-          BiasResidual(batch_size, output_channels, buffer2.data(),
-                       conv2.biases.data(), buffer3.data(),
-                       default_activation_);
+      for (const InputPlane& plane : planes_[start + j]) {
+        const float value = plane.value;
+        for (int i = 0; i < kSquares; i++) {
+          *(planes++) = (plane.mask & (uint64_t{1} << i)) != 0 ? value : 0;
         }
       }
     }
-
-    if (attn_body_) {
-      const auto embedding_size = weights_.ip_emb_b.size();
-      assert(embedding_size > 0);
-      const auto input_size =
-          num_res_blocks == 0 ? input_channels : weights_.input.biases.size();
-
-      if (num_res_blocks == 0) {
-        // No residual means pure transformer, so process input position
-        // encoding.
-        if (is_pe_dense_embedding_) {
-          // NCHW to NHWC conversion of 12-channel slice of input.
-          for (auto batch = size_t{0}; batch < batch_size; batch++) {
-            for (auto i = 0; i < kSquares; i++) {
-              for (size_t j = 0; j < 12; j++) {
-                buffer3[batch * kSquares * 12 + i * 12 + j] =
-                    buffer1[batch * kSquares * kInputPlanes + j * kSquares + i];
-              }
-            }
-          }
-          // Dense embedding preprocess layer.
-          FullyConnectedLayer<use_eigen>::Forward1D(
-              batch_size, kSquares * 12, weights_.ip_emb_preproc_b.size(),
-              buffer3.data(), weights_.ip_emb_preproc_w.data(),
-              weights_.ip_emb_preproc_b.data(), ACTIVATION_NONE,
-              buffer2.data());
-        }
-
-        // Preprocess for attention body.
-        for (auto batch = size_t{0}; batch < batch_size; batch++) {
-          for (auto i = 0; i < kSquares; i++) {
-            // Input NCHW to NHWC conversion.
-            for (size_t j = 0; j < kInputPlanes; j++) {
-              buffer3[batch * kSquares * input_size + i * input_size + j] =
-                  buffer1[batch * kSquares * kInputPlanes + j * kSquares + i];
-            }
-            // Position encoding concat.
-            if (is_pe_dense_embedding_) {
-              for (size_t j = kInputPlanes; j < input_size; j++) {
-                buffer3[batch * kSquares * input_size + i * input_size + j] =
-                    buffer2[batch * kSquares * enc_channels + i * enc_channels +
-                            j - kInputPlanes];
-              }
-            } else {
-              for (size_t j = kInputPlanes; j < input_size; j++) {
-                buffer3[batch * kSquares * input_size + i * input_size + j] =
-                    kPosEncoding[i][j - kInputPlanes];
-              }
-            }
-          }
-        }
-      }
-
-      // Input embedding.
-      FullyConnectedLayer<use_eigen>::Forward1D(
-          batch_size * kSquares, input_size, embedding_size, buffer3.data(),
-          weights_.ip_emb_w.data(), weights_.ip_emb_b.data(),
-          default_activation_, buffer1.data());
-
-      // Layer norm for new encoding.
-      if (is_pe_dense_embedding_) {
-        LayerNorm2DWithSkipConnection(
-            batch_size * kSquares, embedding_size, buffer1.data(), 1.0f,
-            (const float*)nullptr, weights_.ip_emb_ln_gammas.data(),
-            weights_.ip_emb_ln_betas.data(), 1e-3);
-      }
-
-      // Input gating
-      if (weights_.ip_mult_gate.size() > 0 && weights_.ip_add_gate.size() > 0) {
-        int idx;
-        for (auto batch = size_t{0}; batch < batch_size; batch++) {
-          for (auto i = 0; i < kSquares; i++) {
-            for (size_t j = 0; j < embedding_size; j++) {
-              idx = batch * kSquares * embedding_size + i * embedding_size + j;
-              buffer1[idx] =
-                  buffer1[idx] * weights_.ip_mult_gate[j * kSquares + i] +
-                  weights_.ip_add_gate[j * kSquares + i];
-            }
-          }
-        };
-      }
-
-      float alpha = (float)pow(2.0 * weights_.encoder.size(), -0.25);
-
-      // FFN in embedding for new encoding.
-      if (is_pe_dense_embedding_) {
-        const auto dff_size = weights_.ip_emb_ffn.dense1_b.size();
-        // FFN dense 1.
-        FullyConnectedLayer<use_eigen>::Forward1D(
-            batch_size * kSquares, embedding_size, dff_size, buffer1.data(),
-            weights_.ip_emb_ffn.dense1_w.data(),
-            weights_.ip_emb_ffn.dense1_b.data(), ffn_activation_,
-            buffer3.data());
-
-        // FFN dense 2.
-        FullyConnectedLayer<use_eigen>::Forward1D(
-            batch_size * kSquares, dff_size,
-            weights_.ip_emb_ffn.dense2_b.size(), buffer3.data(),
-            weights_.ip_emb_ffn.dense2_w.data(),
-            weights_.ip_emb_ffn.dense2_b.data(), ACTIVATION_NONE,
-            buffer2.data());
-
-        // Layer Norm.
-        LayerNorm2DWithSkipConnection(
-            batch_size * kSquares, weights_.ip_emb_ffn.dense2_b.size(),
-            buffer2.data(), alpha, buffer1.data(),
-            weights_.ip_emb_ffn_ln_gammas.data(),
-            weights_.ip_emb_ffn_ln_betas.data(), 1e-3);
-
-        std::swap(buffer1, buffer2);
-      }
-
-      // Attention body encoders.
-      for (auto& layer : weights_.encoder) {
-        ForwardEncoderLayer(buffer1, buffer2, buffer3, head_buffer, batch_size,
-                            layer, embedding_size, weights_.encoder_head_count,
-                            smolgen_activation_, ffn_activation_, alpha,
-                            is_pe_dense_embedding_ ? 1e-3 : 1e-6);
-      }
-    }
-
-    // Preserve buffer1 and buffer2, used for policy and moves left heads.
-    // Value head
-    if (attn_body_) {
-      FullyConnectedLayer<use_eigen>::Forward1D(
-          batch_size * kSquares, weights_.ip_emb_b.size(),
-          num_value_input_planes, buffer1.data(), value_head.ip_val_w.data(),
-          value_head.ip_val_b.data(), default_activation_, head_buffer.data());
-    } else {
-      Convolution1<use_eigen>::Forward(
-          batch_size, output_channels, num_value_input_planes, buffer2.data(),
-          value_head.value.weights.data(), head_buffer.data());
-
-      BiasActivate(batch_size, num_value_input_planes, &head_buffer[0],
-                   value_head.value.biases.data(), default_activation_);
-    }
-
-    FullyConnectedLayer<use_eigen>::Forward1D(
-        batch_size, num_value_input_planes * kSquares, num_value_channels,
-        head_buffer.data(), value_head.ip1_val_w.data(),
-        value_head.ip1_val_b.data(),
-        default_activation_,  // Activation On
-        buffer3.data());
-
-    // Now get the score
-    if (wdl_) {
-      std::vector<float> wdl(3 * batch_size);
-      FullyConnectedLayer<use_eigen>::Forward1D(
-          batch_size, num_value_channels, 3, buffer3.data(),
-          value_head.ip2_val_w.data(), value_head.ip2_val_b.data(),
-          ACTIVATION_NONE,  // Activation Off
-          wdl.data());
-
-      for (size_t j = 0; j < batch_size; j++) {
-        std::vector<float> wdl_softmax(3);
-        SoftmaxActivation(3, &wdl[j * 3], wdl_softmax.data());
-
-        q_values_.emplace_back(wdl_softmax[0]);
-        q_values_.emplace_back(wdl_softmax[1]);
-        q_values_.emplace_back(wdl_softmax[2]);
-      }
-    } else {
-      for (size_t j = 0; j < batch_size; j++) {
-        double winrate = FullyConnectedLayer<use_eigen>::Forward0D(
-                             num_value_channels, value_head.ip2_val_w.data(),
-                             &buffer3[j * num_value_channels]) +
-                         value_head.ip2_val_b[0];
-
-        q_values_.emplace_back(std::tanh(winrate));
-      }
-    }
-
-    // Moves left head.
-    if (moves_left_) {
-      if (attn_body_) {
-        FullyConnectedLayer<use_eigen>::Forward1D(
-            batch_size * kSquares, weights_.ip_emb_b.size(),
-            num_moves_input_planes, buffer1.data(), weights_.ip_mov_w.data(),
-            weights_.ip_mov_b.data(), default_activation_, head_buffer.data());
-      } else {
-        Convolution1<use_eigen>::Forward(
-            batch_size, output_channels, num_moves_input_planes, buffer2.data(),
-            weights_.moves_left.weights.data(), head_buffer.data());
-
-        BiasActivate(batch_size, num_moves_input_planes, &head_buffer[0],
-                     weights_.moves_left.biases.data(), default_activation_);
-      }
-
-      FullyConnectedLayer<use_eigen>::Forward1D(
-          batch_size, num_moves_input_planes * kSquares, num_moves_channels,
-          head_buffer.data(), weights_.ip1_mov_w.data(),
-          weights_.ip1_mov_b.data(),
-          default_activation_,  // Activation On
-          buffer3.data());
-
-      std::vector<float> output_moves_left(batch_size);
-      FullyConnectedLayer<use_eigen>::Forward1D(
-          batch_size, num_moves_channels, 1, buffer3.data(),
-          weights_.ip2_mov_w.data(), weights_.ip2_mov_b.data(),
-          ACTIVATION_RELU,  // Specifically Relu
-          &m_values_[start]);
-    }
-
-    // Policy head.
-    if (attn_policy_) {
-      if (!attn_body_) {
-        // NCHW to NHWC conversion.
-        for (auto batch = size_t{0}; batch < batch_size; batch++) {
-          for (auto i = 0; i < kSquares; i++) {
-            for (size_t j = 0; j < output_channels; j++) {
-              buffer1[batch * kSquares * output_channels + i * output_channels +
-                      j] = buffer2[batch * kSquares * output_channels +
-                                   j * kSquares + i];
-            }
-          }
-        }
-      }
-      const size_t policy_embedding_size = policy_head.ip_pol_b.size();
-      // Policy Embedding.
-      FullyConnectedLayer<use_eigen>::Forward1D(
-          batch_size * kSquares, output_channels, policy_embedding_size,
-          buffer1.data(), policy_head.ip_pol_w.data(),
-          policy_head.ip_pol_b.data(),
-          attn_body_
-              ? default_activation_
-              : ACTIVATION_SELU,  // SELU activation hardcoded for apmish nets.
-          buffer2.data());
-
-      const size_t policy_d_model = policy_head.ip2_pol_b.size();
-
-      for (auto& layer : policy_head.pol_encoder) {
-        ForwardEncoderLayer(
-            buffer2, buffer1, buffer3, head_buffer, batch_size, layer,
-            policy_embedding_size, policy_head.pol_encoder_head_count,
-            attn_body_ ? smolgen_activation_ : ACTIVATION_NONE,
-            attn_body_ ? ffn_activation_ : ACTIVATION_SELU, 1.0f, 1e-6);
-      }
-
-      // Q
-      FullyConnectedLayer<use_eigen>::Forward1D(
-          batch_size * kSquares, policy_embedding_size, policy_d_model,
-          buffer2.data(), policy_head.ip2_pol_w.data(),
-          policy_head.ip2_pol_b.data(), ACTIVATION_NONE, buffer1.data());
-      // K
-      FullyConnectedLayer<use_eigen>::Forward1D(
-          batch_size * kSquares, policy_embedding_size, policy_d_model,
-          buffer2.data(), policy_head.ip3_pol_w.data(),
-          policy_head.ip3_pol_b.data(), ACTIVATION_NONE, buffer3.data());
-      const float scaling = 1.0f / sqrtf(policy_d_model);
-      for (auto batch = size_t{0}; batch < batch_size; batch++) {
-        const float* A = &buffer1[batch * 64 * policy_d_model];
-        const float* B = &buffer3[batch * 64 * policy_d_model];
-        float* C = &head_buffer[batch * (64 * 64 + 8 * 24)];
-        if (use_eigen) {
-          auto C_mat = EigenMatrixMap<float>(C, kSquares, kSquares);
-          C_mat.noalias() =
-              scaling *
-              ConstEigenMatrixMap<float>(B, policy_d_model, kSquares)
-                  .transpose() *
-              ConstEigenMatrixMap<float>(A, policy_d_model, kSquares);
-        } else {
-#ifdef USE_BLAS
-          cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, kSquares,
-                      kSquares, policy_d_model, scaling, A, policy_d_model, B,
-                      policy_d_model, 0.0f, C, 64);
-#else
-          // Should never get here.
-          throw Exception("Blas backend internal error");
-#endif
-        }
-      }
-      // Promotion offset calculation.
-      for (auto batch = size_t{0}; batch < batch_size; batch++) {
-        float promotion_offsets[4][8];
-        // This is so small that SGEMM seems slower.
-        for (int i = 0; i < 4; i++) {
-          for (int j = 0; j < 8; j++) {
-            float sum = 0;
-            for (size_t k = 0; k < policy_d_model; k++) {
-              sum += buffer3[batch * kSquares * policy_d_model +
-                             (56 + j) * policy_d_model + k] *
-                     policy_head.ip4_pol_w[i * policy_d_model + k];
-            }
-            promotion_offsets[i][j] = sum;
-          }
-        }
-        for (int i = 0; i < 3; i++) {
-          for (int j = 0; j < 8; j++) {
-            promotion_offsets[i][j] += promotion_offsets[3][j];
-          }
-        }
-        for (int k = 0; k < 8; k++) {      // y in cuda
-          for (int j = 0; j < 8; j++) {    // w in cuda
-            for (int i = 0; i < 3; i++) {  // c in cuda
-              head_buffer[batch * (64 * 64 + 8 * 24) + 64 * 64 + 24 * k +
-                          3 * j + i] = head_buffer[batch * (64 * 64 + 8 * 24) +
-                                                   (48 + k) * 64 + 56 + j] +
-                                       promotion_offsets[i][j];
-            }
-          }
-        }
-      }
-      // Mapping from attention policy to lc0 policy
-      for (auto batch = size_t{0}; batch < batch_size; batch++) {
-        std::vector<float> policy(num_output_policy);
-        for (auto i = 0; i < 64 * 64 + 8 * 24; i++) {
-          auto j = kAttnPolicyMap[i];
-          if (j >= 0) {
-            policy[j] = head_buffer[batch * (64 * 64 + 8 * 24) + i];
-          }
-        }
-        policies_.emplace_back(std::move(policy));
-      }
-    } else if (conv_policy_) {
-      assert(!attn_body_);  // not supported with attention body
-      convolve3.Forward(batch_size, output_channels, output_channels,
-                        buffer2.data(), policy_head.policy1.weights.data(),
-                        buffer1.data());
-
-      BiasActivate(batch_size, output_channels, buffer1.data(),
-                   policy_head.policy1.biases.data(), default_activation_);
-
-      convolve3.Forward(batch_size, output_channels, num_policy_input_planes,
-                        buffer1.data(), policy_head.policy.weights.data(),
-                        head_buffer.data());
-
-      BiasActivate(batch_size, num_policy_input_planes, head_buffer.data(),
-                   policy_head.policy.biases.data(), ACTIVATION_NONE);
-
-      // Mapping from convolutional policy to lc0 policy
-      for (auto batch = size_t{0}; batch < batch_size; batch++) {
-        std::vector<float> policy(num_output_policy);
-        for (auto i = 0; i < kPolicyUsedPlanes * kSquares; i++) {
-          auto j = kConvPolicyMap[i];
-          if (j >= 0) {
-            policy[j] =
-                head_buffer[batch * num_policy_input_planes * kSquares + i];
-          }
-        }
-        policies_.emplace_back(std::move(policy));
-      }
-
-    } else {
-      assert(!attn_body_);  // not supported with attention body
-      Convolution1<use_eigen>::Forward(
-          batch_size, output_channels, num_policy_input_planes, buffer2.data(),
-          policy_head.policy.weights.data(), head_buffer.data());
-
-      BiasActivate(batch_size, num_policy_input_planes, &head_buffer[0],
-                   policy_head.policy.biases.data(), default_activation_);
-
-      FullyConnectedLayer<use_eigen>::Forward1D(
-          batch_size, num_policy_input_planes * kSquares, num_output_policy,
-          head_buffer.data(), policy_head.ip_pol_w.data(),
-          policy_head.ip_pol_b.data(),
-          ACTIVATION_NONE,  // Activation Off
-          buffer3.data());
-
-      for (size_t j = 0; j < batch_size; j++) {
-        std::vector<float> policy(num_output_policy);
-
-        // Get the moves
-        policy.assign(buffer3.begin() + j * num_output_policy,
-                      buffer3.begin() + (j + 1) * num_output_policy);
-        policies_.emplace_back(std::move(policy));
-      }
-    }
+    network_->Forward(batch_size, &policies_[start * kNumOutputPolicy],
+                      &values_[start * (wdl_ ? 3 : 1)],
+                      moves_left_ ? &moves_left_values_[start] : nullptr,
+                      *workspace);
   }
-  network_->ReleaseBuffers(std::move(buffers));
+  network_->ReleaseWorkspace(std::move(workspace));
 }
 
 template <bool use_eigen>
-void BlasComputation<use_eigen>::EncodePlanes(const InputPlanes& sample,
-                                              float* buffer) {
-  for (const InputPlane& plane : sample) {
-    const float value = plane.value;
-    for (auto i = 0; i < kSquares; i++)
-      *(buffer++) = (plane.mask & (((uint64_t)1) << i)) != 0 ? value : 0;
+void BlasNetwork<use_eigen>::Forward(size_t batch_size, float* policies,
+                                     float* values, float* moves_left_values,
+                                     Workspace<use_eigen>& workspace) const {
+#ifdef USE_MKL
+  struct MklLocalThreadsGuard {
+    bool active = false;
+    explicit MklLocalThreadsGuard(bool enable) : active(enable) {
+      if (active) mkl_set_num_threads_local(1);
+    }
+    ~MklLocalThreadsGuard() {
+      if (active) mkl_set_num_threads_local(0);
+    }
+  } mkl_guard(int8_pool_ != nullptr);
+#endif
+
+  float* tensors[3] = {workspace.tensors[0].data(), workspace.tensors[1].data(),
+                       workspace.tensors[2].data()};
+  size_t layer = 0;
+
+  // The planes are in tensors[0]; `flow` is the body's output.
+  int flow = 0;
+  if (num_residual_blocks_ > 0) {
+    if (use_int8_input_conv_) {
+      // SmoothQuant-109 INT8 input conv writes NHWC directly into tensors[2].
+      network_[layer++]->Eval(batch_size, tensors[2], tensors[0], nullptr,
+                              workspace);
+      for (size_t block = 0; block < num_residual_blocks_; block++) {
+        network_[layer++]->Eval(batch_size, tensors[2], tensors[2], nullptr,
+                                workspace);  // residual block, in place NHWC
+      }
+      if (!nhwc_all_heads_) {
+        NhwcToNchwFast(batch_size, residual_channels_, tensors[2], tensors[1],
+                       workspace.int8.pool);
+      }
+    } else if (use_nhwc_residual_tower_) {
+      network_[layer++]->Eval(batch_size, tensors[1], tensors[0], nullptr,
+                              workspace);  // input conv
+      NchwToNhwcFast(batch_size, residual_channels_, tensors[1], tensors[2],
+                     workspace.int8.pool);
+      for (size_t block = 0; block < num_residual_blocks_; block++) {
+        network_[layer++]->Eval(batch_size, tensors[2], tensors[2], nullptr,
+                                workspace);  // residual block, in place NHWC
+      }
+      if (!nhwc_all_heads_) {
+        NhwcToNchwFast(batch_size, residual_channels_, tensors[2], tensors[1],
+                       workspace.int8.pool);
+      }
+    } else {
+      network_[layer++]->Eval(batch_size, tensors[1], tensors[0], nullptr,
+                              workspace);  // input conv
+      for (size_t block = 0; block < num_residual_blocks_; block++) {
+        network_[layer++]->Eval(batch_size, tensors[1], tensors[1], nullptr,
+                                workspace);  // residual block, in place
+      }
+    }
+    flow = 1;
   }
+  if (attn_body_) {
+    network_[layer++]->Eval(batch_size, tensors[2], tensors[flow], nullptr,
+                            workspace);  // entire attention body
+    flow = 2;
+  }
+  float* body = tensors[flow];
+  float* spare1 = tensors[(flow + 1) % 3];
+  float* spare2 = tensors[(flow + 2) % 3];
+  // When `nhwc_all_heads_` is true, `spare1` (`tensors[2]`) holds the read-only
+  // NHWC residual tower output across all heads, while `body` (`tensors[1]`)
+  // and `spare2` (`tensors[0]`) are free scratch buffers.
+  const float* head_body = nhwc_all_heads_ ? spare1 : body;
+
+  // Policy head.
+  if (attn_policy_) {
+    // When the residual tower ran in NHWC and there is no attention body,
+    // `tensors[2]` (which is `spare1`) still holds the NHWC body output, so
+    // pass it directly and write logits into `spare2` to skip NCHW->NHWC.
+    const bool direct_nhwc = use_nhwc_residual_tower_ && !attn_body_;
+    const float* pol_in = direct_nhwc ? spare1 : body;
+    float* pol_out = direct_nhwc ? spare2 : spare1;
+    network_[layer++]->Eval(batch_size, pol_out, pol_in, nullptr,
+                            workspace);  // attention policy head
+    network_[layer++]->Eval(batch_size, policies, pol_out, nullptr,
+                            workspace);  // policy map
+  } else if (conv_policy_) {
+    if (use_int8_conv_policy_) {
+      // `spare1` (`tensors[2]`) holds the NHWC residual tower output.
+      // policy1: NHWC spare1 -> NHWC spare2; policy2: NHWC spare2 -> NCHW
+      // destination (written to `body` when `nhwc_all_heads_` preserves
+      // `spare1`, else `spare1`), then PolicyMapLayer writes `policies`.
+      float* policy2_out = nhwc_all_heads_ ? body : spare1;
+      network_[layer++]->Eval(batch_size, spare2, spare1, nullptr,
+                              workspace);  // policy conv1 (NHWC -> NHWC)
+      network_[layer++]->Eval(batch_size, policy2_out, spare2, nullptr,
+                              workspace);  // policy conv2 (NHWC -> NCHW)
+      network_[layer++]->Eval(batch_size, policies, policy2_out, nullptr,
+                              workspace);  // policy map
+    } else {
+      network_[layer++]->Eval(batch_size, spare1, body, nullptr,
+                              workspace);  // policy conv1
+      network_[layer++]->Eval(batch_size, spare2, spare1, nullptr,
+                              workspace);  // policy conv2
+      network_[layer++]->Eval(batch_size, policies, spare2, nullptr,
+                              workspace);  // policy map
+    }
+  } else if (nhwc_all_heads_) {
+    network_[layer++]->Eval(batch_size, spare2, spare1, nullptr,
+                            workspace);  // policy conv (NHWC -> NHWC)
+    network_[layer++]->Eval(batch_size, policies, spare2, nullptr,
+                            workspace);  // policy dense
+  } else {
+    network_[layer++]->Eval(batch_size, spare1, body, nullptr,
+                            workspace);  // policy conv
+    network_[layer++]->Eval(batch_size, policies, spare1, nullptr,
+                            workspace);  // policy dense
+  }
+
+  // Value head.
+  network_[layer++]->Eval(batch_size, values, head_body, nullptr, workspace);
+
+  // Moves left head.
+  if (moves_left_) {
+    float* mlh_tmp1 = nhwc_all_heads_ ? body : spare1;
+    network_[layer++]->Eval(batch_size, mlh_tmp1, head_body, nullptr,
+                            workspace);  // moves left conv or embedding
+    network_[layer++]->Eval(batch_size, spare2, mlh_tmp1, nullptr,
+                            workspace);  // moves left dense 1
+    network_[layer++]->Eval(batch_size, moves_left_values, spare2, nullptr,
+                            workspace);  // moves left dense 2
+  }
+  assert(layer == network_.size());
+}
+
+template <bool use_eigen>
+std::unique_ptr<Workspace<use_eigen>> BlasNetwork<use_eigen>::GetWorkspace() {
+  std::lock_guard<std::mutex> lock(workspaces_lock_);
+  if (free_workspaces_.empty()) {
+    auto workspace = std::make_unique<Workspace<use_eigen>>(
+        max_convolution_input_channels_, max_convolution_output_channels_);
+    workspace->int8.pool = int8_pool_.get();
+    return workspace;
+  }
+  auto workspace = std::move(free_workspaces_.back());
+  free_workspaces_.pop_back();
+  workspace->int8.pool = int8_pool_.get();
+  return workspace;
+}
+
+template <bool use_eigen>
+void BlasNetwork<use_eigen>::ReleaseWorkspace(
+    std::unique_ptr<Workspace<use_eigen>> workspace) {
+  std::lock_guard<std::mutex> lock(workspaces_lock_);
+  free_workspaces_.push_back(std::move(workspace));
 }
 
 template <bool use_eigen>
 BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
-                                    const OptionsDict& options)
+                                    const OptionsDict& options,
+                                    BlasPrecision precision)
     : capabilities_{file.format().network_format().input(),
                     file.format().network_format().output(),
                     file.format().network_format().moves_left()},
@@ -1007,68 +413,282 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   attn_body_ = nf.network() == NF::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT ||
                nf.network() == NF::NETWORK_ATTENTIONBODY_WITH_MULTIHEADFORMAT;
 
-  default_activation_ = nf.default_activation() == NF::DEFAULT_ACTIVATION_MISH
-                            ? ACTIVATION_MISH
-                            : ACTIVATION_RELU;
+  const ActivationFunction default_activation =
+      nf.default_activation() == NF::DEFAULT_ACTIVATION_MISH ? ACTIVATION_MISH
+                                                             : ACTIVATION_RELU;
 
-  is_pe_dense_embedding_ =
-      static_cast<InputEmbedding>(
-          file.format().network_format().input_embedding()) ==
+  const bool is_pe_dense_embedding =
+      static_cast<InputEmbedding>(nf.input_embedding()) ==
       InputEmbedding::INPUT_EMBEDDING_PE_DENSE;
 
+  ActivationFunction smolgen_activation = ACTIVATION_NONE;
+  ActivationFunction ffn_activation = ACTIVATION_NONE;
   if (attn_body_) {
-    const auto smol_act = nf.smolgen_activation();
-    smolgen_activation_ = smol_act == NF::ACTIVATION_DEFAULT
-                              ? default_activation_
-                              : static_cast<ActivationFunction>(smol_act);
-    const auto ffn_act = nf.ffn_activation();
-    ffn_activation_ = ffn_act == NF::ACTIVATION_DEFAULT
-                          ? default_activation_
-                          : static_cast<ActivationFunction>(ffn_act);
+    const auto smolgen_setting = nf.smolgen_activation();
+    smolgen_activation = smolgen_setting == NF::ACTIVATION_DEFAULT
+                             ? default_activation
+                             : static_cast<ActivationFunction>(smolgen_setting);
+    const auto ffn_setting = nf.ffn_activation();
+    ffn_activation = ffn_setting == NF::ACTIVATION_DEFAULT
+                         ? default_activation
+                         : static_cast<ActivationFunction>(ffn_setting);
   }
 
   if (max_batch_size_ > kHardMaxBatchSize) {
     max_batch_size_ = kHardMaxBatchSize;
   }
 
-  const auto inputChannels = kInputPlanes;
-  const auto channels = static_cast<int>(weights_.input.biases.size());
-  const auto residual_blocks = weights_.residual.size();
-
-  weights_.input.weights =
-      WinogradFilterTransformF(weights_.input.weights, channels, inputChannels);
-
-  // residual blocks
-  for (size_t i = 0; i < residual_blocks; i++) {
-    auto& residual = weights_.residual[i];
-    auto& conv1 = residual.conv1;
-    auto& conv2 = residual.conv2;
-
-    conv1.weights = WinogradFilterTransformF(conv1.weights, channels, channels);
-    conv2.weights = WinogradFilterTransformF(conv2.weights, channels, channels);
-  }
-
-  policy_head_ = options.GetOrDefault<std::string>("policy_head", "vanilla");
+  const std::string policy_head =
+      options.GetOrDefault<std::string>("policy_head", "vanilla");
   // Check that selected policy head exists.
-  if (weights_.policy_heads.count(policy_head_) == 0) {
-    throw Exception("The policy head you specified '" + policy_head_ +
+  if (weights_.policy_heads.count(policy_head) == 0) {
+    throw Exception("The policy head you specified '" + policy_head +
                     "' does not exist in this net.");
   }
 
-  value_head_ = options.GetOrDefault<std::string>("value_head", "winner");
+  const std::string value_head =
+      options.GetOrDefault<std::string>("value_head", "winner");
   // Check that selected value head exists.
-  if (weights_.value_heads.count(value_head_) == 0) {
-    throw Exception("The value head you specified '" + value_head_ +
+  if (weights_.value_heads.count(value_head) == 0) {
+    throw Exception("The value head you specified '" + value_head +
                     "' does not exist in this net.");
   }
 
+  auto& policy_weights = weights_.policy_heads.at(policy_head);
+  const size_t int8_layers = CountInt8Layers(weights_, policy_weights);
+
+  // Enable W8A8 INT8 only when precision is kInt8, INT8 isn't opted out
+  // (--backend-opts=int8=false forces FP32), and either a compiled VNNI kernel
+  // or VNNI hardware + MKL INT8 is available; otherwise fall back cleanly to
+  // dequantized FP32.
+  const bool int8_opt = options.GetOrDefault<bool>("int8", true);
+  const BlasPrecision effective_precision =
+      int8_opt ? precision : BlasPrecision::kFp32;
+  bool use_int8 = false;
+  if (effective_precision == BlasPrecision::kInt8) {
+    const std::string int8_kernel_opt =
+        options.GetOrDefault<std::string>("int8_kernel", "auto");
+    const bool allow_mkl = !use_eigen && kMklInt8Available;
+    const bool explicit_kernel =
+        !int8_kernel_opt.empty() && int8_kernel_opt != "auto";
+    if (explicit_kernel) {
+      // Validate explicit int8_kernel selection first (e.g. int8_kernel=mkl
+      // on a CPU without VNNI throws because MKL INT8 saturates there).
+      const Int8Kernel selected = SelectInt8Kernel(int8_kernel_opt, allow_mkl);
+      if (int8_layers == 0) {
+        CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
+             << " requested, but the net has no INT8 layers; falling back to "
+                "FP32.";
+      } else {
+        int8_kernel_ = selected;
+        use_int8 = true;
+      }
+    } else if (!IsInt8SupportedOnHost(allow_mkl)) {
+      if (!CpuHasVnni()) {
+        CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
+             << " requested, but this CPU lacks VNNI (AVX-512 VNNI or "
+                "AVX-VNNI) and MKL INT8 saturates without VNNI; falling back "
+                "to FP32.";
+      } else {
+        CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
+             << " requested, but no VNNI or MKL INT8 kernel is available in "
+                "this build; falling back to FP32.";
+      }
+    } else if (int8_layers == 0) {
+      CERR << "WARNING: " << (use_eigen ? "eigen-int8" : "blas-int8")
+           << " requested, but the net has no INT8 layers; falling back to "
+              "FP32.";
+    } else {
+      int8_kernel_ = SelectInt8Kernel(int8_kernel_opt, allow_mkl);
+      use_int8 = true;
+    }
+  }
+  const bool net_uses_int8 = use_int8 && int8_layers > 0;
+
+  const bool vnni_kernel = (int8_kernel_ == Int8Kernel::kVnniAvx512 ||
+                            int8_kernel_ == Int8Kernel::kVnniAvx);
+  if (net_uses_int8 && vnni_kernel && threads_ > 1) {
+    int8_pool_ = std::make_unique<Int8ThreadPool>(threads_);
+  }
+
+  // 1. Transform the 3x3 convolution filters for Winograd, in place.
+  const size_t channels = weights_.input.biases.size();
+  residual_channels_ = channels;
+  num_residual_blocks_ = weights_.residual.size();
+  if (num_residual_blocks_ > 0) {
+    bool all_res_int8 = use_int8 && vnni_kernel;
+    for (const auto& residual : weights_.residual) {
+      if (!residual.conv1.has_int8 || !residual.conv2.has_int8) {
+        all_res_int8 = false;
+        break;
+      }
+    }
+    use_nhwc_residual_tower_ = all_res_int8;
+#ifdef LC0_HAS_AVX512_VNNI
+    use_int8_input_conv_ = use_nhwc_residual_tower_ &&
+                           int8_kernel_ == Int8Kernel::kVnniAvx512 &&
+                           CpuSupportsAvx512Vnni();
+#endif
+
+    if (!use_int8_input_conv_) {
+      weights_.input.weights = WinogradFilterTransformF(weights_.input.weights,
+                                                        channels, kInputPlanes);
+    }
+    for (auto& residual : weights_.residual) {
+      if (!(use_int8 && residual.conv1.has_int8)) {
+        residual.conv1.weights = WinogradFilterTransformF(
+            residual.conv1.weights, channels, channels);
+      }
+      if (!(use_int8 && residual.conv2.has_int8)) {
+        residual.conv2.weights = WinogradFilterTransformF(
+            residual.conv2.weights, channels, channels);
+      }
+    }
+    max_convolution_input_channels_ = std::max<size_t>(kInputPlanes, channels);
+    max_convolution_output_channels_ = channels;
+  }
   if (conv_policy_) {
-    auto& policy_head = weights_.policy_heads.at("vanilla");
-    policy_head.policy1.weights = WinogradFilterTransformF(
-        policy_head.policy1.weights, channels, channels);
-    auto pol_channels = policy_head.policy.biases.size();
-    policy_head.policy.weights = WinogradFilterTransformF(
-        policy_head.policy.weights, pol_channels, channels);
+#ifdef LC0_HAS_AVX512_VNNI
+    use_int8_conv_policy_ = use_nhwc_residual_tower_ && !attn_body_ &&
+                            int8_kernel_ == Int8Kernel::kVnniAvx512 &&
+                            CpuSupportsAvx512Vnni();
+#endif
+    const size_t policy_channels = policy_weights.policy.biases.size();
+    if (!use_int8_conv_policy_) {
+      policy_weights.policy1.weights = WinogradFilterTransformF(
+          policy_weights.policy1.weights, channels, channels);
+      policy_weights.policy.weights = WinogradFilterTransformF(
+          policy_weights.policy.weights, policy_channels, channels);
+    }
+    max_convolution_output_channels_ =
+        std::max(max_convolution_output_channels_, policy_channels);
+  }
+
+  const bool use_avx512_fp32 =
+#ifdef LC0_HAS_AVX512_VNNI
+      !use_eigen && CpuSupportsAvx512Vnni();
+#else
+      false;
+#endif
+  const bool policy_supports_nhwc =
+      attn_policy_ || (conv_policy_ ? use_int8_conv_policy_ : use_avx512_fp32);
+  nhwc_all_heads_ = use_avx512_fp32 && use_nhwc_residual_tower_ &&
+                    !attn_body_ && policy_supports_nhwc;
+
+  // 2. Build the network.
+  if (num_residual_blocks_ > 0) {
+    if (use_int8_input_conv_) {
+      const bool hectoplies =
+          nf.input() >= NF::INPUT_112_WITH_CANONICALIZATION_HECTOPLIES;
+      AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          weights_.input, kInputPlanes, 3, default_activation,
+          &weights_.input.weights, hectoplies ? 1.0f : 0.01f));
+    } else {
+      AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          weights_.input, kInputPlanes, 3, default_activation));
+    }
+    for (const auto& residual : weights_.residual) {
+      AddLayer(std::make_unique<ResidualBlock<use_eigen>>(
+          residual, channels, default_activation, use_int8, int8_kernel_,
+          use_nhwc_residual_tower_));
+    }
+  }
+
+  size_t body_channels = channels;
+  if (attn_body_) {
+    AddLayer(std::make_unique<AttentionBody<use_eigen>>(
+        weights_, num_residual_blocks_ > 0 ? channels : kInputPlanes,
+        num_residual_blocks_ > 0, is_pe_dense_embedding, default_activation,
+        smolgen_activation, ffn_activation, use_int8, int8_kernel_));
+    body_channels = weights_.ip_emb_b.size();
+  }
+
+  // Policy head.
+  if (attn_policy_) {
+    AddLayer(std::make_unique<AttentionPolicyHead<use_eigen>>(
+        policy_weights, weights_.smolgen_w, body_channels, attn_body_,
+        default_activation, smolgen_activation, ffn_activation, net_uses_int8,
+        int8_kernel_, use_nhwc_residual_tower_ && !attn_body_));
+    AddLayer(std::make_unique<PolicyMapLayer<use_eigen>>(
+        kAttnPolicyMap, 64 * 64 + 8 * 24, 64 * 64 + 8 * 24));
+  } else if (conv_policy_) {
+    assert(!attn_body_);  // not supported with attention body
+    if (use_int8_conv_policy_) {
+      AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          policy_weights.policy1, channels, 3, default_activation,
+          &policy_weights.policy1.weights, 1.0f, /*dynamic_int8_nhwc=*/true,
+          /*convert_output_to_nchw=*/false));
+      const auto* policy_conv = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          policy_weights.policy, channels, 3, ACTIVATION_NONE,
+          &policy_weights.policy.weights, 1.0f, /*dynamic_int8_nhwc=*/true,
+          /*convert_output_to_nchw=*/true));
+      constexpr size_t kPolicyUsedPlanes = 73;
+      AddLayer(std::make_unique<PolicyMapLayer<use_eigen>>(
+          kConvPolicyMap, kPolicyUsedPlanes * kSquares,
+          policy_conv->GetOutputSize()));
+    } else {
+      AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          policy_weights.policy1, channels, 3, default_activation));
+      const auto* policy_conv = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          policy_weights.policy, channels, 3, ACTIVATION_NONE));
+      // Number of used planes with convolutional policy. The real number of
+      // planes is higher because of padding.
+      constexpr size_t kPolicyUsedPlanes = 73;
+      AddLayer(std::make_unique<PolicyMapLayer<use_eigen>>(
+          kConvPolicyMap, kPolicyUsedPlanes * kSquares,
+          policy_conv->GetOutputSize()));
+    }
+  } else {
+    assert(!attn_body_);  // not supported with attention body
+    const auto* policy_conv = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+        policy_weights.policy, channels, 1, default_activation, nullptr, 1.0f,
+        false, false, /*input_is_nhwc=*/nhwc_all_heads_,
+        /*use_avx512_fp32=*/use_avx512_fp32));
+    AddLayer(std::make_unique<DenseLayer<use_eigen>>(
+        policy_weights.ip_pol_w, policy_weights.ip_pol_b,
+        policy_conv->GetOutputSize(), ACTIVATION_NONE,
+        /*use_avx512_fp32=*/use_avx512_fp32,
+        /*nhwc_reorder_channels=*/
+        nhwc_all_heads_ ? policy_weights.policy.biases.size() : 0));
+  }
+
+  // Value head.
+  AddLayer(std::make_unique<ValueHead<use_eigen>>(
+      weights_.value_heads.at(value_head), body_channels, attn_body_, wdl_,
+      default_activation, /*input_is_nhwc=*/nhwc_all_heads_,
+      /*use_avx512_fp32=*/use_avx512_fp32));
+
+  // Moves left head.
+  if (moves_left_) {
+    const BaseLayer<use_eigen>* moves_left_input;
+    if (attn_body_) {
+      moves_left_input = AddLayer(std::make_unique<EmbeddingLayer<use_eigen>>(
+          weights_.ip_mov_w, weights_.ip_mov_b, body_channels,
+          default_activation, use_avx512_fp32));
+    } else {
+      moves_left_input = AddLayer(std::make_unique<ConvLayer<use_eigen>>(
+          weights_.moves_left, channels, 1, default_activation, nullptr, 1.0f,
+          false, false, /*input_is_nhwc=*/nhwc_all_heads_,
+          /*use_avx512_fp32=*/use_avx512_fp32));
+    }
+    const auto* moves_left_hidden =
+        AddLayer(std::make_unique<DenseLayer<use_eigen>>(
+            weights_.ip1_mov_w, weights_.ip1_mov_b,
+            moves_left_input->GetOutputSize(), default_activation,
+            /*use_avx512_fp32=*/use_avx512_fp32,
+            /*nhwc_reorder_channels=*/
+            (!attn_body_ && nhwc_all_heads_) ? weights_.moves_left.biases.size()
+                                             : 0));
+    AddLayer(std::make_unique<DenseLayer<use_eigen>>(
+        weights_.ip2_mov_w, weights_.ip2_mov_b,
+        moves_left_hidden->GetOutputSize(), ACTIVATION_RELU,
+        /*use_avx512_fp32=*/use_avx512_fp32, /*nhwc_reorder_channels=*/0));
+  }
+
+  // 3. Size the three tensors: the planes and every layer's output must fit.
+  tensor_size_ = kInputPlanes * kSquares;
+  for (const auto& layer : network_) {
+    tensor_size_ = std::max(tensor_size_, layer->GetOutputSize());
   }
 
   if (use_eigen) {
@@ -1110,13 +730,23 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
 #endif
     CERR << "BLAS max batch size is " << max_batch_size_ << ".";
   }
+
+  if (int8_layers > 0 && use_int8) {
+    CERR << "Using W8A8 INT8 for " << int8_layers << " layers ("
+         << Int8KernelName(int8_kernel_) << ").";
+  } else if (int8_layers > 0 && effective_precision == BlasPrecision::kFp32) {
+    CERR << "The net has " << int8_layers
+         << " INT8 layers; running them in FP32 from the dequantized weights ("
+         << (use_eigen ? "eigen" : "blas") << ").";
+  }
 }
 
-template <bool use_eigen>
+template <bool use_eigen, BlasPrecision precision>
 std::unique_ptr<Network> MakeBlasNetwork(const std::optional<WeightsFile>& w,
                                          const OptionsDict& options) {
   if (!w) {
     throw Exception("The " + std::string(use_eigen ? "eigen" : "blas") +
+                    (precision == BlasPrecision::kInt8 ? "-int8" : "") +
                     " backend requires a network file.");
   }
   const WeightsFile& weights = *w;
@@ -1178,13 +808,74 @@ std::unique_ptr<Network> MakeBlasNetwork(const std::optional<WeightsFile>& w,
                       NF::InputEmbeddingFormat_Name(nf.input_embedding()) +
                       " is not supported by the BLAS backend.");
   }
-  return std::make_unique<BlasNetwork<use_eigen>>(weights, options);
+  return std::make_unique<BlasNetwork<use_eigen>>(weights, options, precision);
+}
+
+template <bool use_eigen>
+std::unique_ptr<Network> MakeBlasNetworkAuto(
+    const std::optional<WeightsFile>& w, const OptionsDict& options) {
+  const char* base = use_eigen ? "eigen" : "blas";
+  if (!w) {
+    throw Exception(std::string("The ") + base +
+                    "-auto backend requires a network file.");
+  }
+  const bool int8_opt = options.GetOrDefault<bool>("int8", true);
+  const bool allow_mkl = !use_eigen && kMklInt8Available;
+  const bool has_int8 = WeightsHaveInt8(w->weights());
+  const std::string int8_kernel_opt =
+      options.GetOrDefault<std::string>("int8_kernel", "auto");
+  const bool explicit_kernel =
+      !int8_kernel_opt.empty() && int8_kernel_opt != "auto";
+  if (int8_opt && has_int8 && explicit_kernel) {
+    // Validate explicit int8_kernel before auto fallback (e.g. mkl on non-VNNI
+    // CPU throws saturation error).
+    SelectInt8Kernel(int8_kernel_opt, allow_mkl);
+    CERR << "Switched to [" << base << "-int8]...";
+    return MakeBlasNetwork<use_eigen, BlasPrecision::kInt8>(w, options);
+  }
+  const bool int8_supported = IsInt8SupportedOnHost(allow_mkl);
+  if (int8_opt && has_int8 && int8_supported) {
+    CERR << "Switched to [" << base << "-int8]...";
+    return MakeBlasNetwork<use_eigen, BlasPrecision::kInt8>(w, options);
+  }
+  if (!int8_opt) {
+    CERR << "Switched to [" << base << "] (int8=false)...";
+  } else if (has_int8 && !int8_supported) {
+    if (!CpuHasVnni()) {
+      CERR << "No VNNI support on this CPU (MKL INT8 saturates without VNNI); "
+              "falling back to ["
+           << base << "]...";
+    } else {
+      CERR << "No VNNI" << (use_eigen ? "" : " or MKL INT8")
+           << " kernel available; falling back to [" << base << "]...";
+    }
+  } else {
+    CERR << "Switched to [" << base << "]...";
+  }
+  return MakeBlasNetwork<use_eigen, BlasPrecision::kFp32>(w, options);
+}
+
+template <bool use_eigen>
+std::unique_ptr<Network> MakeBlasInt8Network(
+    const std::optional<WeightsFile>& w, const OptionsDict& options) {
+  return MakeBlasNetwork<use_eigen, BlasPrecision::kInt8>(w, options);
+}
+
+template <bool use_eigen>
+std::unique_ptr<Network> MakeBlasFp32Network(
+    const std::optional<WeightsFile>& w, const OptionsDict& options) {
+  return MakeBlasNetwork<use_eigen, BlasPrecision::kFp32>(w, options);
 }
 
 #ifdef USE_BLAS
-REGISTER_NETWORK("blas", MakeBlasNetwork<false>, 50)
+REGISTER_NETWORK("blas-auto", MakeBlasNetworkAuto<false>, 52)
+REGISTER_NETWORK("blas", MakeBlasFp32Network<false>, 51)
+REGISTER_NETWORK("blas-int8", MakeBlasInt8Network<false>, 50)
 #endif
-REGISTER_NETWORK("eigen", MakeBlasNetwork<true>, 49)
+REGISTER_NETWORK("eigen-auto", MakeBlasNetworkAuto<true>, 49)
+REGISTER_NETWORK("eigen", MakeBlasFp32Network<true>, 48)
+REGISTER_NETWORK("eigen-int8", MakeBlasInt8Network<true>, 47)
 
 }  // namespace
+}  // namespace blas_backend
 }  // namespace lczero
