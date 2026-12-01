@@ -722,10 +722,9 @@ bool ConvBlockHasInt8(const pblczero::Weights::ConvBlock& block,
 bool MhaHasInt8(const pblczero::Weights::MHA& mha,
                 const pblczero::Weights::Int8Site* attn_in_site,
                 const pblczero::Weights::Int8Site* attn_out_site) {
-  const bool qkv_int8 = attn_in_site != nullptr &&
-                        LayerHasInt8WithScales(mha.q_w()) &&
-                        LayerHasInt8WithScales(mha.k_w()) &&
-                        LayerHasInt8WithScales(mha.v_w());
+  const bool qkv_int8 =
+      attn_in_site != nullptr && LayerHasInt8WithScales(mha.q_w()) &&
+      LayerHasInt8WithScales(mha.k_w()) && LayerHasInt8WithScales(mha.v_w());
   const bool dense_int8 =
       attn_out_site != nullptr && LayerHasInt8WithScales(mha.dense_w());
   return qkv_int8 || dense_int8;

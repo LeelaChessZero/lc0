@@ -165,6 +165,7 @@ ConvLayer<use_eigen>::ConvLayer(const MultiHeadWeights::ConvBlock& weights,
   }
 #else
   (void)raw_int8_weights;
+  (void)dynamic_int8_nhwc;
   (void)use_avx512_fp32;
 #endif
 }
@@ -480,8 +481,7 @@ EncoderBlock<use_eigen>::EncoderBlock(
 #ifdef LC0_HAS_AVX512_VNNI
   if ((mha.has_qkv_int8 || mha.has_dense_int8) && mha.has_smolgen &&
       int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) {
-    const size_t hidden_channels =
-        mha.smolgen.compress.size() / embedding_size;
+    const size_t hidden_channels = mha.smolgen.compress.size() / embedding_size;
     const size_t hidden_size = mha.smolgen.dense1_b.size();
     const size_t generated_size = mha.smolgen.dense2_b.size();
     smolgen_compress_int8_.emplace(mha.smolgen.compress.data(), hidden_channels,
@@ -583,8 +583,6 @@ bool EncoderBlock<use_eigen>::Eval(
   const bool use_fused_mha_32 = !use_eigen && (d_model / heads == 32) &&
                                 (d_model % heads == 0) &&
                                 CpuSupportsAvx512Vnni();
-#else
-  const bool use_fused_mha_32 = false;
 #endif
 
   // Smolgen.
@@ -1022,6 +1020,9 @@ bool EncoderBlock<use_eigen>::Eval(
            dyn_m);
     next_qkv_quantized = true;
   }
+#else
+  (void)next_qkv_int8;
+  (void)next_has_smol_compress;
 #endif
   if (!next_qkv_quantized) {
     run_ln(rows, embedding_size_, buffer3.data(), alpha_, flow.data(),
@@ -1286,9 +1287,9 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
 
     // Layer Norm (optionally fused with encoder[0]'s QKV quantization).
     bool qkv_quantized = false;
+#ifdef LC0_HAS_AVX512_VNNI
     const Int8Weights* first_qkv =
         !encoders_.empty() ? encoders_[0].q_int8() : nullptr;
-#ifdef LC0_HAS_AVX512_VNNI
     if (CpuSupportsAvx512Vnni()) {
       const size_t ln_rows = batch_size * kSquares;
       const size_t ln_c = ffn.dense2_b.size();

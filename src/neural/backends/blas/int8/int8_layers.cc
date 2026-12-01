@@ -757,6 +757,7 @@ void Int8Weights::RunResidualBlockNhwc(
     const Int8Weights& conv2, const float* conv2_biases,
     ActivationFunction activation, const ResidualSeParams& se,
     Int8Scratch& scratch) {
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI)
   const size_t max_threads =
       scratch.pool ? static_cast<size_t>(scratch.pool->num_threads()) : 1;
   if (scratch.conv3_scratch.size() < max_threads) {
@@ -767,9 +768,9 @@ void Int8Weights::RunResidualBlockNhwc(
 
   auto run_boards = [&](size_t b0, size_t b1, size_t tid) {
     Conv3x3ThreadScratch& thread_scratch = scratch.conv3_scratch[tid];
-    const size_t n_boards = b1 - b0;
 #ifdef LC0_HAS_AVX512_VNNI
     if (conv1.kernel_ == Int8Kernel::kVnniAvx512) {
+      const size_t n_boards = b1 - b0;
       thread_scratch.pad1.Resize(kPadSquares * padded_channels);
       thread_scratch.pad2.Resize(kPadSquares * padded_channels);
       Conv3x3ScratchView view;
@@ -797,6 +798,7 @@ void Int8Weights::RunResidualBlockNhwc(
       return;
     }
 #endif
+#ifdef LC0_HAS_AVX_VNNI
     thread_scratch.pad1.Resize(kPadSquares * padded_channels);
     thread_scratch.pad2.Resize(kPadSquares * padded_channels);
     Conv3x3ScratchView view;
@@ -815,7 +817,6 @@ void Int8Weights::RunResidualBlockNhwc(
 
     for (size_t batch = b0; batch < b1; ++batch) {
       float* board_io = tensor_nhwc + batch * kSquares * channels;
-#ifdef LC0_HAS_AVX_VNNI
       if (conv1.kernel_ == Int8Kernel::kVnniAvx) {
         ResidualBlockBoardAvx(
             channels, board_io, conv1.packed_weights_.data(),
@@ -827,9 +828,14 @@ void Int8Weights::RunResidualBlockNhwc(
             view);
         continue;
       }
-#endif
       throw Exception("RunResidualBlockNhwc called without a VNNI kernel.");
     }
+#else
+    (void)b0;
+    (void)b1;
+    (void)thread_scratch;
+    throw Exception("RunResidualBlockNhwc called without a VNNI kernel.");
+#endif
   };
 
   if (scratch.pool && scratch.pool->num_threads() > 1 && batch_size > 1) {
@@ -837,12 +843,26 @@ void Int8Weights::RunResidualBlockNhwc(
   } else {
     run_boards(0, batch_size, 0);
   }
+#else
+  (void)batch_size;
+  (void)channels;
+  (void)tensor_nhwc;
+  (void)conv1;
+  (void)conv1_biases;
+  (void)conv2;
+  (void)conv2_biases;
+  (void)activation;
+  (void)se;
+  (void)scratch;
+  throw Exception("RunResidualBlockNhwc called without a VNNI kernel.");
+#endif
 }
 
 void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
                                 float* output_nhwc, Int8Scratch& scratch,
                                 const float* biases,
                                 ActivationFunction activation) const {
+#if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI)
   const size_t input_channels = inputs_ / kFilterTaps;
   const size_t padded_channels = ((input_channels + 3) / 4) * 4;
   constexpr size_t kPadSquares = 10 * 10;
@@ -851,6 +871,10 @@ void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
   if (scratch.conv3_scratch.size() < max_threads) {
     scratch.conv3_scratch.resize(max_threads);
   }
+#ifndef LC0_HAS_AVX512_VNNI
+  (void)biases;
+  (void)activation;
+#endif
 
   auto run_boards = [&](size_t b0, size_t b1, size_t tid) {
     Conv3x3ThreadScratch& thread_scratch = scratch.conv3_scratch[tid];
@@ -888,6 +912,15 @@ void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
   } else {
     run_boards(0, batch_size, 0);
   }
+#else
+  (void)batch_size;
+  (void)input_nhwc;
+  (void)output_nhwc;
+  (void)scratch;
+  (void)biases;
+  (void)activation;
+  throw Exception("Convolve3Nhwc called without a VNNI kernel.");
+#endif
 }
 
 void Int8Weights::Convolve3NchwToNhwc(size_t batch_size,
@@ -895,6 +928,7 @@ void Int8Weights::Convolve3NchwToNhwc(size_t batch_size,
                                       float plane109_scale, float* output_nhwc,
                                       Int8Scratch& scratch, const float* biases,
                                       ActivationFunction activation) const {
+#ifdef LC0_HAS_AVX512_VNNI
   const size_t input_channels = inputs_ / kFilterTaps;
   const size_t padded_channels = ((input_channels + 3) / 4) * 4;
   constexpr size_t kPadSquares = 10 * 10;
@@ -914,7 +948,6 @@ void Int8Weights::Convolve3NchwToNhwc(size_t batch_size,
     for (size_t batch = b0; batch < b1; ++batch) {
       const float* in_board = input_nchw + batch * kSquares * input_channels;
       float* out_board = output_nhwc + batch * kSquares * outputs_;
-#ifdef LC0_HAS_AVX512_VNNI
       if (kernel_ == Int8Kernel::kVnniAvx512) {
         Conv3x3NhwcBoardAvx512(input_channels, outputs_, in_board,
                                packed_weights_.data(), output_scales_.data(),
@@ -924,7 +957,6 @@ void Int8Weights::Convolve3NchwToNhwc(size_t batch_size,
                                /*input_is_nchw=*/true, plane109_scale);
         continue;
       }
-#endif
       throw Exception("Convolve3NchwToNhwc called without an AVX512 kernel.");
     }
   };
@@ -934,6 +966,16 @@ void Int8Weights::Convolve3NchwToNhwc(size_t batch_size,
   } else {
     run_boards(0, batch_size, 0);
   }
+#else
+  (void)batch_size;
+  (void)input_nchw;
+  (void)plane109_scale;
+  (void)output_nhwc;
+  (void)scratch;
+  (void)biases;
+  (void)activation;
+  throw Exception("Convolve3NchwToNhwc called without an AVX512 kernel.");
+#endif
 }
 
 void RunGemmFp32Avx512(size_t rows, size_t outputs, size_t inputs,
