@@ -465,36 +465,40 @@ EncoderBlock<use_eigen>::EncoderBlock(
       smolgen_global_int8_(smolgen_global_int8) {
   if (!use_int8) return;
   const auto& mha = weights.mha;
-  if (mha.has_int8) {
+  if (mha.has_qkv_int8) {
     q_int8_.emplace(mha.q_w_i8, mha.q_w_scales, mha.qkv_act_scale,
                     mha.qkv_act_zp, int8_kernel);
     k_int8_.emplace(mha.k_w_i8, mha.k_w_scales, mha.qkv_act_scale,
                     mha.qkv_act_zp, int8_kernel);
     v_int8_.emplace(mha.v_w_i8, mha.v_w_scales, mha.qkv_act_scale,
                     mha.qkv_act_zp, int8_kernel);
+  }
+  if (mha.has_dense_int8) {
     dense_int8_.emplace(mha.dense_w_i8, mha.dense_w_scales, mha.dense_act_scale,
                         mha.dense_act_zp, int8_kernel);
-#ifdef LC0_HAS_AVX512_VNNI
-    if (mha.has_smolgen && int8_kernel == Int8Kernel::kVnniAvx512 &&
-        CpuSupportsAvx512Vnni()) {
-      const size_t hidden_channels =
-          mha.smolgen.compress.size() / embedding_size;
-      const size_t hidden_size = mha.smolgen.dense1_b.size();
-      const size_t generated_size = mha.smolgen.dense2_b.size();
-      smolgen_compress_int8_.emplace(mha.smolgen.compress.data(),
-                                     hidden_channels, embedding_size);
-      smolgen_dense1_int8_.emplace(mha.smolgen.dense1_w.data(), hidden_size,
-                                   kSquares * hidden_channels);
-      smolgen_dense2_int8_.emplace(mha.smolgen.dense2_w.data(), generated_size,
-                                   hidden_size);
-    }
-#endif
   }
+#ifdef LC0_HAS_AVX512_VNNI
+  if ((mha.has_qkv_int8 || mha.has_dense_int8) && mha.has_smolgen &&
+      int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) {
+    const size_t hidden_channels =
+        mha.smolgen.compress.size() / embedding_size;
+    const size_t hidden_size = mha.smolgen.dense1_b.size();
+    const size_t generated_size = mha.smolgen.dense2_b.size();
+    smolgen_compress_int8_.emplace(mha.smolgen.compress.data(), hidden_channels,
+                                   embedding_size);
+    smolgen_dense1_int8_.emplace(mha.smolgen.dense1_w.data(), hidden_size,
+                                 kSquares * hidden_channels);
+    smolgen_dense2_int8_.emplace(mha.smolgen.dense2_w.data(), generated_size,
+                                 hidden_size);
+  }
+#endif
   const auto& ffn = weights.ffn;
-  if (ffn.has_int8) {
+  if (ffn.has_dense1_int8) {
     ffn_dense1_int8_.emplace(ffn.dense1_w_i8, ffn.dense1_w_scales,
                              ffn.dense1_act_scale, ffn.dense1_act_zp,
                              int8_kernel);
+  }
+  if (ffn.has_dense2_int8) {
     ffn_dense2_int8_.emplace(ffn.dense2_w_i8, ffn.dense2_w_scales,
                              ffn.dense2_act_scale, ffn.dense2_act_zp,
                              int8_kernel);
@@ -1057,7 +1061,8 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
     bool any_int8_smolgen = false;
     size_t gen_per_head = 0;
     for (const auto& layer : weights.encoder) {
-      if (layer.mha.has_int8 && layer.mha.has_smolgen) {
+      if ((layer.mha.has_qkv_int8 || layer.mha.has_dense_int8) &&
+          layer.mha.has_smolgen) {
         any_int8_smolgen = true;
         gen_per_head =
             layer.mha.smolgen.dense2_b.size() / weights.encoder_head_count;
@@ -1072,7 +1077,8 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
     }
     bool any_int8_enc = false;
     for (const auto& layer : weights.encoder) {
-      if (layer.mha.has_int8 || layer.ffn.has_int8) {
+      if (layer.mha.has_qkv_int8 || layer.mha.has_dense_int8 ||
+          layer.ffn.has_dense1_int8 || layer.ffn.has_dense2_int8) {
         any_int8_enc = true;
         break;
       }

@@ -101,7 +101,8 @@ struct BaseWeights {
 
     // Optional W8A8 static INT8 quantization payloads (populated when weight
     // scales and activation quantization parameters are present and valid).
-    bool has_int8 = false;
+    bool has_qkv_int8 = false;
+    bool has_dense_int8 = false;
     std::vector<int8_t> q_w_i8;
     std::vector<int8_t> k_w_i8;
     std::vector<int8_t> v_w_i8;
@@ -128,7 +129,8 @@ struct BaseWeights {
 
     // Optional W8A8 static INT8 quantization payloads (populated when weight
     // scales and activation quantization parameters are present and valid).
-    bool has_int8 = false;
+    bool has_dense1_int8 = false;
+    bool has_dense2_int8 = false;
     std::vector<int8_t> dense1_w_i8;
     std::vector<int8_t> dense2_w_i8;
     Vec dense1_w_scales;

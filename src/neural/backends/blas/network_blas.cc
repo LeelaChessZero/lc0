@@ -52,7 +52,8 @@ size_t CountInt8Layers(const MultiHeadWeights& weights,
   const auto count_encoders =
       [&layers](const std::vector<MultiHeadWeights::EncoderLayer>& encoders) {
         for (const auto& encoder : encoders) {
-          layers += 4 * encoder.mha.has_int8 + 2 * encoder.ffn.has_int8;
+          layers += 3 * encoder.mha.has_qkv_int8 + encoder.mha.has_dense_int8 +
+                    encoder.ffn.has_dense1_int8 + encoder.ffn.has_dense2_int8;
         }
       };
   count_encoders(weights.encoder);

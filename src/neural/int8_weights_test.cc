@@ -241,13 +241,15 @@ TEST(Int8Weights, MapsResidualAndTransformerCalibrationSites) {
   EXPECT_FLOAT_EQ(parsed.residual[0].conv2.act_scale, 0.5f);
   EXPECT_EQ(parsed.residual[0].conv2.act_zp, 100);
 
-  EXPECT_TRUE(parsed.encoder[0].mha.has_int8);
+  EXPECT_TRUE(parsed.encoder[0].mha.has_qkv_int8);
+  EXPECT_TRUE(parsed.encoder[0].mha.has_dense_int8);
   EXPECT_FLOAT_EQ(parsed.encoder[0].mha.qkv_act_scale, 0.1f);
   EXPECT_EQ(parsed.encoder[0].mha.qkv_act_zp, 128);
   EXPECT_FLOAT_EQ(parsed.encoder[0].mha.dense_act_scale, 0.2f);
   EXPECT_EQ(parsed.encoder[0].mha.dense_act_zp, 118);
 
-  EXPECT_TRUE(parsed.encoder[0].ffn.has_int8);
+  EXPECT_TRUE(parsed.encoder[0].ffn.has_dense1_int8);
+  EXPECT_TRUE(parsed.encoder[0].ffn.has_dense2_int8);
   EXPECT_FLOAT_EQ(parsed.encoder[0].ffn.dense1_act_scale, 0.25f);
   EXPECT_EQ(parsed.encoder[0].ffn.dense1_act_zp, 42);
   EXPECT_FLOAT_EQ(parsed.encoder[0].ffn.dense2_act_scale, 0.125f);
@@ -279,7 +281,8 @@ TEST(Int8Weights, InvalidOrUnsupportedSitesFallBackToFp32WithOneLine) {
       EXPECT_FALSE(parsed.residual[0].conv1.has_int8);
     }
     if (!parsed.encoder.empty()) {
-      EXPECT_FALSE(parsed.encoder[0].mha.has_int8);
+      EXPECT_FALSE(parsed.encoder[0].mha.has_qkv_int8);
+      EXPECT_FALSE(parsed.encoder[0].mha.has_dense_int8);
     }
   };
 
@@ -347,7 +350,8 @@ TEST(Int8Weights, InvalidOrUnsupportedSitesFallBackToFp32WithOneLine) {
                           "not supported by this backend yet");
   }
 
-  // Incomplete MHA sites (ATTN_IN without ATTN_OUT).
+  // Partial MHA sites: ATTN_IN without ATTN_OUT keeps Q/K/V INT8 and dense
+  // FP32.
   {
     pblczero::Weights w;
     auto* mha = w.add_encoder()->mutable_mha();
@@ -356,8 +360,82 @@ TEST(Int8Weights, InvalidOrUnsupportedSitesFallBackToFp32WithOneLine) {
     SetInt8(mha->mutable_v_w(), std::string(4, '\x01'), {0.5f, 1.0f});
     SetInt8(mha->mutable_dense_w(), std::string(4, '\x01'), {0.5f, 1.0f});
     PopulateConvSite(&w, 0, Int8Site::ATTN_IN, {4.0f, 4.0f});
-    EXPECT_FALSE(WeightsHaveInt8Encoders(w));
-    check_single_fallback(w, "encoder[0].mha", "incomplete");
+    EXPECT_TRUE(WeightsHaveInt8Encoders(w));
+    ScopedCerrCapture cerr;
+    const BaseWeights parsed(w);
+    EXPECT_EQ(cerr.LineCount(), 0u) << cerr.str();
+    EXPECT_TRUE(parsed.encoder[0].mha.has_qkv_int8);
+    EXPECT_FALSE(parsed.encoder[0].mha.has_dense_int8);
+  }
+
+  // ATTN_IN valid + ATTN_OUT float/unsupported: keeps Q/K/V INT8, warns once
+  // for dense.
+  {
+    pblczero::Weights w;
+    auto* mha = w.add_encoder()->mutable_mha();
+    SetInt8(mha->mutable_q_w(), std::string(4, '\x01'), {0.5f, 1.0f});
+    SetInt8(mha->mutable_k_w(), std::string(4, '\x01'), {0.5f, 1.0f});
+    SetInt8(mha->mutable_v_w(), std::string(4, '\x01'), {0.5f, 1.0f});
+    SetFloats(mha->mutable_dense_w(), {1.0f, 2.0f, 3.0f, 4.0f});
+    PopulateConvSite(&w, 0, Int8Site::ATTN_IN, {4.0f, 4.0f});
+    PopulateConvSite(&w, 0, Int8Site::ATTN_OUT, {4.0f, 4.0f});
+    EXPECT_TRUE(WeightsHaveInt8Encoders(w));
+    ScopedCerrCapture cerr;
+    const BaseWeights parsed(w);
+    EXPECT_EQ(cerr.LineCount(), 1u) << cerr.str();
+    EXPECT_NE(cerr.str().find("encoder[0].mha.dense"), std::string::npos)
+        << cerr.str();
+    EXPECT_TRUE(parsed.encoder[0].mha.has_qkv_int8);
+    EXPECT_FALSE(parsed.encoder[0].mha.has_dense_int8);
+  }
+
+  // ATTN_OUT only keeps dense INT8 and Q/K/V FP32.
+  {
+    pblczero::Weights w;
+    auto* mha = w.add_encoder()->mutable_mha();
+    SetFloats(mha->mutable_q_w(), {1.0f, 2.0f, 3.0f, 4.0f});
+    SetFloats(mha->mutable_k_w(), {1.0f, 2.0f, 3.0f, 4.0f});
+    SetFloats(mha->mutable_v_w(), {1.0f, 2.0f, 3.0f, 4.0f});
+    SetInt8(mha->mutable_dense_w(), std::string(4, '\x01'), {0.5f, 1.0f});
+    PopulateConvSite(&w, 0, Int8Site::ATTN_OUT, {4.0f, 4.0f});
+    EXPECT_TRUE(WeightsHaveInt8Encoders(w));
+    ScopedCerrCapture cerr;
+    const BaseWeights parsed(w);
+    EXPECT_EQ(cerr.LineCount(), 0u) << cerr.str();
+    EXPECT_FALSE(parsed.encoder[0].mha.has_qkv_int8);
+    EXPECT_TRUE(parsed.encoder[0].mha.has_dense_int8);
+  }
+
+  // Partial FFN sites: FFN_IN valid + FFN_MID unsupported keeps dense1 INT8,
+  // warns once for dense2; and FFN_MID only keeps dense2 INT8.
+  {
+    pblczero::Weights w;
+    auto* ffn = w.add_encoder()->mutable_ffn();
+    SetInt8(ffn->mutable_dense1_w(), std::string(4, '\x01'), {0.5f, 1.0f});
+    SetInt8(ffn->mutable_dense2_w(), std::string(4, '\x01'), {0.5f, 1.0f});
+    PopulateConvSite(&w, 0, Int8Site::FFN_IN, {4.0f, 4.0f});
+    PopulateConvSite(&w, 0, Int8Site::FFN_MID, {4.0f, 5.0f});
+    EXPECT_TRUE(WeightsHaveInt8Encoders(w));
+    ScopedCerrCapture cerr;
+    const BaseWeights parsed(w);
+    EXPECT_EQ(cerr.LineCount(), 1u) << cerr.str();
+    EXPECT_NE(cerr.str().find("encoder[0].ffn.dense2"), std::string::npos)
+        << cerr.str();
+    EXPECT_TRUE(parsed.encoder[0].ffn.has_dense1_int8);
+    EXPECT_FALSE(parsed.encoder[0].ffn.has_dense2_int8);
+  }
+  {
+    pblczero::Weights w;
+    auto* ffn = w.add_encoder()->mutable_ffn();
+    SetFloats(ffn->mutable_dense1_w(), {1.0f, 2.0f, 3.0f, 4.0f});
+    SetInt8(ffn->mutable_dense2_w(), std::string(4, '\x01'), {0.5f, 1.0f});
+    PopulateConvSite(&w, 0, Int8Site::FFN_MID, {4.0f, 4.0f});
+    EXPECT_TRUE(WeightsHaveInt8Encoders(w));
+    ScopedCerrCapture cerr;
+    const BaseWeights parsed(w);
+    EXPECT_EQ(cerr.LineCount(), 0u) << cerr.str();
+    EXPECT_FALSE(parsed.encoder[0].ffn.has_dense1_int8);
+    EXPECT_TRUE(parsed.encoder[0].ffn.has_dense2_int8);
   }
 }
 

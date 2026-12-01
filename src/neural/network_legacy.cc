@@ -418,61 +418,73 @@ BaseWeights::MHA::MHA(const pblczero::Weights::MHA& mha,
   if (mha.has_rpe_q() || mha.has_rpe_k() || mha.has_rpe_v()) {
     throw Exception("RPE weights file not supported.");
   }
-  if (attn_in_site == nullptr && attn_out_site == nullptr) return;
 
-  if (!LayerHasInt8WithScales(mha.q_w()) ||
-      !LayerHasInt8WithScales(mha.k_w()) ||
-      !LayerHasInt8WithScales(mha.v_w()) ||
-      !LayerHasInt8WithScales(mha.dense_w())) {
-    CERR << "WARNING: Disabling INT8 for " << name
-         << " (float weights at INT8 site are not supported by this backend "
-            "yet); running layer in FP32.";
-    return;
-  }
-  if (attn_in_site == nullptr || attn_out_site == nullptr) {
-    CERR << "WARNING: Disabling INT8 for " << name
-         << " (incomplete INT8 calibration sites); running layer in FP32.";
-    return;
-  }
-
-  std::vector<int8_t> q_i8, k_i8, v_i8, d_i8;
-  std::vector<float> q_scales, k_scales, v_scales, d_scales;
-  size_t q_in = 0, k_in = 0, v_in = 0, d_in = 0;
-  TryExtractMatrixInt8(mha.q_w(), "mha.q_w", &q_i8, &q_scales, &q_in);
-  TryExtractMatrixInt8(mha.k_w(), "mha.k_w", &k_i8, &k_scales, &k_in);
-  TryExtractMatrixInt8(mha.v_w(), "mha.v_w", &v_i8, &v_scales, &v_in);
-  TryExtractMatrixInt8(mha.dense_w(), "mha.dense_w", &d_i8, &d_scales, &d_in);
-
-  if (q_in != k_in || q_in != v_in) {
-    CERR << "WARNING: Disabling INT8 for " << name
-         << " (mismatched Q/K/V input dimensions); running layer in FP32.";
-    return;
-  }
-
-  std::string reason;
-  float qkv_scale = 0.0f, d_scale = 0.0f;
-  uint8_t qkv_zp = 0, d_zp = 0;
-  if (!TryParseActivationSite(*attn_in_site, q_in, &qkv_scale, &qkv_zp,
-                              &reason) ||
-      !TryParseActivationSite(*attn_out_site, d_in, &d_scale, &d_zp, &reason)) {
-    CERR << "WARNING: Disabling INT8 for " << name << " (" << reason
-         << "); running layer in FP32.";
-    return;
+  if (attn_in_site != nullptr) {
+    if (!LayerHasInt8WithScales(mha.q_w()) ||
+        !LayerHasInt8WithScales(mha.k_w()) ||
+        !LayerHasInt8WithScales(mha.v_w())) {
+      CERR << "WARNING: Disabling INT8 for " << name
+           << ".qkv (float weights at INT8 site are not supported by this "
+              "backend yet); running layer in FP32.";
+    } else {
+      std::vector<int8_t> q_i8, k_i8, v_i8;
+      std::vector<float> q_scales, k_scales, v_scales;
+      size_t q_in = 0, k_in = 0, v_in = 0;
+      TryExtractMatrixInt8(mha.q_w(), "mha.q_w", &q_i8, &q_scales, &q_in);
+      TryExtractMatrixInt8(mha.k_w(), "mha.k_w", &k_i8, &k_scales, &k_in);
+      TryExtractMatrixInt8(mha.v_w(), "mha.v_w", &v_i8, &v_scales, &v_in);
+      std::string reason;
+      float qkv_scale = 0.0f;
+      uint8_t qkv_zp = 0;
+      if (q_in != k_in || q_in != v_in) {
+        CERR << "WARNING: Disabling INT8 for " << name
+             << ".qkv (mismatched Q/K/V input dimensions); running layer in "
+                "FP32.";
+      } else if (!TryParseActivationSite(*attn_in_site, q_in, &qkv_scale,
+                                         &qkv_zp, &reason)) {
+        CERR << "WARNING: Disabling INT8 for " << name << ".qkv (" << reason
+             << "); running layer in FP32.";
+      } else {
+        has_qkv_int8 = true;
+        q_w_i8 = std::move(q_i8);
+        k_w_i8 = std::move(k_i8);
+        v_w_i8 = std::move(v_i8);
+        q_w_scales = std::move(q_scales);
+        k_w_scales = std::move(k_scales);
+        v_w_scales = std::move(v_scales);
+        qkv_act_scale = qkv_scale;
+        qkv_act_zp = qkv_zp;
+      }
+    }
   }
 
-  has_int8 = true;
-  q_w_i8 = std::move(q_i8);
-  k_w_i8 = std::move(k_i8);
-  v_w_i8 = std::move(v_i8);
-  dense_w_i8 = std::move(d_i8);
-  q_w_scales = std::move(q_scales);
-  k_w_scales = std::move(k_scales);
-  v_w_scales = std::move(v_scales);
-  dense_w_scales = std::move(d_scales);
-  qkv_act_scale = qkv_scale;
-  qkv_act_zp = qkv_zp;
-  dense_act_scale = d_scale;
-  dense_act_zp = d_zp;
+  if (attn_out_site != nullptr) {
+    if (!LayerHasInt8WithScales(mha.dense_w())) {
+      CERR << "WARNING: Disabling INT8 for " << name
+           << ".dense (float weights at INT8 site are not supported by this "
+              "backend yet); running layer in FP32.";
+    } else {
+      std::vector<int8_t> d_i8;
+      std::vector<float> d_scales;
+      size_t d_in = 0;
+      TryExtractMatrixInt8(mha.dense_w(), "mha.dense_w", &d_i8, &d_scales,
+                           &d_in);
+      std::string reason;
+      float d_scale = 0.0f;
+      uint8_t d_zp = 0;
+      if (!TryParseActivationSite(*attn_out_site, d_in, &d_scale, &d_zp,
+                                  &reason)) {
+        CERR << "WARNING: Disabling INT8 for " << name << ".dense (" << reason
+             << "); running layer in FP32.";
+      } else {
+        has_dense_int8 = true;
+        dense_w_i8 = std::move(d_i8);
+        dense_w_scales = std::move(d_scales);
+        dense_act_scale = d_scale;
+        dense_act_zp = d_zp;
+      }
+    }
+  }
 }
 
 BaseWeights::FFN::FFN(const pblczero::Weights::FFN& ffn,
@@ -485,50 +497,61 @@ BaseWeights::FFN::FFN(const pblczero::Weights::FFN& ffn,
       dense2_w(DecodeLayerWeights(ffn.dense2_w(), ffn.dense2_b(),
                                   std::string(name) + ".dense2_w")),
       dense2_b(LayerAdapter(ffn.dense2_b()).as_vector()) {
-  if (ffn_in_site == nullptr && ffn_mid_site == nullptr) return;
-
-  if (!LayerHasInt8WithScales(ffn.dense1_w()) ||
-      !LayerHasInt8WithScales(ffn.dense2_w())) {
-    CERR << "WARNING: Disabling INT8 for " << name
-         << " (float weights at INT8 site are not supported by this backend "
-            "yet); running layer in FP32.";
-    return;
-  }
-  if (ffn_in_site == nullptr || ffn_mid_site == nullptr) {
-    CERR << "WARNING: Disabling INT8 for " << name
-         << " (incomplete INT8 calibration sites); running layer in FP32.";
-    return;
-  }
-
-  std::vector<int8_t> d1_i8, d2_i8;
-  std::vector<float> d1_scales, d2_scales;
-  size_t d1_in = 0, d2_in = 0;
-  TryExtractMatrixInt8(ffn.dense1_w(), "ffn.dense1_w", &d1_i8, &d1_scales,
-                       &d1_in);
-  TryExtractMatrixInt8(ffn.dense2_w(), "ffn.dense2_w", &d2_i8, &d2_scales,
-                       &d2_in);
-
-  std::string reason;
-  float d1_scale = 0.0f, d2_scale = 0.0f;
-  uint8_t d1_zp = 0, d2_zp = 0;
-  if (!TryParseActivationSite(*ffn_in_site, d1_in, &d1_scale, &d1_zp,
-                              &reason) ||
-      !TryParseActivationSite(*ffn_mid_site, d2_in, &d2_scale, &d2_zp,
-                              &reason)) {
-    CERR << "WARNING: Disabling INT8 for " << name << " (" << reason
-         << "); running layer in FP32.";
-    return;
+  if (ffn_in_site != nullptr) {
+    if (!LayerHasInt8WithScales(ffn.dense1_w())) {
+      CERR << "WARNING: Disabling INT8 for " << name
+           << ".dense1 (float weights at INT8 site are not supported by this "
+              "backend yet); running layer in FP32.";
+    } else {
+      std::vector<int8_t> d1_i8;
+      std::vector<float> d1_scales;
+      size_t d1_in = 0;
+      TryExtractMatrixInt8(ffn.dense1_w(), "ffn.dense1_w", &d1_i8, &d1_scales,
+                           &d1_in);
+      std::string reason;
+      float d1_scale = 0.0f;
+      uint8_t d1_zp = 0;
+      if (!TryParseActivationSite(*ffn_in_site, d1_in, &d1_scale, &d1_zp,
+                                  &reason)) {
+        CERR << "WARNING: Disabling INT8 for " << name << ".dense1 (" << reason
+             << "); running layer in FP32.";
+      } else {
+        has_dense1_int8 = true;
+        dense1_w_i8 = std::move(d1_i8);
+        dense1_w_scales = std::move(d1_scales);
+        dense1_act_scale = d1_scale;
+        dense1_act_zp = d1_zp;
+      }
+    }
   }
 
-  has_int8 = true;
-  dense1_w_i8 = std::move(d1_i8);
-  dense2_w_i8 = std::move(d2_i8);
-  dense1_w_scales = std::move(d1_scales);
-  dense2_w_scales = std::move(d2_scales);
-  dense1_act_scale = d1_scale;
-  dense1_act_zp = d1_zp;
-  dense2_act_scale = d2_scale;
-  dense2_act_zp = d2_zp;
+  if (ffn_mid_site != nullptr) {
+    if (!LayerHasInt8WithScales(ffn.dense2_w())) {
+      CERR << "WARNING: Disabling INT8 for " << name
+           << ".dense2 (float weights at INT8 site are not supported by this "
+              "backend yet); running layer in FP32.";
+    } else {
+      std::vector<int8_t> d2_i8;
+      std::vector<float> d2_scales;
+      size_t d2_in = 0;
+      TryExtractMatrixInt8(ffn.dense2_w(), "ffn.dense2_w", &d2_i8, &d2_scales,
+                           &d2_in);
+      std::string reason;
+      float d2_scale = 0.0f;
+      uint8_t d2_zp = 0;
+      if (!TryParseActivationSite(*ffn_mid_site, d2_in, &d2_scale, &d2_zp,
+                                  &reason)) {
+        CERR << "WARNING: Disabling INT8 for " << name << ".dense2 (" << reason
+             << "); running layer in FP32.";
+      } else {
+        has_dense2_int8 = true;
+        dense2_w_i8 = std::move(d2_i8);
+        dense2_w_scales = std::move(d2_scales);
+        dense2_act_scale = d2_scale;
+        dense2_act_zp = d2_zp;
+      }
+    }
+  }
 }
 
 BaseWeights::EncoderLayer::EncoderLayer(
@@ -699,19 +722,23 @@ bool ConvBlockHasInt8(const pblczero::Weights::ConvBlock& block,
 bool MhaHasInt8(const pblczero::Weights::MHA& mha,
                 const pblczero::Weights::Int8Site* attn_in_site,
                 const pblczero::Weights::Int8Site* attn_out_site) {
-  return attn_in_site != nullptr && attn_out_site != nullptr &&
-         LayerHasInt8WithScales(mha.q_w()) &&
-         LayerHasInt8WithScales(mha.k_w()) &&
-         LayerHasInt8WithScales(mha.v_w()) &&
-         LayerHasInt8WithScales(mha.dense_w());
+  const bool qkv_int8 = attn_in_site != nullptr &&
+                        LayerHasInt8WithScales(mha.q_w()) &&
+                        LayerHasInt8WithScales(mha.k_w()) &&
+                        LayerHasInt8WithScales(mha.v_w());
+  const bool dense_int8 =
+      attn_out_site != nullptr && LayerHasInt8WithScales(mha.dense_w());
+  return qkv_int8 || dense_int8;
 }
 
 bool FfnHasInt8(const pblczero::Weights::FFN& ffn,
                 const pblczero::Weights::Int8Site* ffn_in_site,
                 const pblczero::Weights::Int8Site* ffn_mid_site) {
-  return ffn_in_site != nullptr && ffn_mid_site != nullptr &&
-         LayerHasInt8WithScales(ffn.dense1_w()) &&
-         LayerHasInt8WithScales(ffn.dense2_w());
+  const bool dense1_int8 =
+      ffn_in_site != nullptr && LayerHasInt8WithScales(ffn.dense1_w());
+  const bool dense2_int8 =
+      ffn_mid_site != nullptr && LayerHasInt8WithScales(ffn.dense2_w());
+  return dense1_int8 || dense2_int8;
 }
 
 }  // namespace
