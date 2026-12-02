@@ -40,10 +40,10 @@ extern "C" {
 
 EM_JS(int, lc0web_is_cpu, (int id), { return globalThis.lc0web_is_cpu(id) });
 EM_JS(int, lc0web_computation, (int id), { return globalThis.lc0web_computation(id) });
-EM_JS(int, lc0web_q_val, (int id, int sample), { return globalThis.lc0web_q_val(id, sample) });
-EM_JS(int, lc0web_d_val, (int id, int sample), { return globalThis.lc0web_d_val(id, sample) });
-EM_JS(int, lc0web_p_val, (int id, int sample, int move_id), { return globalThis.lc0web_p_val(id, sample, move_id) });
-EM_JS(int, lc0web_m_val, (int id, int sample), { return globalThis.lc0web_m_val(id, sample) });
+EM_JS(float, lc0web_q_val, (int id, int sample), { return globalThis.lc0web_q_val(id, sample) });
+EM_JS(float, lc0web_d_val, (int id, int sample), { return globalThis.lc0web_d_val(id, sample) });
+EM_JS(float, lc0web_p_val, (int id, int sample, int move_id), { return globalThis.lc0web_p_val(id, sample, move_id) });
+EM_JS(float, lc0web_m_val, (int id, int sample), { return globalThis.lc0web_m_val(id, sample) });
 EM_JS(int, lc0web_remove, (int id), { return globalThis.lc0web_remove(id) });
 EM_JS(void, lc0web_add_input, (int id), { return globalThis.lc0web_add_input(id) });
 EM_JS(void, lc0web_add_plane, (int id, int index, uint64_t mask, float value), { return globalThis.lc0web_add_plane(id, index,  mask, value) });

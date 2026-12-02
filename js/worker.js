@@ -82,15 +82,16 @@ function lc0web_remove(id)
 	return map.delete(id)
 }
 
-function lc0web_q_val(id, _sample)
+function lc0web_q_val(id, sample)
 {
-	const [w, _d, l] = map.get(id).output["/output/wdl"].cpuData
-	return w - l
+	const d = map.get(id).output["/output/wdl"].cpuData
+	const q = d[sample * 3] - d[sample * 3 + 2]
+	return q
 }
 
-function lc0web_d_val(id, _sample)
+function lc0web_d_val(id, sample)
 {
-	const [_w, d] = map.get(id).output["/output/wdl"].cpuData
+	const d = map.get(id).output["/output/wdl"].cpuData[sample * 3 + 1]
 	return d
 }
 
@@ -130,6 +131,8 @@ async function lc0web_compute(id)
 async function lc0web_network(data, length)
 {
 	const i = id++
+	data = data >>> 0
+	length = length >>> 0
 	const buffer = module.HEAPU8.subarray(data, data + length)
 	const session = await InferenceSession.create(buffer, {executionProviders: ["webgpu", "wasm"]})
 	map.set(i, session)
