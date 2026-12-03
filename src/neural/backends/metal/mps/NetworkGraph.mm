@@ -1210,7 +1210,7 @@ static const NSUInteger kNumPolicyOutputs = 1858;
         return [self softMaxWithTensor:tensor axis:([tensor.shape count] - 1) name:[NSString stringWithFormat:@"%@/softmax", label]];
     }
     else if ([activation isEqual:@"selu"]) {
-        return [self seluWithTensor:tensor label:[NSString stringWithFormat:@"%@/mish", label]];
+        return [self seluWithTensor:tensor label:[NSString stringWithFormat:@"%@/selu", label]];
     }
     else if ([activation isEqual:@"mish"]) {
         return [self mishWithTensor:tensor label:[NSString stringWithFormat:@"%@/mish", label]];
@@ -1280,51 +1280,41 @@ static const NSUInteger kNumPolicyOutputs = 1858;
 -(nonnull MPSGraphTensor *) seluWithTensor:(MPSGraphTensor * __nonnull)tensor
                                      label:(NSString * __nonnull)label
 {
-    // SELU:
-    // if x > 0: return scale * x
-    // if x < 0: return scale * alpha * (exp(x) - 1)
+    // selu(x) = scale * (max(x, 0) + alpha * (exp(min(x, 0)) - 1)), computed in FP32.
+    // exp(min(x, 0)) is in (0, 1]: exp(x) of a large x would overflow to inf,
+    // and masking that inf by multiplying with 0 gives NaN.
     // alpha=1.67326324, scale=1.05070098
-    MPSGraphTensor * zero = [self constantWithScalar:0.0 shape:@[@1] dataType:tensor.dataType];
-    MPSGraphTensor * scale = [self constantWithScalar:1.05070098 shape:@[@1] dataType:tensor.dataType];
-    MPSGraphTensor * alpha = [self constantWithScalar:1.67326324 shape:@[@1] dataType:tensor.dataType];
+    const MPSDataType outType = tensor.dataType;
+    tensor = [self castTensor:tensor toType:MPSDataTypeFloat32 label:[NSString stringWithFormat:@"%@/cast_in", label]];
 
-    MPSGraphTensor * lessThanZero = [self lessThanWithPrimaryTensor:tensor
-                                                    secondaryTensor:zero
-                                                               name:[NSString stringWithFormat:@"%@/ltzero", label]];
+    MPSGraphTensor * zero = [self constantWithScalar:0.0 shape:@[@1] dataType:MPSDataTypeFloat32];
+    MPSGraphTensor * one = [self constantWithScalar:1.0 shape:@[@1] dataType:MPSDataTypeFloat32];
+    MPSGraphTensor * scale = [self constantWithScalar:1.05070098 shape:@[@1] dataType:MPSDataTypeFloat32];
+    MPSGraphTensor * alpha = [self constantWithScalar:1.67326324 shape:@[@1] dataType:MPSDataTypeFloat32];
 
-    MPSGraphTensor * greaterThanZero = [self greaterThanOrEqualToWithPrimaryTensor:tensor
-                                                                   secondaryTensor:zero
-                                                                              name:[NSString stringWithFormat:@"%@/gtzero", label]];
+    MPSGraphTensor * positive = [self maximumWithPrimaryTensor:tensor
+                                               secondaryTensor:zero
+                                                          name:[NSString stringWithFormat:@"%@/max", label]];
 
-    MPSGraphTensor * scaled = [self multiplicationWithPrimaryTensor:tensor
-                                                    secondaryTensor:scale
-                                                               name:[NSString stringWithFormat:@"%@/scale", label]];
+    MPSGraphTensor * negative = [self minimumWithPrimaryTensor:tensor
+                                               secondaryTensor:zero
+                                                          name:[NSString stringWithFormat:@"%@/min", label]];
+    negative = [self exponentWithTensor:negative name:[NSString stringWithFormat:@"%@/exp", label]];
+    negative = [self subtractionWithPrimaryTensor:negative
+                                  secondaryTensor:one
+                                             name:[NSString stringWithFormat:@"%@/exp_1", label]];
+    negative = [self multiplicationWithPrimaryTensor:negative
+                                     secondaryTensor:alpha
+                                                name:[NSString stringWithFormat:@"%@/exp_alpha", label]];
 
-    scaled = [self multiplicationWithPrimaryTensor:scaled
-                                   secondaryTensor:greaterThanZero
-                                              name:[NSString stringWithFormat:@"%@/scale_mask", label]];
+    MPSGraphTensor * result = [self additionWithPrimaryTensor:positive
+                                              secondaryTensor:negative
+                                                         name:[NSString stringWithFormat:@"%@/sum", label]];
+    result = [self multiplicationWithPrimaryTensor:result
+                                   secondaryTensor:scale
+                                              name:[NSString stringWithFormat:@"%@/scale", label]];
 
-    MPSGraphTensor * exp = [self exponentWithTensor:tensor
-                                               name:[NSString stringWithFormat:@"%@/exp", label]];
-
-    MPSGraphTensor * one = [self constantWithScalar:1.0 shape:@[@1] dataType:tensor.dataType];
-    exp = [self subtractionWithPrimaryTensor:exp
-                             secondaryTensor:one
-                                        name:[NSString stringWithFormat:@"%@/exp_1", label]];
-
-    exp = [self multiplicationWithPrimaryTensor:exp
-                                secondaryTensor:alpha
-                                           name:[NSString stringWithFormat:@"%@/exp_alpha", label]];
-
-    exp = [self multiplicationWithPrimaryTensor:exp
-                                secondaryTensor:scale
-                                           name:[NSString stringWithFormat:@"%@/exp_scale", label]];
-
-    exp = [self multiplicationWithPrimaryTensor:exp
-                                secondaryTensor:lessThanZero
-                                           name:[NSString stringWithFormat:@"%@/exp_mask", label]];
-
-    return [self additionWithPrimaryTensor:scaled secondaryTensor:exp name:[NSString stringWithFormat:@"%@/sum", label]];
+    return [self castTensor:result toType:outType label:[NSString stringWithFormat:@"%@/cast_out", label]];
 }
 
 -(nonnull MPSGraphTensor *) makePolicyHeadWithTensor:(MPSGraphTensor * __nonnull)policy
