@@ -26,6 +26,7 @@
 */
 #pragma once
 
+#include <algorithm>
 #include <list>
 
 #include "metal_common.h"
@@ -44,6 +45,7 @@ class MetalNetworkComputation : public NetworkComputation {
   ~MetalNetworkComputation();
 
   void AddInput(InputPlanes&& input) override {
+    inputs_outputs_->Reserve(batch_size_ + 1);
     const auto iter_mask =
         &inputs_outputs_->input_masks_mem_[batch_size_ * kInputPlanes];
     const auto iter_val =
@@ -137,6 +139,10 @@ class MetalNetwork : public Network {
 
   const NetworkCapabilities& GetCapabilities() const override {
     return capabilities_;
+  }
+
+  int GetMiniBatchSize() const override {
+    return std::min(Network::GetMiniBatchSize(), max_batch_size_);
   }
 
  private:
