@@ -185,6 +185,9 @@ using __nv_bfloat16 = __hip_bfloat16;
 #define NS_BACKEND hip_backend
 #define BACKEND_NAME "HIP"
 #define BACKEND_NAME_LC "hip"
+#ifdef LC0_USE_HIPBLASLT
+#include "hip_lt_gemm.h"
+#endif
 namespace lczero {
 namespace hip_backend {
 
@@ -198,6 +201,12 @@ inline hipblasStatus_t lc0HipHgemm(hipblasHandle_t handle,
                                    int k, const __half* alpha, const __half* A,
                                    int lda, const __half* B, int ldb,
                                    const __half* beta, __half* C, int ldc) {
+#ifdef LC0_USE_HIPBLASLT
+  if (hip_lt::Gemm(handle, transa, transb, m, n, k, __half2float(*alpha), A,
+                   lda, B, ldb, __half2float(*beta), C, ldc)) {
+    return HIPBLAS_STATUS_SUCCESS;
+  }
+#endif
   return hipblasHgemm(handle, transa, transb, m, n, k,
                       reinterpret_cast<const hipblasHalf*>(alpha),
                       reinterpret_cast<const hipblasHalf*>(A), lda,
@@ -244,6 +253,19 @@ inline hipblasStatus_t lc0HipGemmStridedBatchedEx(
     const void* beta, void* C, hipDataType cType, int ldc,
     long long int strideC, int batchCount, hipDataType computeType,
     hipblasGemmAlgo_t algo) {
+#ifdef LC0_USE_HIPBLASLT
+  // FP16 data with FP16 "compute": alpha and beta are FP16 values.
+  if (aType == HIP_R_16F && bType == HIP_R_16F && cType == HIP_R_16F &&
+      computeType == HIP_R_16F &&
+      hip_lt::GemmStridedBatched(
+          handle, transa, transb, m, n, k,
+          __half2float(*reinterpret_cast<const __half*>(alpha)), A, lda,
+          strideA, B, ldb, strideB,
+          __half2float(*reinterpret_cast<const __half*>(beta)), C, ldc,
+          strideC, batchCount)) {
+    return HIPBLAS_STATUS_SUCCESS;
+  }
+#endif
   return hipblasGemmStridedBatchedEx(
       handle, transa, transb, m, n, k, alpha, A, aType, lda, strideA, B, bType,
       ldb, strideB, beta, C, cType, ldc, strideC, batchCount,

@@ -682,8 +682,20 @@ if get_option('build_backends')
     cc.has_header('hipblas/hipblas.h', required: true, args: hip_args)
     hip_deps += cc.find_library('amdhip64', dirs: hip_libdirs, required: true)
     cc.has_header('hip/hip_runtime.h', required: true, args: hip_args)
+    # Optional: hipBLASLt runs FP16 GEMMs on matrix-core kernels, which the
+    # rocBLAS shipped by some distributions does not (see hip_lt_gemm.h).
+    hipblaslt_args = []
+    hipblaslt_dep = cc.find_library('hipblaslt', dirs: hip_libdirs,
+                                    required: false)
+    if hipblaslt_dep.found() and cc.has_header('hipblaslt/hipblaslt.h',
+                                               args: hip_args)
+      hip_deps += hipblaslt_dep
+      hipblaslt_args = ['-DLC0_USE_HIPBLASLT']
+      hip_args += hipblaslt_args
+      message('HIP: hipBLASLt found, building the optional FP16 GEMM path')
+    endif
 
-    hip_cxxargs = ['-DUSE_HIP', '-D__HIP_PLATFORM_AMD__']
+    hip_cxxargs = ['-DUSE_HIP', '-D__HIP_PLATFORM_AMD__'] + hipblaslt_args
 
     # Resolve the target architecture: explicit -Damd_gfx wins, else autodetect
     # via rocm_agent_enumerator. The same source builds any AMD GPU architecture
