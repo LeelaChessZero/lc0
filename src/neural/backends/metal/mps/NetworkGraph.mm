@@ -823,8 +823,12 @@ static const NSUInteger kNumPolicyOutputs = 1858;
                              secondaryTensor:epsilonTensor
                                         name:[NSString stringWithFormat:@"%@/add_epsilon", label]];
 
-    factor = [self reciprocalSquareRootWithTensor:factor
-                                             name:[NSString stringWithFormat:@"%@/rsqrt", label]];
+    // sqrt then reciprocal: reciprocalSquareRootWithTensor needs macOS 15.
+    factor = [self squareRootWithTensor:factor
+                                   name:[NSString stringWithFormat:@"%@/sqrt", label]];
+
+    factor = [self reciprocalWithTensor:factor
+                                   name:[NSString stringWithFormat:@"%@/reciprocal", label]];
 
     MPSGraphTensor * gammaTensor = [self constantWithFloats:gammas
                                                       shape:@[@(channelSize)]
