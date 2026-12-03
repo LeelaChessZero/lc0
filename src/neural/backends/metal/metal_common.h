@@ -36,7 +36,7 @@ static int kInputPlanes = 112;
 struct InputsOutputs {
   InputsOutputs(int maxBatchSize, bool wdl, bool moves_left, bool conv_policy,
                 bool attn_policy)
-      : wdl_(wdl), moves_left_(moves_left) {
+      : max_batch_size_(maxBatchSize), wdl_(wdl), moves_left_(moves_left) {
     Reserve(maxBatchSize);
 
     /**
@@ -54,11 +54,14 @@ struct InputsOutputs {
   ~InputsOutputs() {}
 
   // Search can send more positions than max_batch. The buffers grow to hold
-  // them; the GPU still runs at most max_batch positions at a time.
+  // them; the GPU still runs at most max_batch positions at a time. Each run
+  // reads and writes its batch padded up to a bucket of at most max_batch,
+  // so the size is rounded up to a whole number of max_batch.
   void Reserve(int batchSize) {
     if (input_masks_mem_.size() >= static_cast<size_t>(batchSize) * kInputPlanes) {
       return;
     }
+    batchSize = (batchSize + max_batch_size_ - 1) / max_batch_size_ * max_batch_size_;
     input_masks_mem_.resize(batchSize * kInputPlanes);
     input_val_mem_.resize(batchSize * kInputPlanes);
     op_policy_mem_.resize(batchSize * kNumOutputPolicy);
@@ -66,6 +69,7 @@ struct InputsOutputs {
     if (moves_left_) op_moves_left_mem_.resize(batchSize);
   }
 
+  const int max_batch_size_;
   const bool wdl_;
   const bool moves_left_;
 
