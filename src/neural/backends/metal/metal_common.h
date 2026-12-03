@@ -35,15 +35,9 @@ static int kInputPlanes = 112;
 
 struct InputsOutputs {
   InputsOutputs(int maxBatchSize, bool wdl, bool moves_left, bool conv_policy,
-                bool attn_policy) {
-    input_masks_mem_.resize(maxBatchSize * kInputPlanes);
-    input_val_mem_.resize(maxBatchSize * kInputPlanes);
-    op_policy_mem_.resize(maxBatchSize * kNumOutputPolicy);
-    op_value_mem_.resize(maxBatchSize * (wdl ? 3 : 1));
-
-    if (moves_left) {
-      op_moves_left_mem_.resize(maxBatchSize);
-    };
+                bool attn_policy)
+      : wdl_(wdl), moves_left_(moves_left) {
+    Reserve(maxBatchSize);
 
     /**
      * @todo policy map implementation has bug in MPSGraph (GatherND not working
@@ -58,6 +52,22 @@ struct InputsOutputs {
     }
   }
   ~InputsOutputs() {}
+
+  // Search can send more positions than max_batch. The buffers grow to hold
+  // them; the GPU still runs at most max_batch positions at a time.
+  void Reserve(int batchSize) {
+    if (input_masks_mem_.size() >= static_cast<size_t>(batchSize) * kInputPlanes) {
+      return;
+    }
+    input_masks_mem_.resize(batchSize * kInputPlanes);
+    input_val_mem_.resize(batchSize * kInputPlanes);
+    op_policy_mem_.resize(batchSize * kNumOutputPolicy);
+    op_value_mem_.resize(batchSize * (wdl_ ? 3 : 1));
+    if (moves_left_) op_moves_left_mem_.resize(batchSize);
+  }
+
+  const bool wdl_;
+  const bool moves_left_;
 
   std::vector<uint64_t> input_masks_mem_;
   std::vector<float> input_val_mem_;
