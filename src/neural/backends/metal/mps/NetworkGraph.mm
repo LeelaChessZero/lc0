@@ -25,10 +25,13 @@
   Program grant you additional permission to convey the resulting work.
 */
 
+#import <cmath>
+#import <string>
 #import <vector>
 #import "neural/network_legacy.h"
 #import "neural/tables/attention_policy_map.h"
 #import "neural/tables/policy_map.h"
+#import "utils/exception.h"
 #import "utils/fp16_utils.h"
 #import "NetworkGraph.h"
 
@@ -305,7 +308,8 @@ static const NSUInteger kNumPolicyOutputs = 1858;
                                       dataType:(MPSDataType)dataType
 {
     // Weights are copied into constants (not variables), so MPSGraph can fold
-    // and fuse them, and the source buffers may be freed after graph creation.
+    // and fuse them. Because of the copy, the caller's weight buffers only need
+    // to live until the graph is built.
     NSUInteger count = 1;
     for (NSNumber * dim in shape) {
         count *= [dim unsignedIntegerValue];
@@ -316,6 +320,12 @@ static const NSUInteger kNumPolicyOutputs = 1858;
         uint16_t * halves = (uint16_t *)halfData.mutableBytes;
         for (NSUInteger i = 0; i < count; i++) {
             halves[i] = lczero::FP32toFP16(values[i]);
+            // A finite weight that rounds to infinity is beyond FP16's range.
+            if ((halves[i] & 0x7fff) == 0x7c00 && std::isfinite(values[i])) {
+                throw lczero::Exception("Weight " + std::to_string(values[i]) +
+                                        " is out of FP16 range; use the Metal "
+                                        "backend option precision=fp32.");
+            }
         }
         data = halfData;
     }
