@@ -1225,19 +1225,30 @@ static const NSUInteger kNumPolicyOutputs = 1858;
 -(nonnull MPSGraphTensor *) mishWithTensor:(MPSGraphTensor * __nonnull)tensor
                                      label:(NSString * __nonnull)label
 {
-    // mish(x) = x * tanh(softplus(x)) = x * tanh(ln(1 + exp(x)))
-    // Computed in FP32: FP16 mish loses accuracy (and exp overflows).
+    // mish(x) = x * tanh(softplus(x)), computed in FP32.
+    // Numerically stable softplus(x) = max(x, 0) + ln(1 + exp(-|x|)):
+    // exp(-|x|) is in (0, 1], so no intermediate overflows to inf.
     const MPSDataType outType = tensor.dataType;
     tensor = [self castTensor:tensor toType:MPSDataTypeFloat32 label:[NSString stringWithFormat:@"%@/cast_in", label]];
-    MPSGraphTensor * mishTensor = [self exponentWithTensor:tensor
-                                                      name:[NSString stringWithFormat:@"%@/exp", label]];
 
-    MPSGraphTensor * oneTensor = [self constantWithScalar:1.0 shape:@[@1] dataType:mishTensor.dataType];
+    MPSGraphTensor * zeroTensor = [self constantWithScalar:0.0 shape:@[@1] dataType:MPSDataTypeFloat32];
+    MPSGraphTensor * oneTensor = [self constantWithScalar:1.0 shape:@[@1] dataType:MPSDataTypeFloat32];
+
+    MPSGraphTensor * mishTensor = [self absoluteWithTensor:tensor
+                                                      name:[NSString stringWithFormat:@"%@/abs", label]];
+    mishTensor = [self negativeWithTensor:mishTensor name:[NSString stringWithFormat:@"%@/neg", label]];
+    mishTensor = [self exponentWithTensor:mishTensor name:[NSString stringWithFormat:@"%@/exp", label]];
     mishTensor = [self additionWithPrimaryTensor:mishTensor
                                  secondaryTensor:oneTensor
                                             name:[NSString stringWithFormat:@"%@/add", label]];
-
     mishTensor = [self logarithmWithTensor:mishTensor name:[NSString stringWithFormat:@"%@/ln", label]];
+
+    MPSGraphTensor * reluTensor = [self maximumWithPrimaryTensor:tensor
+                                                 secondaryTensor:zeroTensor
+                                                            name:[NSString stringWithFormat:@"%@/relu", label]];
+    mishTensor = [self additionWithPrimaryTensor:reluTensor
+                                 secondaryTensor:mishTensor
+                                            name:[NSString stringWithFormat:@"%@/softplus", label]];
 
     mishTensor = [self tanhWithTensor:mishTensor name:[NSString stringWithFormat:@"%@/tanh", label]];
 
