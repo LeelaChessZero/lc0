@@ -723,7 +723,7 @@ static const NSUInteger kNumPolicyOutputs = 1858;
                              scaledSecondaryTensor:ffn
                                             gammas:&encoder.ln2_gammas[0]
                                              alpha:alpha
-                                             label:[NSString stringWithFormat:@"%@/ln1", label]];
+                                             label:[NSString stringWithFormat:@"%@/ln2", label]];
     }
     else {
         [NSException raise:@"Invalid normalization type."
@@ -810,28 +810,33 @@ static const NSUInteger kNumPolicyOutputs = 1858;
     NSUInteger axis = [parent.shape count] - 1;
     NSUInteger channelSize = [[parent.shape lastObject] intValue];
 
-    MPSGraphTensor * factor = [self multiplicationWithPrimaryTensor:parent
-                                                    secondaryTensor:parent
-                                                               name:[NSString stringWithFormat:@"%@/square", label]];
+    // x * gamma / sqrt(mean(x^2) + 1e-5), as RMSNorm in lczero-training.
+    MPSGraphTensor * factor = [self squareWithTensor:parent
+                                                name:[NSString stringWithFormat:@"%@/square", label]];
 
     factor = [self meanOfTensor:factor
                            axes:@[@(axis)]
                            name:[NSString stringWithFormat:@"%@/mean", label]];
 
-    factor = [self squareRootWithTensor:factor
-                                   name:[NSString stringWithFormat:@"%@/sqrt", label]];
+    MPSGraphTensor * epsilonTensor = [self constantWithScalar:1e-5 shape:@[@1] dataType:MPSDataTypeFloat32];
+    factor = [self additionWithPrimaryTensor:factor
+                             secondaryTensor:epsilonTensor
+                                        name:[NSString stringWithFormat:@"%@/add_epsilon", label]];
+
+    factor = [self reciprocalSquareRootWithTensor:factor
+                                             name:[NSString stringWithFormat:@"%@/rsqrt", label]];
 
     MPSGraphTensor * gammaTensor = [self constantWithFloats:gammas
                                                       shape:@[@(channelSize)]
                                                    dataType:MPSDataTypeFloat32];
 
-    factor = [self multiplicationWithPrimaryTensor:factor
-                                   secondaryTensor:gammaTensor
-                                              name:[NSString stringWithFormat:@"%@/multiply2", label]];
-
     parent = [self multiplicationWithPrimaryTensor:parent
                                    secondaryTensor:factor
-                                              name:[NSString stringWithFormat:@"%@/multiply3", label]];
+                                              name:[NSString stringWithFormat:@"%@/normalize", label]];
+
+    parent = [self multiplicationWithPrimaryTensor:parent
+                                   secondaryTensor:gammaTensor
+                                              name:[NSString stringWithFormat:@"%@/gamma", label]];
 
     return [self castTensor:parent toType:outType label:[NSString stringWithFormat:@"%@/cast_out", label]];
 }
