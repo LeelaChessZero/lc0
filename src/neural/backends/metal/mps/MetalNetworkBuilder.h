@@ -42,6 +42,8 @@ class MetalNetworkBuilder {
  public:
   MetalNetworkBuilder(void);
   ~MetalNetworkBuilder(void);
+  MetalNetworkBuilder(const MetalNetworkBuilder&) = delete;
+  MetalNetworkBuilder& operator=(const MetalNetworkBuilder&) = delete;
 
   std::string init(int gpu_id);
 
@@ -55,7 +57,9 @@ class MetalNetworkBuilder {
                    std::vector<float*> output_mems);
 
  private:
-  int gpu_id;
+  // The Lc0NetworkGraph this network owns, as a retained pointer so this
+  // header stays plain C++.
+  void* graph_ = nullptr;
 };
 
 }  // namespace metal_backend

@@ -69,11 +69,6 @@ static MPSImageFeatureChannelFormat fcFormat = MPSImageFeatureChannelFormatFloat
     NSMutableDictionary<NSNumber *, MPSGraphExecutable *> * _executables;
 }
 
-+(Lc0NetworkGraph * _Nonnull) getGraphAt:(NSNumber * _Nonnull)index;
-
-+(void) graphWithDevice:(id<MTLDevice> __nonnull)device
-                  index:(NSNumber * _Nonnull)index;
-
 -(nonnull instancetype) initWithDevice:(id<MTLDevice> __nonnull)device;
 
 -(nonnull MPSGraphTensor *) inputPlaceholderWithInputChannels:(NSUInteger)channels
