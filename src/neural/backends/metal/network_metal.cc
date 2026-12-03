@@ -162,13 +162,19 @@ MetalNetwork::MetalNetwork(const WeightsFile& file, const OptionsDict& options)
 
   auto embedding = static_cast<InputEmbedding>(
       file.format().network_format().input_embedding());
+  const std::string precision =
+      options.GetOrDefault<std::string>("precision", "fp16");
+  if (precision != "fp16" && precision != "fp32") {
+    throw Exception("Unknown precision '" + precision +
+                    "' for the Metal backend; use fp16 or fp32.");
+  }
   builder_->build(kInputPlanes, weights, embedding, attn_body, attn_policy_,
                   conv_policy_, wdl_, moves_left_, activations, policy_head,
-                  value_head);
+                  value_head, precision == "fp16", max_batch_size_);
 }
 
 void MetalNetwork::forwardEval(InputsOutputs* io, int batchSize) {
-  // Metal is not thread-safe, so lock is needed.
+  // An MPSGraphExecutable must not run on two threads at once.
   lock_.lock();
 
   if (moves_left_) {
@@ -182,7 +188,6 @@ void MetalNetwork::forwardEval(InputsOutputs* io, int batchSize) {
                           {&io->op_policy_mem_[0], &io->op_value_mem_[0]});
   }
 
-  // The next thread can start using the GPU now.
   lock_.unlock();
 }
 

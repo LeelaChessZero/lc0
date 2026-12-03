@@ -58,7 +58,8 @@ std::string MetalNetworkBuilder::init(int gpu_id)
 
 void MetalNetworkBuilder::build(int kInputPlanes, MultiHeadWeights& weights, InputEmbedding embedding,
                                 bool attn_body, bool attn_policy, bool conv_policy, bool wdl, bool moves_left,
-                                Activations& activations, std::string& policy_head, std::string& value_head)
+                                Activations& activations, std::string& policy_head, std::string& value_head,
+                                bool fp16, int max_batch_size)
 {
     Lc0NetworkGraph * graph = [Lc0NetworkGraph getGraphAt:[NSNumber numberWithInt:this->gpu_id]];
     NSString * defaultActivation = [NSString stringWithUTF8String:activations.default_activation.c_str()];
@@ -77,6 +78,12 @@ void MetalNetworkBuilder::build(int kInputPlanes, MultiHeadWeights& weights, Inp
     layer = [graph expandInputTensorWithMask:maskTensor
                                        input:layer
                                        label:@"inputs/expand"];
+
+    // The body runs in FP16 when requested. Precision-sensitive parts (skip
+    // connections with normalization, mish, SE units) and the heads use FP32.
+    layer = [graph castTensor:layer
+                       toType:fp16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32
+                        label:@"inputs/cast"];
 
     const NSUInteger kernelSize = 3;
     const bool isPeDenseEmbedding = embedding == InputEmbedding::INPUT_EMBEDDING_PE_DENSE;
@@ -227,6 +234,11 @@ void MetalNetworkBuilder::build(int kInputPlanes, MultiHeadWeights& weights, Inp
                                                label:[NSString stringWithFormat:@"encoder_%zu", i]];
         }
     }
+
+    [graph setMaxBatchSize:max_batch_size];
+
+    // Heads run in FP32.
+    layer = [graph castTensor:layer toType:MPSDataTypeFloat32 label:@"body/cast"];
 
     // 3. Policy head.
     MPSGraphTensor * policy;
