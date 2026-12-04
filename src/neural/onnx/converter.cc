@@ -79,10 +79,7 @@ class Converter {
   void Convert(pblczero::Net* dst);
 
  private:
-  int NumFilters() const {
-    return LayerAdapter(src_.weights().input().weights()).size() /
-           kInputPlanes / 9;
-  }
+  int NumFilters() const { return num_filters_; }
   size_t NumResBlocks() const { return src_.weights().residual_size(); }
   size_t NumEncBlocks() const { return src_.weights().encoder().size(); }
   void CopyGenericFields(pblczero::Net* dst);
@@ -192,6 +189,7 @@ class Converter {
   const ActivationFunction default_activation_;
   const float default_eps_;
   bool se_reshape_init_ = false;
+  int num_filters_ = 0;
 };
 
 pblczero::TensorProto::DataType Converter::GetDataType() const {
@@ -1110,6 +1108,8 @@ void Converter::MakeMovesLeftHead(pblczero::OnnxModel* onnx,
 
 void Converter::GenerateOnnx(pblczero::OnnxModel* onnx) {
   MultiHeadWeights weights(src_.weights());
+  num_filters_ =
+      static_cast<int>(weights.input.weights.size() / kInputPlanes / 9);
   OnnxBuilder builder(options_.opset, options_.ir);
 
   if (GetDataType() == pblczero::TensorProto::FLOAT16) {

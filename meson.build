@@ -1153,6 +1153,12 @@ if get_option('gtest')
     include_directories: includes, link_with: lc0_lib, dependencies: gtest
   ), args: '--gtest_output=xml:fp16.xml', timeout: 90)
 
+  test('Int8Weights',
+    executable('int8_weights_test', 'src/neural/int8_weights_test.cc',
+    'src/neural/network_legacy.cc', 'src/utils/weights_adapter.cc', pb_files,
+    include_directories: includes, link_with: lc0_lib, dependencies: [gtest, deps]
+  ), timeout: 90)
+
   test('HashCat',
     executable('hashcat_test', 'src/utils/hashcat_test.cc',
     include_directories: includes, link_with: lc0_lib, dependencies: gtest
