@@ -42,10 +42,13 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 #include "chess/board.h"
 #include "neural/backend.h"
@@ -717,7 +720,7 @@ class TrivialComputation : public BackendComputation {
   size_t UsedBatchSize() const override { return batch_size_; }
   AddInputResult AddInput(const EvalPosition& pos,
                           EvalResultPtr result) override;
-  void ComputeBlocking() override {}
+  void ComputeBlocking() override;
 
  private:
   const TrivialBackend* backend_;
@@ -768,6 +771,12 @@ class TrivialBackend : public Backend {
       params_.mob_mg[i] = params_.mob_mg[i] * mob / 100;
       params_.mob_eg[i] = params_.mob_eg[i] * mob / 100;
     }
+    get_int("batch_size", &recommended_batch_size_);
+    maximum_batch_size_ = std::max(1024, recommended_batch_size_);
+    get_int("max_batch", &maximum_batch_size_);
+    get_float("min_delay_ms", &min_delay_ms_);
+    get_float("base_delay_ms", &base_delay_ms_);
+    get_float("per_item_delay_ms", &per_item_delay_ms_);
     opts.CheckAllOptionsRead("");
     UpdateConfiguration(options);
   }
@@ -777,8 +786,8 @@ class TrivialBackend : public Backend {
                              .has_wdl = false,
                              .runs_on_cpu = false,
                              .suggested_num_search_threads = 1,
-                             .recommended_batch_size = 256,
-                             .maximum_batch_size = 1024};
+                             .recommended_batch_size = recommended_batch_size_,
+                             .maximum_batch_size = maximum_batch_size_};
   }
 
   std::unique_ptr<BackendComputation> CreateComputation() override {
@@ -798,6 +807,19 @@ class TrivialBackend : public Backend {
   }
 
   float immediate_fraction() const { return immediate_fraction_; }
+
+  void SleepForBatchDelay(size_t batch_size) const {
+    if (batch_size == 0) return;
+    const double delay_ms =
+        std::max(static_cast<double>(min_delay_ms_),
+                 static_cast<double>(base_delay_ms_) +
+                     static_cast<double>(per_item_delay_ms_) * batch_size);
+    if (delay_ms <= 0.0) return;
+    const auto delay = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::duration<double, std::milli>(delay_ms));
+    std::lock_guard<std::mutex> lock(compute_delay_mutex_);
+    std::this_thread::sleep_for(delay);
+  }
 
   void Evaluate(const EvalPosition& pos, EvalResultPtr result) const {
     Pos p;
@@ -822,6 +844,14 @@ class TrivialBackend : public Backend {
   float inv_softmax_temp_ = 1.0f;
   // Fraction of requests that return FETCHED_IMMEDIATELY (as if cached).
   float immediate_fraction_ = 0.0f;
+  int recommended_batch_size_ = 256;
+  int maximum_batch_size_ = 1024;
+  float min_delay_ms_ = 0.0f;
+  float base_delay_ms_ = 0.0f;
+  float per_item_delay_ms_ = 0.0f;
+  // Serialize simulated GPU compute sleeps so multi-threaded callers share one
+  // simulated GPU regardless of Threads / EvalThreads.
+  mutable std::mutex compute_delay_mutex_;
 };
 
 TrivialComputation::TrivialComputation(const TrivialBackend* backend)
@@ -849,6 +879,10 @@ BackendComputation::AddInputResult TrivialComputation::AddInput(
   }
   ++batch_size_;
   return ENQUEUED_FOR_EVAL;
+}
+
+void TrivialComputation::ComputeBlocking() {
+  backend_->SleepForBatchDelay(batch_size_);
 }
 
 class TrivialBackendFactory : public BackendFactory {
