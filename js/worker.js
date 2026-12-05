@@ -27,6 +27,10 @@
 
 import Module from "./build/lc0.js"
 import {InferenceSession, Tensor} from "onnxruntime-web/all"
+import * as ort from "onnxruntime-web/all"
+
+ort.env.logLevel = "verbose"
+ort.env.webgpu.profiling = {mode: "default"}
 
 let gotLine
 const lines = []
@@ -50,7 +54,7 @@ const {data: {network}} = await new Promise(resolve =>
 
 let bytes = new Uint8Array(await new Response(network).arrayBuffer())
 
-let id = 0
+let nextNetworkId = 0
 const map = new Map()
 
 function lc0web_get_line()
@@ -59,98 +63,98 @@ function lc0web_get_line()
 	return new Promise(resolve => gotLine = resolve)
 }
 
-function lc0web_is_cpu(_id)
+function lc0web_is_cpu(id)
 {
-	// TODO
-	return true
-}
-
-function lc0web_computation(id2)
-{
-	const i = id++
-	map.set(i, {input: [], session: map.get(id2)})
-	return i
-}
-
-function lc0web_batch_size(id)
-{
-	return map.get(id).input.length
+	return map.get(id).provider === "wasm" ? 1 : 0
 }
 
 function lc0web_remove(id)
 {
+	const net = map.get(id)
+	if (net) net.session.release?.()
 	return map.delete(id)
 }
 
-function lc0web_q_val(id, sample)
+async function lc0web_compute(networkId, inputPtr, batch, qPtr, dPtr, pPtr, mPtr)
 {
-	const d = map.get(id).output["/output/wdl"].cpuData
-	const q = d[sample * 3] - d[sample * 3 + 2]
-	return q
-}
+	const net = map.get(networkId)
+	if (!net) throw new Error("Unknown network id: " + networkId)
+		
+	inputPtr >>>= 0
+	qPtr >>>= 0
+	dPtr >>>= 0
+	pPtr >>>= 0
+	mPtr >>>= 0
 
-function lc0web_d_val(id, sample)
-{
-	const d = map.get(id).output["/output/wdl"].cpuData[sample * 3 + 1]
-	return d
-}
+	const t0 = performance.now()
+	const input = new Float32Array(module.wasmMemory.buffer, inputPtr, batch * 112 * 64).slice()
+	const tensor = new Tensor("float32", input, [batch, 112, 8, 8])
 
-function lc0web_p_val(id, sample, moveID)
-{
-	return map.get(id).output["/output/policy"].cpuData[sample * 1858 + moveID]
-}
+	const t1 = performance.now()
+	const output = await net.session.run({"/input/planes": tensor})
+	const t2 = performance.now()
 
-function lc0web_m_val(id, sample)
-{
-	return map.get(id).output["/output/mlh"].cpuData[sample]
-}
+	const wdl = output["/output/wdl"].data
+	const policy = output["/output/policy"].data
+	const mlh = output["/output/mlh"].data
 
-function lc0web_add_input(id)
-{
-	return map.get(id).input.push([])
-}
-
-function lc0web_add_plane(id, index, mask, value)
-{
-	const array = map.get(id).input[index]
-	for (let i = 0 ; i < 64 ; i++) {
-		if (mask & 1n) array.push(value)
-		else array.push(0)
-		mask >>= 1n
+	if (wdl.length !== batch * 3 || policy.length !== batch * 1858 || mlh.length !== batch) {
+		throw new Error("Unexpected network output sizes: " +
+			[wdl.length, policy.length, mlh.length].join(","))
 	}
-}
 
-async function lc0web_compute(id)
-{
-	const value = map.get(id)
-	const array = new Float32Array(value.input.flat(Infinity))
-	const tensor = new Tensor("float32", array, [value.input.length, 112, 8, 8])
-	value.output = await value.session.run({"/input/planes": tensor})
+	const mem = module.wasmMemory.buffer
+	const q = new Float32Array(mem, qPtr, batch)
+	const d = new Float32Array(mem, dPtr, batch)
+	const m = new Float32Array(mem, mPtr, batch)
+	for (let i = 0; i < batch; i++) {
+		q[i] = wdl[i * 3] - wdl[i * 3 + 2]
+		d[i] = wdl[i * 3 + 1]
+		m[i] = mlh[i]
+	}
+	new Float32Array(mem, pPtr, policy.length).set(policy)
+
+	console.log("[lc0 worker] compute batch", batch,
+		"pack", (t1 - t0).toFixed(1), "ms, run", (t2 - t1).toFixed(1),
+		"ms, out", (performance.now() - t2).toFixed(1), "ms")
 }
 
 async function lc0web_network(data, length)
 {
-	const i = id++
-	data = data >>> 0
-	length = length >>> 0
-	const buffer = module.HEAPU8.subarray(data, data + length)
-	const session = await InferenceSession.create(buffer, {executionProviders: ["webgpu", "wasm"]})
-	map.set(i, session)
-	return i
+	data >>>= 0
+	length >>>= 0
+	const model = new Uint8Array(module.wasmMemory.buffer, data, length).slice()
+
+	let session
+	let provider = "wasm"
+	if (navigator.gpu) {
+		try {
+			session = await InferenceSession.create(model, {executionProviders: ["webgpu", "wasm"], graphOptimizationLevel: "disabled"})
+			provider = "webgpu"
+		} catch (e) {
+			console.log("webgpu session failed, falling back to wasm:", e)
+		}
+	}
+	if (!session) {
+		try {
+			session = await InferenceSession.create(model, {executionProviders: ["wasm"], graphOptimizationLevel: "disabled"})
+		} catch (e) {
+			console.log("network: session FAILED:", e)
+			throw e
+		}
+	}
+
+	const id = nextNetworkId++
+	map.set(id, {session, provider})
+	console.log("network: session created, provider:", provider,
+		"inputs:", session.inputNames.join(","), "outputs:", session.outputNames.join(","))
+	return id
 }
 
 Object.assign(globalThis, {
 	lc0web_get_line,
 	lc0web_is_cpu,
-	lc0web_computation,
-	lc0web_batch_size,
 	lc0web_remove,
-	lc0web_q_val,
-	lc0web_d_val,
-	lc0web_p_val,
-	lc0web_m_val,
-	lc0web_add_input,
-	lc0web_add_plane,
 	lc0web_compute,
 	lc0web_network,
 })

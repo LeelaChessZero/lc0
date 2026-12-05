@@ -25,5 +25,5 @@ writeFileSync("dist/package.json", JSON.stringify({
 	repository: {type: "git", url: "https://github.com/LeelaChessZero/lc0"},
 	main: "./main.js",
 	exports: {".": {import: "./main.js"}},
-	dependencies: {"onnxruntime-web": "1.20.1"},
+	dependencies: {"onnxruntime-web": "1.31.1"},
 }, null, "\t"))

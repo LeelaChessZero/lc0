@@ -24,4 +24,6 @@ cpp_link_args = [
 		'-sENVIRONMENT=worker',
 		'-sEXPORTED_RUNTIME_METHODS=["FS","HEAPU8", "wasmMemory"]',
 		'-sMAXIMUM_MEMORY=4gb',
+		'-O3',
+		'-sASSERTIONS=0',
 	]
