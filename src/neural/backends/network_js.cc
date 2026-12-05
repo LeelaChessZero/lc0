@@ -25,8 +25,11 @@
   Program grant you additional permission to convey the resulting work.
 */
 
+#include <cstdint>
 #include <emscripten.h>
 #include <memory>
+#include <string_view>
+#include <vector>
 
 #include "neural/factory.h"
 #include "neural/loader.h"
@@ -36,36 +39,40 @@
 namespace lczero {
 namespace {
 
+constexpr int kPlanes = 112;
+constexpr int kSquares = 64;
+constexpr int kPolicySize = 1858;
+
 extern "C" {
 
 EM_JS(int, lc0web_is_cpu, (int id), { return globalThis.lc0web_is_cpu(id) });
-EM_JS(int, lc0web_computation, (int id), { return globalThis.lc0web_computation(id) });
-EM_JS(float, lc0web_q_val, (int id, int sample), { return globalThis.lc0web_q_val(id, sample) });
-EM_JS(float, lc0web_d_val, (int id, int sample), { return globalThis.lc0web_d_val(id, sample) });
-EM_JS(float, lc0web_p_val, (int id, int sample, int move_id), { return globalThis.lc0web_p_val(id, sample, move_id) });
-EM_JS(float, lc0web_m_val, (int id, int sample), { return globalThis.lc0web_m_val(id, sample) });
 EM_JS(int, lc0web_remove, (int id), { return globalThis.lc0web_remove(id) });
-EM_JS(void, lc0web_add_input, (int id), { return globalThis.lc0web_add_input(id) });
-EM_JS(void, lc0web_add_plane, (int id, int index, uint64_t mask, float value), { return globalThis.lc0web_add_plane(id, index,  mask, value) });
-EM_JS(int, lc0web_batch_size, (int id), { return globalThis.lc0web_batch_size(id) });
-EM_ASYNC_JS(void, lc0web_compute, (int id), { return globalThis.lc0web_compute(id) });
-EM_ASYNC_JS(int, lc0web_network, (const char *data, size_t length), { return globalThis.lc0web_network(data, length) });
+EM_ASYNC_JS(int, lc0web_network, (const char* data, size_t length), { return globalThis.lc0web_network(data, length) });
+EM_ASYNC_JS(void, lc0web_compute,
+            (int network_id, const float* input, int batch, float* q, float* d,
+             float* policy, float* m),
+            { return globalThis.lc0web_compute(network_id, input, batch, q, d,
+                                               policy, m) });
 
 }
 
 class JSComputation : public NetworkComputation {
  public:
-  JSComputation(int id);
-  ~JSComputation() override;
+  explicit JSComputation(int network_id) : network_id_(network_id) {}
   void AddInput(InputPlanes&& input) override;
-  int GetBatchSize() const override;
+  int GetBatchSize() const override { return batch_size_; }
   void ComputeBlocking() override;
-  float GetQVal(int sample) const override;
-  float GetDVal(int sample) const override;
-  float GetPVal(int sample, int move_id) const override;
-  float GetMVal(int sample) const override;
+  float GetQVal(int sample) const override { return q_[sample]; }
+  float GetDVal(int sample) const override { return d_[sample]; }
+  float GetPVal(int sample, int move_id) const override {
+    return policy_[static_cast<size_t>(sample) * kPolicySize + move_id];
+  }
+  float GetMVal(int sample) const override { return m_[sample]; }
+
  private:
-  int id;
+  int network_id_;
+  int batch_size_ = 0;
+  std::vector<float> input_, q_, d_, m_, policy_;
 };
 
 class JSNetwork : public Network {
@@ -80,16 +87,15 @@ class JSNetwork : public Network {
  private:
   int id;
   const NetworkCapabilities capabilities = {
-    pblczero::NetworkFormat_InputFormat_INPUT_CLASSICAL_112_PLANE,
-    pblczero::NetworkFormat_OutputFormat_OUTPUT_WDL,
-    pblczero::NetworkFormat_MovesLeftFormat_MOVES_LEFT_V1,
+      pblczero::NetworkFormat_InputFormat_INPUT_CLASSICAL_112_PLANE,
+      pblczero::NetworkFormat_OutputFormat_OUTPUT_WDL,
+      pblczero::NetworkFormat_MovesLeftFormat_MOVES_LEFT_V1,
   };
 };
 
-std::unique_ptr<Network> MakeJSNetwork(
-  const std::optional<WeightsFile>& w,
-  const OptionsDict& opts) {
-  (void) opts;
+std::unique_ptr<Network> MakeJSNetwork(const std::optional<WeightsFile>& w,
+                                       const OptionsDict& opts) {
+  (void)opts;
   if (!w) {
     throw Exception("The JS backend requires a network file.");
   }
@@ -104,62 +110,41 @@ std::unique_ptr<Network> MakeJSNetwork(
   return std::make_unique<JSNetwork>(onnx.model());
 }
 
-bool JSNetwork::IsCpu() const {
-  return lc0web_is_cpu(id);
-}
-
-std::unique_ptr<NetworkComputation> JSNetwork::NewComputation() {
-  return std::make_unique<JSComputation>(id);
-}
-
-float JSComputation::GetQVal(int sample) const {
-  return lc0web_q_val(id, sample);
-}
-
-float JSComputation::GetDVal(int sample) const {
-  return lc0web_d_val(id, sample);
-}
-
-float JSComputation::GetPVal(int sample, int move_id) const {
-  return lc0web_p_val(id, sample, move_id);
-}
-
-float JSComputation::GetMVal(int sample) const {
-  return lc0web_m_val(id, sample);
-}
-
 void JSComputation::AddInput(InputPlanes&& input) {
-  int i = GetBatchSize();
-  lc0web_add_input(id);
-  for (auto& plane : input)
-    lc0web_add_plane(id, i, plane.mask, plane.value);
-}
-
-int JSComputation::GetBatchSize() const {
-  return lc0web_batch_size(id);
+  const size_t base = input_.size();
+  input_.resize(base + static_cast<size_t>(kPlanes) * kSquares);
+  float* out = input_.data() + base;
+  for (const auto& plane : input) {
+    for (int sq = 0; sq < kSquares; ++sq) {
+      out[sq] = (plane.mask & (uint64_t{1} << sq)) ? plane.value : 0.0f;
+    }
+    out += kSquares;
+  }
+  ++batch_size_;
 }
 
 void JSComputation::ComputeBlocking() {
-  lc0web_compute(id);
+  q_.resize(batch_size_);
+  d_.resize(batch_size_);
+  m_.resize(batch_size_);
+  policy_.resize(static_cast<size_t>(batch_size_) * kPolicySize);
+  lc0web_compute(network_id_, input_.data(), batch_size_, q_.data(),
+                 d_.data(), policy_.data(), m_.data());
 }
 
-JSComputation::JSComputation(int id2) {
-  id = lc0web_computation(id2);
-}
+bool JSNetwork::IsCpu() const { return lc0web_is_cpu(id); }
 
-JSComputation::~JSComputation() {
-  lc0web_remove(id);
+std::unique_ptr<NetworkComputation> JSNetwork::NewComputation() {
+  return std::make_unique<JSComputation>(id);
 }
 
 JSNetwork::JSNetwork(std::string_view bytes) {
   id = lc0web_network(bytes.data(), bytes.length());
 }
 
-JSNetwork::~JSNetwork() {
-  lc0web_remove(id);
-}
+JSNetwork::~JSNetwork() { lc0web_remove(id); }
 
 REGISTER_NETWORK("js", MakeJSNetwork, 1000)
 
-}
-}
+}  // namespace
+}  // namespace lczero

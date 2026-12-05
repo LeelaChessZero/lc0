@@ -27,10 +27,6 @@
 
 import Module from "./build/lc0.js"
 import {InferenceSession, Tensor} from "onnxruntime-web/all"
-import * as ort from "onnxruntime-web/all"
-
-ort.env.logLevel = "verbose"
-ort.env.webgpu.profiling = {mode: "default"}
 
 let gotLine
 const lines = []
@@ -86,13 +82,9 @@ async function lc0web_compute(networkId, inputPtr, batch, qPtr, dPtr, pPtr, mPtr
 	pPtr >>>= 0
 	mPtr >>>= 0
 
-	const t0 = performance.now()
 	const input = new Float32Array(module.wasmMemory.buffer, inputPtr, batch * 112 * 64).slice()
 	const tensor = new Tensor("float32", input, [batch, 112, 8, 8])
-
-	const t1 = performance.now()
 	const output = await net.session.run({"/input/planes": tensor})
-	const t2 = performance.now()
 
 	const wdl = output["/output/wdl"].data
 	const policy = output["/output/policy"].data
@@ -113,10 +105,6 @@ async function lc0web_compute(networkId, inputPtr, batch, qPtr, dPtr, pPtr, mPtr
 		m[i] = mlh[i]
 	}
 	new Float32Array(mem, pPtr, policy.length).set(policy)
-
-	console.log("[lc0 worker] compute batch", batch,
-		"pack", (t1 - t0).toFixed(1), "ms, run", (t2 - t1).toFixed(1),
-		"ms, out", (performance.now() - t2).toFixed(1), "ms")
 }
 
 async function lc0web_network(data, length)
@@ -129,7 +117,11 @@ async function lc0web_network(data, length)
 	let provider = "wasm"
 	if (navigator.gpu) {
 		try {
-			session = await InferenceSession.create(model, {executionProviders: ["webgpu", "wasm"], graphOptimizationLevel: "disabled"})
+			session = await InferenceSession.create(model, {
+				executionProviders: ["webgpu"],
+				graphOptimizationLevel: "all",
+				extra: {optimization: {disable_specified_optimizers: "MatMulAddFusion"}}
+			})
 			provider = "webgpu"
 		} catch (e) {
 			console.log("webgpu session failed, falling back to wasm:", e)
@@ -137,7 +129,11 @@ async function lc0web_network(data, length)
 	}
 	if (!session) {
 		try {
-			session = await InferenceSession.create(model, {executionProviders: ["wasm"], graphOptimizationLevel: "disabled"})
+			session = await InferenceSession.create(model, {
+				executionProviders: ["webgpu"],
+				graphOptimizationLevel: "all",
+				extra: {optimization: {disable_specified_optimizers: "MatMulAddFusion"}}
+			})
 		} catch (e) {
 			console.log("network: session FAILED:", e)
 			throw e

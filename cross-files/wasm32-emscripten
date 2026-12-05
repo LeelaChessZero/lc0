@@ -11,19 +11,18 @@ ar = 'emar'
 strip = 'emstrip'
 
 [built-in options]
-cpp_args = ['--use-port=zlib', '-fexceptions', '-msse', '-msse2', '-msimd128']
+cpp_args = ['--use-port=zlib', '-fwasm-exceptions', '-msse', '-msse2', '-msimd128']
 cpp_link_args = [
 		'--use-port=zlib',
-		'-fexceptions',
-		'-sASYNCIFY', '-sASYNCIFY_STACK_SIZE=65536',
+		'-fwasm-exceptions',
+		'-sJSPI',
 		'-sSTACK_SIZE=1048576',
 		'-sMODULARIZE', '-sEXPORT_ES6',
 		'-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToNewUTF8',
 		'-sALLOW_MEMORY_GROWTH',
-		'-sWASM_BIGINT',
 		'-sENVIRONMENT=worker',
 		'-sEXPORTED_RUNTIME_METHODS=["FS","HEAPU8", "wasmMemory"]',
-		'-sMAXIMUM_MEMORY=4gb',
 		'-O3',
 		'-sASSERTIONS=0',
+		'-sGROWABLE_ARRAYBUFFERS=2', 
 	]
