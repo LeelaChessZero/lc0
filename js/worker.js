@@ -28,6 +28,10 @@
 import Module from "./build/lc0.js"
 import {InferenceSession, Tensor} from "onnxruntime-web/all"
 
+const SESSION_OPTIONS = {
+	graphOptimizationLevel: "all",
+}
+
 let gotLine
 const lines = []
 
@@ -75,12 +79,6 @@ async function lc0web_compute(networkId, inputPtr, batch, qPtr, dPtr, pPtr, mPtr
 {
 	const net = map.get(networkId)
 	if (!net) throw new Error("Unknown network id: " + networkId)
-		
-	inputPtr >>>= 0
-	qPtr >>>= 0
-	dPtr >>>= 0
-	pPtr >>>= 0
-	mPtr >>>= 0
 
 	const input = new Float32Array(module.wasmMemory.buffer, inputPtr, batch * 112 * 64).slice()
 	const tensor = new Tensor("float32", input, [batch, 112, 8, 8])
@@ -107,38 +105,30 @@ async function lc0web_compute(networkId, inputPtr, batch, qPtr, dPtr, pPtr, mPtr
 	new Float32Array(mem, pPtr, policy.length).set(policy)
 }
 
+async function createSession(model)
+{
+	const candidates = navigator.gpu ? ["webgpu", "wasm"] : ["wasm"]
+	let lastError
+	for (const provider of candidates) {
+		try {
+			const session = await InferenceSession.create(model, {
+				...SESSION_OPTIONS,
+				executionProviders: [provider],
+			})
+			return {session, provider}
+		} catch (e) {
+			lastError = e
+			log(`${provider} session failed:`, e)
+		}
+	}
+	throw lastError
+}
+
 async function lc0web_network(data, length)
 {
-	data >>>= 0
-	length >>>= 0
 	const model = new Uint8Array(module.wasmMemory.buffer, data, length).slice()
 
-	let session
-	let provider = "wasm"
-	if (navigator.gpu) {
-		try {
-			session = await InferenceSession.create(model, {
-				executionProviders: ["webgpu"],
-				graphOptimizationLevel: "all",
-				extra: {optimization: {disable_specified_optimizers: "MatMulAddFusion"}}
-			})
-			provider = "webgpu"
-		} catch (e) {
-			console.log("webgpu session failed, falling back to wasm:", e)
-		}
-	}
-	if (!session) {
-		try {
-			session = await InferenceSession.create(model, {
-				executionProviders: ["webgpu"],
-				graphOptimizationLevel: "all",
-				extra: {optimization: {disable_specified_optimizers: "MatMulAddFusion"}}
-			})
-		} catch (e) {
-			console.log("network: session FAILED:", e)
-			throw e
-		}
-	}
+	const {session, provider} = await createSession(model)
 
 	const id = nextNetworkId++
 	map.set(id, {session, provider})

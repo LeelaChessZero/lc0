@@ -1,5 +1,3 @@
-<!-- TODO: improve documentation! -->
-
 Lc0 Web Example (Wasm)
 ===
 
@@ -9,7 +7,7 @@ First, download an Lc0 network and name the file `net.pb.gz` and place it on thi
 - Install [npm].
 - Install [Meson].
 - Run `npm install`
-- Run `npm run dev`
+- Run `npm run dev` to start the backend on localhost
 
 [Emscripten]: <https://emscripten.org/docs/getting_started/downloads.html>
 [npm]: <https://docs.npmjs.com/cli/configuring-npm/install>

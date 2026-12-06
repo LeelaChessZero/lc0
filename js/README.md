@@ -1,5 +1,3 @@
-<!-- TODO: improve documentation! -->
-
 Leela Chess Zero (Wasm)
 ===
 
@@ -12,7 +10,8 @@ compiling
 - Install [npm].
 - Install [Meson].
 - Run `npm install`
-- Run `npm run build` (or `./build.sh`)
+- Run `npm run build` to build
+- Run `npm run pack` to generate the tar file
 
 [Emscripten]: <https://emscripten.org/docs/getting_started/downloads.html>
 [npm]: <https://docs.npmjs.com/cli/configuring-npm/install>
