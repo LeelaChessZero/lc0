@@ -26,4 +26,5 @@ writeFileSync("dist/package.json", JSON.stringify({
 	main: "./main.js",
 	exports: {".": {import: "./main.js"}},
 	dependencies: {"onnxruntime-web": "1.31.1"},
+	license: "GPL-3.0-or-later",
 }, null, "\t"))

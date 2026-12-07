@@ -40,6 +40,8 @@ import {Terminal} from "@xterm/xterm"
 let response = await fetch("net.pb.gz")
 let lc0 = Lc0(response.body)
 
+await lc0.ready
+
 let terminal = new Terminal()
 terminal.open(document.querySelector("div"))
 
@@ -48,7 +50,7 @@ let show = async out =>
 	for await (let line of out) terminal.writeln(line)
 }
 
-show(lc0)
+show(lc0.stdout)
 show(lc0.stderr)
 
 let line = ""

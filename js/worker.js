@@ -107,7 +107,7 @@ async function lc0web_compute(networkId, inputPtr, batch, qPtr, dPtr, pPtr, mPtr
 
 async function createSession(model)
 {
-	const candidates = navigator.gpu ? ["webgpu", "wasm"] : ["wasm"]
+	const candidates = !!(await navigator.gpu.requestAdapter()) ? ["webgpu", "wasm"] : ["wasm"]
 	let lastError
 	for (const provider of candidates) {
 		try {
