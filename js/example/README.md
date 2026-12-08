@@ -1,14 +1,24 @@
-Lc0 Web Example (Wasm)
-===
+# Lc0 Web Example (Wasm)
 
-First, download an Lc0 network and name the file `net.pb.gz` and place it on this directory. Then, run the following commands:
+This directory contains a browser-based example of Lc0 running through WebAssembly, with neural network inference powered by ONNX Runtime Web.
 
-- Install [Emscripten].
-- Install [npm].
-- Install [Meson].
-- Run `npm install`
-- Run `npm run dev` to start the backend on localhost
+## Setup
 
-[Emscripten]: <https://emscripten.org/docs/getting_started/downloads.html>
-[npm]: <https://docs.npmjs.com/cli/configuring-npm/install>
-[Meson]: <https://mesonbuild.com/Getting-meson.html>
+1. Download an Lc0 network and place it in this directory, naming it `net.pb.gz`.
+5. Install dependencies:
+
+   ```bash
+   npm install
+   ```
+
+## Running
+
+Start the development server:
+
+```bash
+npm run dev
+```
+
+Open the localhost URL printed by Vite in your browser.
+
+The example requires a browser with WebAssembly support. WebGPU is used when available; otherwise, inference falls back to the WASM execution provider.
