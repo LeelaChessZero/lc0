@@ -1,0 +1,28 @@
+[host_machine]
+system = 'emscripten'
+cpu_family = 'wasm32'
+cpu = 'wasm32'
+endian = 'little'
+
+[binaries]
+c = 'emcc'
+cpp = 'em++'
+ar = 'emar'
+strip = 'emstrip'
+
+[built-in options]
+cpp_args = ['--use-port=zlib', '-fwasm-exceptions', '-msse', '-msse2', '-msimd128']
+cpp_link_args = [
+		'--use-port=zlib',
+		'-fwasm-exceptions',
+		'-sJSPI',
+		'-sSTACK_SIZE=1048576',
+		'-sMODULARIZE', '-sEXPORT_ES6',
+		'-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToNewUTF8',
+		'-sALLOW_MEMORY_GROWTH',
+		'-sENVIRONMENT=worker',
+		'-sEXPORTED_RUNTIME_METHODS=["FS","HEAPU8", "wasmMemory"]',
+		'-O3',
+		'-sASSERTIONS=0',
+		'-sGROWABLE_ARRAYBUFFERS=2', 
+	]

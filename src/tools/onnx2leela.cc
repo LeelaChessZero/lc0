@@ -28,6 +28,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <iterator>
 #include <fstream>
 #include <set>
 

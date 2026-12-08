@@ -106,7 +106,7 @@ std::chrono::time_point<std::chrono::system_clock> SteadyClockToSystemClock(
 }
 
 namespace {
-#if __cpp_lib_format >= 201907L
+#if __cpp_lib_format >= 201907L && !defined(__EMSCRIPTEN__)
 const std::chrono::time_zone* GetCurrentTimeZone() {
   try {
     return std::chrono::current_zone();
@@ -120,7 +120,7 @@ const std::chrono::time_zone* GetCurrentTimeZone() {
 
 std::string FormatTime(
     std::chrono::time_point<std::chrono::system_clock> time) {
-#if __cpp_lib_format >= 201907L
+#if __cpp_lib_format >= 201907L && !defined(__EMSCRIPTEN__)
   static auto* zone = GetCurrentTimeZone();
   return zone ? std::format("{0:%m%d %T}", zone->to_local(time))
               : std::format("{0:%m%d %T}", time);
