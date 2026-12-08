@@ -46,7 +46,7 @@ addEventListener("message", ({data}) =>
 	gotLine = undefined
 })
 
-const {data: {network}} = await new Promise(resolve =>
+const {data: {network, args = []}} = await new Promise(resolve =>
 {
 	postMessage({type: "ready"})
 	addEventListener("message", resolve, {once: true})
@@ -158,7 +158,7 @@ Module({
 		// let it be garbage-collected
 		bytes = undefined
 	},
-	arguments: ["--preload", "-w", "net.pb.gz"],
+	arguments: [...args],
 	print: text => postMessage({type: "stdout", text}),
 	printErr: text => postMessage({type: "stderr", text}),
 })

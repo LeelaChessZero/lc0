@@ -91,7 +91,7 @@ function Stream(worker, type)
 }
 
 
-export function Lc0(network)
+export function Lc0(network, {args = []} = {})
 {
     const worker = new Worker(new URL("worker.js", import.meta.url), {type: "module"})
 
@@ -131,7 +131,7 @@ export function Lc0(network)
         if (data?.type === "ready" && state === "starting")
         {
             try {
-                worker.postMessage({network}, [network]);
+                worker.postMessage({network, args}, [network]);
 
                 state = "ready";
                 resolveReady();

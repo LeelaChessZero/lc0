@@ -38,7 +38,9 @@ import {Lc0} from "lc0"
 import {Terminal} from "@xterm/xterm"
 
 let response = await fetch("net.pb.gz")
-let lc0 = Lc0(response.body)
+let lc0 = Lc0(response.body, {
+    args: ["--preload", "-w", "net.pb.gz"]
+});
 
 await lc0.ready
 
