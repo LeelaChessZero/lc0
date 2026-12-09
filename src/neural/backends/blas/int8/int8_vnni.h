@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <new>
 #include <string>
 #include <thread>
@@ -206,7 +207,6 @@ class Int8ThreadPool {
       (*static_cast<FnVal*>(ctx))(begin, end, tid);
     };
     RunParallel(total_items, active, thunk, &fn);
-    busy_.store(false, std::memory_order_release);
   }
 
  private:
@@ -215,6 +215,7 @@ class Int8ThreadPool {
   static constexpr int kActiveBits = 16;
   static constexpr uint64_t kActiveMask = (uint64_t{1} << kActiveBits) - 1;
 
+  void StopWorkers() noexcept;
   void RunParallel(size_t total_items, size_t active, ThunkFn thunk, void* ctx);
   void WorkerLoop(size_t tid);
 
@@ -224,6 +225,8 @@ class Int8ThreadPool {
   std::atomic<uint64_t> generation_{0};
   std::atomic<size_t> completed_{0};
   std::atomic<size_t> sleeping_workers_{0};
+  std::atomic<bool> has_exception_{false};
+  std::exception_ptr worker_exception_;
 
   // Current task state (published before generation_ release store; only read
   // by workers with tid < active).

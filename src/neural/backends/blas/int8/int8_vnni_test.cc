@@ -155,8 +155,14 @@ std::vector<Int8Kernel> AvailableVnniKernels() {
   return ks;
 }
 
+std::vector<Int8Kernel> AvailableInt8Kernels() {
+  std::vector<Int8Kernel> ks = AvailableVnniKernels();
+  if (kMklInt8Available && CpuHasVnni()) ks.push_back(Int8Kernel::kMkl);
+  return ks;
+}
+
 TEST(BlasInt8VnniTest, SignedUnsignedSemanticsProbe) {
-  for (Int8Kernel kernel : AvailableVnniKernels()) {
+  for (Int8Kernel kernel : AvailableInt8Kernels()) {
     std::vector<int8_t> weights = {-1};
     std::vector<float> scales = {1.0f};
     Int8Weights layer(weights, scales, 1.0f, 0, kernel);
@@ -224,7 +230,7 @@ TEST(BlasInt8VnniTest, GemmEdgeShapesAndActivations) {
   std::uniform_real_distribution<float> f_dist(-1.0f, 1.0f);
 
   Int8ThreadPool pool(4);
-  for (Int8Kernel kernel : AvailableVnniKernels()) {
+  for (Int8Kernel kernel : AvailableInt8Kernels()) {
     for (const auto& s : shapes) {
       std::vector<int8_t> w(s.n * s.k);
       for (auto& v : w) v = static_cast<int8_t>(w_dist(rng));
@@ -406,6 +412,74 @@ TEST(BlasInt8VnniTest, ThreadPoolAlternatingActiveStress) {
   }
 }
 
+TEST(BlasInt8VnniTest, ThreadPoolExceptionSafety) {
+  Int8ThreadPool pool(4);
+
+  // 1. Main thread throws while worker slices are still running:
+  //    all workers must finish before the exception reaches the caller, and
+  //    busy_ must be cleared so subsequent ParallelFor calls still parallelize.
+  {
+    std::atomic<int> finished_workers{0};
+    EXPECT_THROW(
+        pool.ParallelFor(4, 1,
+                         [&](size_t, size_t, size_t tid) {
+                           if (tid == 0) {
+                             throw Exception("main slice failure");
+                           }
+                           std::this_thread::sleep_for(
+                               std::chrono::milliseconds(5));
+                           finished_workers.fetch_add(
+                               1, std::memory_order_relaxed);
+                         }),
+        Exception);
+    EXPECT_EQ(finished_workers.load(std::memory_order_relaxed), 3);
+  }
+
+  // 2. Worker thread throws: must be rethrown on caller without terminating.
+  {
+    std::atomic<int> completed_slices{0};
+    EXPECT_THROW(
+        pool.ParallelFor(4, 1,
+                         [&](size_t, size_t, size_t tid) {
+                           completed_slices.fetch_add(
+                               1, std::memory_order_relaxed);
+                           if (tid == 2) {
+                             throw Exception("worker slice failure");
+                           }
+                         }),
+        Exception);
+    EXPECT_EQ(completed_slices.load(std::memory_order_relaxed), 4);
+  }
+
+  // 3. Both main and worker throw concurrently.
+  {
+    std::atomic<int> completed_slices{0};
+    EXPECT_THROW(
+        pool.ParallelFor(4, 1,
+                         [&](size_t, size_t, size_t tid) {
+                           completed_slices.fetch_add(
+                               1, std::memory_order_relaxed);
+                           if (tid == 0 || tid == 1 || tid == 3) {
+                             throw Exception("concurrent failure");
+                           }
+                         }),
+        Exception);
+    EXPECT_EQ(completed_slices.load(std::memory_order_relaxed), 4);
+  }
+
+  // 4. Pool remains usable and clears busy_ across all error paths.
+  std::atomic<int> seen_worker_tid{0};
+  std::vector<int> out(64, 0);
+  pool.ParallelFor(out.size(), 8, [&](size_t b, size_t e, size_t tid) {
+    if (tid > 0) seen_worker_tid.fetch_add(1, std::memory_order_relaxed);
+    for (size_t i = b; i < e; ++i) out[i] = static_cast<int>(i) + 7;
+  });
+  EXPECT_GT(seen_worker_tid.load(std::memory_order_relaxed), 0);
+  for (size_t i = 0; i < out.size(); ++i) {
+    EXPECT_EQ(out[i], static_cast<int>(i) + 7);
+  }
+}
+
 TEST(BlasInt8VnniTest, Convolve3NchwVnniParity) {
   // Verifies single-layer NCHW Convolve3 routes through VNNI (used by partly
   // INT8 residual towers and non-MKL builds).
@@ -414,7 +488,7 @@ TEST(BlasInt8VnniTest, Convolve3NchwVnniParity) {
   std::uniform_real_distribution<float> f_dist(-1.0f, 1.0f);
 
   Int8ThreadPool pool(4);
-  for (Int8Kernel kernel : AvailableVnniKernels()) {
+  for (Int8Kernel kernel : AvailableInt8Kernels()) {
     const size_t batch = 3;
     const size_t channels = 40;
     std::vector<int8_t> weights(channels * channels * 9);

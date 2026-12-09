@@ -566,7 +566,8 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
 
   const bool use_avx512_fp32 =
 #ifdef LC0_HAS_AVX512_VNNI
-      !use_eigen && CpuSupportsAvx512Vnni();
+      !use_eigen && net_uses_int8 && int8_kernel_ == Int8Kernel::kVnniAvx512 &&
+      CpuSupportsAvx512Vnni();
 #else
       false;
 #endif

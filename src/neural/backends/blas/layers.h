@@ -257,6 +257,7 @@ class EncoderBlock {
   const ActivationFunction ffn_activation_;
   const float alpha_;
   const float default_epsilon_;
+  const bool use_avx512_int8_;
   std::optional<Int8Weights> q_int8_;
   std::optional<Int8Weights> k_int8_;
   std::optional<Int8Weights> v_int8_;

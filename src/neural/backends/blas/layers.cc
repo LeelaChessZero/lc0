@@ -463,6 +463,14 @@ EncoderBlock<use_eigen>::EncoderBlock(
       ffn_activation_(ffn_activation),
       alpha_(alpha),
       default_epsilon_(default_epsilon),
+      use_avx512_int8_(
+#ifdef LC0_HAS_AVX512_VNNI
+          !use_eigen && use_int8 && int8_kernel == Int8Kernel::kVnniAvx512 &&
+          CpuSupportsAvx512Vnni()
+#else
+          false
+#endif
+              ),
       smolgen_global_int8_(smolgen_global_int8) {
   if (!use_int8) return;
   const auto& mha = weights.mha;
@@ -580,9 +588,10 @@ bool EncoderBlock<use_eigen>::Eval(
   // core computes its slice of `qk` in L2 and immediately fuses
   // `Q*K^T + smolgen -> Softmax64 -> Attn*V` inside L1d!
 #ifdef LC0_HAS_AVX512_VNNI
-  const bool use_fused_mha_32 = !use_eigen && (d_model / heads == 32) &&
-                                (d_model % heads == 0) &&
-                                CpuSupportsAvx512Vnni();
+  const bool use_fused_mha_32 = use_avx512_int8_ && (d_model / heads == 32) &&
+                                (d_model % heads == 0);
+#else
+  (void)use_avx512_int8_;
 #endif
 
   // Smolgen.
@@ -1094,7 +1103,8 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
                                   dff_size);
     }
   }
-  if (!use_eigen && CpuSupportsAvx512Vnni()) {
+  if (!use_eigen && use_int8 && int8_kernel == Int8Kernel::kVnniAvx512 &&
+      CpuSupportsAvx512Vnni()) {
     const size_t emb_in = has_residual_tower_
                               ? input_channels_
                               : input_channels_ + position_encoding_channels_;

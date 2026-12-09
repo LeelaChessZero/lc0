@@ -22,6 +22,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <utility>
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -291,9 +292,14 @@ Int8ThreadPool::Int8ThreadPool(int num_threads)
     : num_threads_(std::clamp(num_threads, 1, static_cast<int>(kActiveMask))) {
   if (num_threads_ <= 1) return;
   workers_.reserve(static_cast<size_t>(num_threads_ - 1));
-  for (int i = 1; i < num_threads_; ++i) {
-    workers_.emplace_back(&Int8ThreadPool::WorkerLoop, this,
-                          static_cast<size_t>(i));
+  try {
+    for (int i = 1; i < num_threads_; ++i) {
+      workers_.emplace_back(&Int8ThreadPool::WorkerLoop, this,
+                            static_cast<size_t>(i));
+    }
+  } catch (...) {
+    StopWorkers();
+    throw;
   }
 }
 
@@ -330,7 +336,7 @@ void WaitForNewGeneration(const std::atomic<uint64_t>& generation,
 
 }  // namespace
 
-Int8ThreadPool::~Int8ThreadPool() {
+void Int8ThreadPool::StopWorkers() noexcept {
   if (workers_.empty()) return;
   stop_.store(true, std::memory_order_release);
   const uint64_t next_epoch =
@@ -343,12 +349,16 @@ Int8ThreadPool::~Int8ThreadPool() {
   }
 }
 
+Int8ThreadPool::~Int8ThreadPool() { StopWorkers(); }
+
 void Int8ThreadPool::RunParallel(size_t total_items, size_t active,
                                  ThunkFn thunk, void* ctx) {
   current_thunk_ = thunk;
   current_ctx_ = ctx;
   current_total_ = total_items;
   completed_.store(0, std::memory_order_relaxed);
+  has_exception_.store(false, std::memory_order_relaxed);
+  worker_exception_ = nullptr;
 
   const uint64_t next_epoch =
       (generation_.load(std::memory_order_relaxed) >> kActiveBits) + 1;
@@ -364,13 +374,23 @@ void Int8ThreadPool::RunParallel(size_t total_items, size_t active,
   // Main thread runs slice 0.
   const size_t begin0 = 0;
   const size_t end0 = total_items / active;
-  thunk(ctx, begin0, end0, 0);
+  std::exception_ptr main_exception;
+  try {
+    thunk(ctx, begin0, end0, 0);
+  } catch (...) {
+    main_exception = std::current_exception();
+  }
 
-  // Spin until active - 1 worker threads finish.
+  // Always wait until all active - 1 worker threads finish touching ctx.
   const size_t target = active - 1;
   while (completed_.load(std::memory_order_acquire) < target) {
     CpuPause();
   }
+
+  std::exception_ptr exc =
+      main_exception ? main_exception : std::exchange(worker_exception_, nullptr);
+  busy_.store(false, std::memory_order_release);
+  if (exc) std::rethrow_exception(exc);
 }
 
 void Int8ThreadPool::WorkerLoop(size_t tid) {
@@ -401,7 +421,13 @@ void Int8ThreadPool::WorkerLoop(size_t tid) {
       const size_t total = current_total_;
       const size_t begin = (total * tid) / active;
       const size_t end = (total * (tid + 1)) / active;
-      current_thunk_(current_ctx_, begin, end, tid);
+      try {
+        current_thunk_(current_ctx_, begin, end, tid);
+      } catch (...) {
+        if (!has_exception_.exchange(true, std::memory_order_acq_rel)) {
+          worker_exception_ = std::current_exception();
+        }
+      }
       completed_.fetch_add(1, std::memory_order_release);
     }
   }

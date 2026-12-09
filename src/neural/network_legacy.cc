@@ -318,10 +318,14 @@ BaseWeights::ConvBlock::ConvBlock(const pblczero::Weights::ConvBlock& block,
       bn_betas(LayerAdapter(block.bn_betas()).as_vector()),
       bn_means(LayerAdapter(block.bn_means()).as_vector()),
       bn_stddivs(LayerAdapter(block.bn_stddivs()).as_vector()) {
-  if (block.weights().encoding() == pblczero::Weights::Layer::INT8 &&
-      (!bn_means.empty() || !bn_stddivs.empty() || !bn_gammas.empty() ||
-       !bn_betas.empty())) {
-    throw Exception("INT8 ConvBlock weights must have BatchNorm pre-folded.");
+  if (block.weights().encoding() == pblczero::Weights::Layer::INT8) {
+    if (!bn_means.empty() || !bn_stddivs.empty() || !bn_gammas.empty() ||
+        !bn_betas.empty()) {
+      throw Exception("INT8 ConvBlock weights must have BatchNorm pre-folded.");
+    }
+    if (biases.empty() && block.weights().scales_size() > 0) {
+      biases.assign(static_cast<size_t>(block.weights().scales_size()), 0.0f);
+    }
   }
   if (weights.size() != 0) {
     if (bn_betas.size() == 0) {

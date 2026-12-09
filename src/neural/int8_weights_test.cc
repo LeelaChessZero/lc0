@@ -180,6 +180,25 @@ TEST(Int8Weights, FpDecodeWithoutSiteWorksSilently) {
   EXPECT_FALSE(WeightsHaveInt8(weights));
 }
 
+TEST(Int8Weights, ConvBlockOmittedBiasesMaterializesZeros) {
+  pblczero::Weights weights;
+  auto* res = weights.add_residual();
+  const std::string conv_bytes(18, '\x02');  // 2 out_ch * 1 in_ch * 9
+  SetInt8(res->mutable_conv1()->mutable_weights(), conv_bytes, {0.5f, 1.0f});
+  // Deliberately omit conv1 biases and all BatchNorm fields.
+  SetInt8(res->mutable_conv2()->mutable_weights(), conv_bytes, {0.25f, 0.5f});
+  // Deliberately omit conv2 biases (no calibration site -> FP32 fallback).
+  PopulateConvSite(&weights, 0, Int8Site::RESIDUAL_CONV1, {4.0f});
+
+  ScopedCerrCapture cerr;
+  const BaseWeights parsed(weights);
+  EXPECT_EQ(cerr.LineCount(), 0u);
+  EXPECT_TRUE(parsed.residual[0].conv1.has_int8);
+  EXPECT_EQ(parsed.residual[0].conv1.biases, (std::vector<float>{0.0f, 0.0f}));
+  EXPECT_FALSE(parsed.residual[0].conv2.has_int8);
+  EXPECT_EQ(parsed.residual[0].conv2.biases, (std::vector<float>{0.0f, 0.0f}));
+}
+
 TEST(Int8Weights, MapsResidualAndTransformerCalibrationSites) {
   pblczero::Weights weights;
 
