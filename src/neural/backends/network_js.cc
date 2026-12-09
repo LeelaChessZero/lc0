@@ -99,15 +99,17 @@ std::unique_ptr<Network> MakeJSNetwork(const std::optional<WeightsFile>& w,
   if (!w) {
     throw Exception("The JS backend requires a network file.");
   }
-  auto weights = *w;
-  if (!weights.has_onnx_model()) {
-    WeightsToOnnxConverterOptions onnx_options;
-    onnx_options.alt_mish = true;
-    onnx_options.alt_selu = true;
-    weights = ConvertWeightsToOnnx(weights, onnx_options);
+
+  if (w->has_onnx_model()) {
+    return std::make_unique<JSNetwork>(w->onnx_model().model());
   }
-  const auto& onnx = weights.onnx_model();
-  return std::make_unique<JSNetwork>(onnx.model());
+
+  WeightsToOnnxConverterOptions onnx_options;
+  onnx_options.alt_mish = true;
+  onnx_options.alt_selu = true;
+
+  auto weights = ConvertWeightsToOnnx(*w, onnx_options);
+  return std::make_unique<JSNetwork>(weights.onnx_model().model());
 }
 
 void JSComputation::AddInput(InputPlanes&& input) {

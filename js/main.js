@@ -160,6 +160,9 @@ export function Lc0(network, {args = []} = {})
 
     function post(command)
     {
+        if (state === "finished" || state === "failed")
+            throw new Error("Cannot post command to a finished Lc0 instance");
+
         command = String(command);
 
         if (state === "starting")
@@ -175,6 +178,9 @@ export function Lc0(network, {args = []} = {})
 
         const starting = state === "starting";
         state = "finished";
+
+        if (starting)
+            rejectReady(new Error("Lc0 terminated during initialization"));
 
         worker.terminate();
         stdout.close();

@@ -35,6 +35,24 @@ const SESSION_OPTIONS = {
 let gotLine
 const lines = []
 
+function reportError(error)
+{
+    postMessage({
+        type: "error",
+        message: error?.message ?? String(error)
+    });
+}
+
+addEventListener("error", event =>
+{
+    reportError(event.error ?? event.message);
+});
+
+addEventListener("unhandledrejection", event =>
+{
+    reportError(event.reason);
+});
+
 addEventListener("message", ({data}) =>
 {
 	if (typeof data !== "string") return
@@ -52,7 +70,20 @@ const {data: {network, args = []}} = await new Promise(resolve =>
 	addEventListener("message", resolve, {once: true})
 })
 
-let bytes = new Uint8Array(await new Response(network).arrayBuffer())
+let bytes;
+
+try {
+    bytes = new Uint8Array(
+        await new Response(network).arrayBuffer()
+    );
+
+    if (!bytes.length)
+        throw new Error("Empty network file");
+}
+catch (error) {
+    reportError(error);
+    throw error;
+}
 
 let nextNetworkId = 0
 const map = new Map()
@@ -161,4 +192,4 @@ Module({
 	arguments: [...args],
 	print: text => postMessage({type: "stdout", text}),
 	printErr: text => postMessage({type: "stderr", text}),
-})
+}).catch(reportError);
