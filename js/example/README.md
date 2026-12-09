@@ -5,7 +5,7 @@ This directory contains a browser-based example of Lc0 running through WebAssemb
 ## Setup
 
 1. Download an Lc0 network and place it in this directory, naming it `net.pb.gz`.
-5. Install dependencies:
+2. Install dependencies:
 
    ```bash
    npm install

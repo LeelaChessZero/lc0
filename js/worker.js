@@ -107,7 +107,7 @@ async function lc0web_compute(networkId, inputPtr, batch, qPtr, dPtr, pPtr, mPtr
 
 async function createSession(model)
 {
-	const candidates = !!(await navigator.gpu.requestAdapter()) ? ["webgpu", "wasm"] : ["wasm"]
+	const candidates = await navigator.gpu?.requestAdapter() ? ["webgpu", "wasm"] : ["wasm"]
 	let lastError
 	for (const provider of candidates) {
 		try {
@@ -118,7 +118,7 @@ async function createSession(model)
 			return {session, provider}
 		} catch (e) {
 			lastError = e
-			log(`${provider} session failed:`, e)
+			console.log(`${provider} session failed:`, e)
 		}
 	}
 	throw lastError
