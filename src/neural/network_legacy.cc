@@ -38,14 +38,43 @@ bool LayerHasInt8WithScales(const pblczero::Weights::Layer& layer) {
          layer.scales_size() > 0;
 }
 
+std::vector<int8_t> DecodeInt8Payload(const pblczero::Weights::Layer& layer,
+                                      const std::string& name) {
+  const std::string label = name.empty() ? "INT8 layer" : name;
+  const size_t size = layer.params().size();
+  const size_t num_scales = layer.scales_size();
+  if (num_scales == 0 || size == 0 || size % num_scales != 0) {
+    throw Exception("Invalid INT8 weight/scale dimensions for " + label);
+  }
+  for (float scale : layer.scales()) {
+    if (!std::isfinite(scale) || scale <= 0.0f) {
+      throw Exception("Invalid INT8 weight scale for " + label);
+    }
+  }
+  const auto* ptr = reinterpret_cast<const int8_t*>(layer.params().data());
+  return std::vector<int8_t>(ptr, ptr + size);
+}
+
 std::vector<float> DecodeLayerWeights(
     const pblczero::Weights::Layer& layer,
     const pblczero::Weights::Layer& bias_layer, const std::string& name) {
-  auto weights = LayerAdapter(layer, name.c_str()).as_vector();
-  if (layer.encoding() == pblczero::Weights::Layer::INT8) {
-    const size_t bias_size = LayerAdapter(bias_layer).size();
-    if (bias_size != 0 && bias_size != layer.scales_size()) {
-      throw Exception("Invalid INT8 weight/bias dimensions for " + name);
+  if (layer.encoding() != pblczero::Weights::Layer::INT8) {
+    return LayerAdapter(layer).as_vector();
+  }
+  const auto weights_i8 = DecodeInt8Payload(layer, name);
+  const size_t num_rows = layer.scales_size();
+  const size_t row_size = weights_i8.size() / num_rows;
+  const size_t bias_size = LayerAdapter(bias_layer).size();
+  if (bias_size != 0 && bias_size != num_rows) {
+    throw Exception("Invalid INT8 weight/bias dimensions for " + name);
+  }
+  std::vector<float> weights(weights_i8.size());
+  const auto& scales = layer.scales();
+  for (size_t row = 0; row < num_rows; ++row) {
+    const float scale = scales[row];
+    const size_t base = row * row_size;
+    for (size_t col = 0; col < row_size; ++col) {
+      weights[base + col] = static_cast<float>(weights_i8[base + col]) * scale;
     }
   }
   return weights;
@@ -239,10 +268,9 @@ bool TryExtractMatrixInt8(const pblczero::Weights::Layer& layer,
                           const char* name, std::vector<int8_t>* out_i8,
                           std::vector<float>* out_scales,
                           size_t* out_in_channels) {
-  const LayerAdapter adapter(layer, name);
-  *out_i8 = adapter.as_int8_vector();
+  *out_i8 = DecodeInt8Payload(layer, name ? name : "");
   *out_scales = layer.scales();
-  *out_in_channels = adapter.size() / layer.scales_size();
+  *out_in_channels = out_i8->size() / layer.scales_size();
   return true;
 }
 
@@ -398,7 +426,7 @@ BaseWeights::ConvBlock::ConvBlock(const pblczero::Weights::ConvBlock& block,
   }
 
   has_int8 = true;
-  weights_i8 = LayerAdapter(block.weights(), name).as_int8_vector();
+  weights_i8 = DecodeInt8Payload(block.weights(), name ? name : "");
   w_scales = block.weights().scales();
   act_scale = candidate_scale;
   act_zp = candidate_zp;

@@ -337,31 +337,26 @@ class ProtoFieldParser:
     def LookupForwardFieldType(self, object_stack):
         self.type.LookupForwardFieldType(object_stack)
 
-    def IsPackable(self):
-        return self.category == "repeated" and self.type.GetWireType() in (0, 1, 5)
-
-    def GetParser(self, val_name="val"):
+    def GetParser(self):
         name = self.name.group(0)
         if self.type.IsMessage():
             if self.category == "repeated":
-                return "add_%s()->MergeFromString(%s)" % (name, val_name)
+                return "add_%s()->MergeFromString(val)" % name
             else:
-                return "mutable_%s()->MergeFromString(%s)" % (name, val_name)
+                return "mutable_%s()->MergeFromString(val)" % name
 
         cpp_type = self.type.GetCppType()
         val = "NOT IMPLEMENTED!"
         if self.type.IsVarintType():
-            val_val = (
-                "UnZigZag(%s)" % val_name if self.type.IsZigzag() else val_name
-            )
+            val_val = "UnZigZag(val)" if self.type.IsZigzag() else "val"
             val = "static_cast<%s>(%s)" % (cpp_type, val_val)
         elif self.type.IsFixedType():
             if self.type.IsFloatType():
-                val = "bit_cast<%s>(%s)" % (cpp_type, val_name)
+                val = "bit_cast<%s>(val)" % cpp_type
             else:
-                val = "static_cast<%s>(%s)" % (cpp_type, val_name)
+                val = "static_cast<%s>(val)" % cpp_type
         elif self.type.IsBytesType():
-            val = val_name
+            val = "val"
 
         if self.category == "repeated":
             return "%s_.emplace_back(%s)" % (name, val)
@@ -370,18 +365,6 @@ class ProtoFieldParser:
 
     def GenerateCaseClause(self, w):
         w.Write("case %d: %s; break;" % (self.number, self.GetParser()))
-
-    def GeneratePackedCaseClause(self, w):
-        wire_id = self.type.GetWireType()
-        helper = {
-            0: ("ParsePackedVarInt", "std::uint64_t"),
-            1: ("ParsePackedInt64", "std::uint64_t"),
-            5: ("ParsePackedInt32", "std::uint32_t"),
-        }[wire_id]
-        w.Write(
-            "case %d: %s(val, [this](%s elem) { %s; }); break;"
-            % (self.number, helper[0], helper[1], self.GetParser("elem"))
-        )
 
     def GenerateClear(self, w):
         name = self.name.group(0)
@@ -713,8 +696,6 @@ class ProtoMessageParser:
         type_to_fields = {}
         for x in self.fields:
             type_to_fields.setdefault(x.type.GetWireType(), []).append(x)
-            if x.IsPackable():
-                type_to_fields.setdefault(2, []).append(x)
         return type_to_fields
 
     def CheckReserved(self):
@@ -767,10 +748,7 @@ class ProtoMessageParser:
         w.Write("switch (field_id) {")
         w.Indent()
         for field in fields:
-            if wire_id == 2 and field.IsPackable():
-                field.GeneratePackedCaseClause(w)
-            else:
-                field.GenerateCaseClause(w)
+            field.GenerateCaseClause(w)
         w.Unindent()
         w.Write("}")
         w.Unindent()

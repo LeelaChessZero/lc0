@@ -122,30 +122,6 @@ void ProtoMessage::AppendString(int field_id, std::string_view value,
   *out += value;
 }
 
-void ProtoMessage::ParsePackedVarInt(
-    std::string_view value, const std::function<void(std::uint64_t)>& fn) {
-  const std::uint8_t* iter =
-      reinterpret_cast<const std::uint8_t*>(value.data());
-  const std::uint8_t* const end = iter + value.size();
-  while (iter < end) fn(ReadVarInt(&iter, end));
-}
-
-void ProtoMessage::ParsePackedInt64(
-    std::string_view value, const std::function<void(std::uint64_t)>& fn) {
-  const std::uint8_t* iter =
-      reinterpret_cast<const std::uint8_t*>(value.data());
-  const std::uint8_t* const end = iter + value.size();
-  while (iter < end) fn(ReadFixed(&iter, 8, end));
-}
-
-void ProtoMessage::ParsePackedInt32(
-    std::string_view value, const std::function<void(std::uint32_t)>& fn) {
-  const std::uint8_t* iter =
-      reinterpret_cast<const std::uint8_t*>(value.data());
-  const std::uint8_t* const end = iter + value.size();
-  while (iter < end) fn(ReadFixed(&iter, 4, end));
-}
-
 void ProtoMessage::AppendJsonFieldPrefix(const std::string& name,
                                          bool* is_first, std::string* out) {
   if (*is_first) {

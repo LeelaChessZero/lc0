@@ -46,12 +46,6 @@ class ProtoMessage {
   static void AppendInt32(int field_id, std::uint32_t value, std::string* out);
   static void AppendString(int field_id, std::string_view value,
                            std::string* out);
-  static void ParsePackedVarInt(std::string_view value,
-                                const std::function<void(std::uint64_t)>& fn);
-  static void ParsePackedInt64(std::string_view value,
-                               const std::function<void(std::uint64_t)>& fn);
-  static void ParsePackedInt32(std::string_view value,
-                               const std::function<void(std::uint32_t)>& fn);
   template <typename T>
   static void AppendJsonRepeatedField(const std::string& name,
                                       const std::vector<T>& val, bool* is_first,

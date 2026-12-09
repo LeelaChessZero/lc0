@@ -25,7 +25,6 @@
 
 #include "neural/network_legacy.h"
 #include "utils/exception.h"
-#include "utils/weights_adapter.h"
 
 namespace lczero {
 namespace {
@@ -76,41 +75,14 @@ void PopulateConvSite(pblczero::Weights* weights, uint32_t block,
   if (s != nullptr) SetFloats(site->mutable_s(), *s);
 }
 
-std::string EncodeVarint(uint64_t val) {
-  std::string out;
-  while (true) {
-    uint8_t byte = val & 0x7f;
-    val >>= 7;
-    if (val) byte |= 0x80;
-    out.push_back(static_cast<char>(byte));
-    if (!val) return out;
-  }
-}
-
-std::string EncodePackedFloatsField(int field_id,
-                                    const std::vector<float>& vals) {
-  std::string raw(vals.size() * sizeof(float), '\0');
-  std::memcpy(raw.data(), vals.data(), raw.size());
-  return EncodeVarint(static_cast<uint64_t>((field_id << 3) | 2)) +
-         EncodeVarint(raw.size()) + raw;
-}
-
-TEST(Int8Weights, LayerAdapterDecodesInt8AndThrowsWithLayerName) {
-  Layer layer;
-  SetInt8(&layer, std::string("\x80\xff\x00\x02", 4), {0.5f, 2.0f});
-  const LayerAdapter adapter(layer, "residual[0].conv1.weights");
-  EXPECT_EQ(adapter.encoding(), Layer::INT8);
-  EXPECT_EQ(adapter.size(), 4u);
-  EXPECT_EQ(adapter.as_int8_vector(), (std::vector<int8_t>{-128, -1, 0, 2}));
-  const std::vector<float> expected{-64.0f, -0.5f, 0.0f, 4.0f};
-  EXPECT_EQ(adapter.as_vector(), expected);
-  for (size_t i = 0; i < expected.size(); ++i) {
-    EXPECT_FLOAT_EQ(adapter[i], expected[i]);
-  }
-
+TEST(Int8Weights, InvalidInt8LayerThrowsWithLayerName) {
   auto expect_throw_naming_layer = [&](const Layer& bad_layer) {
+    pblczero::Weights weights;
+    auto* res = weights.add_residual();
+    *res->mutable_conv1()->mutable_weights() = bad_layer;
     try {
-      LayerAdapter bad(bad_layer, "residual[0].conv1.weights");
+      const BaseWeights parsed(weights);
+      (void)parsed;
       FAIL() << "Expected Exception";
     } catch (const Exception& e) {
       EXPECT_NE(std::string(e.what()).find("residual[0].conv1.weights"),
@@ -138,29 +110,6 @@ TEST(Int8Weights, LayerAdapterDecodesInt8AndThrowsWithLayerName) {
   SetInt8(&nan_scale, std::string("\x01\x02\x03\x04", 4),
           {1.0f, std::numeric_limits<float>::quiet_NaN()});
   expect_throw_naming_layer(nan_scale);
-}
-
-TEST(Int8Weights, LayerScalesParsePackedAndUnpackedWireFormats) {
-  const std::vector<float> scales{0.25f, 0.5f, 1.5f};
-
-  // Unpacked serialization emitted by ProtoMessage::OutputAsString().
-  Layer original;
-  SetInt8(&original, std::string("\x01\x02\x03", 3), scales);
-  Layer unpacked_roundtrip;
-  unpacked_roundtrip.ParseFromString(original.OutputAsString());
-  EXPECT_EQ(unpacked_roundtrip.scales(), scales);
-
-  // Packed wire-type 2 serialization for field 6 (Layer.scales).
-  Layer base;
-  base.set_encoding(Layer::INT8);
-  base.set_params(std::string("\x01\x02\x03", 3));
-  const std::string packed_wire =
-      base.OutputAsString() + EncodePackedFloatsField(6, scales);
-  Layer packed_roundtrip;
-  packed_roundtrip.ParseFromString(packed_wire);
-  EXPECT_EQ(packed_roundtrip.scales(), scales);
-  EXPECT_EQ(LayerAdapter(packed_roundtrip, "packed.layer").as_vector(),
-            (std::vector<float>{0.25f, 1.0f, 4.5f}));
 }
 
 TEST(Int8Weights, FpDecodeWithoutSiteWorksSilently) {
