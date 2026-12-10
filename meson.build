@@ -336,7 +336,7 @@ if get_option('build_backends')
         if not ispc_native_only
           outputnames += ['@BASENAME@_sse2.obj', '@BASENAME@_sse4.obj',
                           '@BASENAME@_avx.obj', '@BASENAME@_avx2.obj',
-                          '@BASENAME@_avx512knl.obj', '@BASENAME@_avx512skx.obj' ]
+                          '@BASENAME@_avx512skx.obj' ]
         endif
       else
         ispc_extra_args += ['--pic']
@@ -344,10 +344,10 @@ if get_option('build_backends')
         if not ispc_native_only
           outputnames += ['@BASENAME@_sse2.o', '@BASENAME@_sse4.o',
                           '@BASENAME@_avx.o', '@BASENAME@_avx2.o',
-                          '@BASENAME@_avx512knl.o', '@BASENAME@_avx512skx.o' ]
+                          '@BASENAME@_avx512skx.o' ]
         endif
       endif
-      ispc_target = 'sse2-i32x8,sse4-i32x8,avx1-i32x8,avx2-i32x8,avx512knl-i32x16,avx512skx-i32x16'
+      ispc_target = 'sse2-i32x8,sse4-i32x8,avx1-i32x8,avx2-i32x8,avx512skx-i32x16'
 
       if host_machine.system() == 'android'
         ispc_extra_args += ['--target-os=android']

@@ -1038,6 +1038,8 @@ __global__ void layer_norm_kernel(int N, int C, T* output, const T* input,
       s += d_sq;
     }
   }
+  // All warps must read the mean before the variance reduction reuses sum.
+  lc0SyncThreads();
   s = shared_sum_for_layer_norm(s);
   float var = s / C;
 
