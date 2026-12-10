@@ -82,9 +82,11 @@ __global__ void SE_Layer_NHWC(half* output, const half* skip, const half* input,
   for (int i = 0; i < elementsPerThread; i++) {
     int localIndex = i * C + c;
     int inputIndex = n * C * elementsPerThread + localIndex;
-    localData[i].x = input[inputIndex] + bias;
-    localData[i].y = skip[inputIndex];
-    S += localData[i].x;
+    // Use the half2 intrinsics rather than the .x/.y members: in ROCm 5.x
+    // headers those members are the raw ushort bits, not __half values.
+    const half x = input[inputIndex] + bias;
+    localData[i] = __halves2half2(x, skip[inputIndex]);
+    S += x;
   }
 
   half avg = S / (half)elementsPerThread;
@@ -129,7 +131,8 @@ __global__ void SE_Layer_NHWC(half* output, const half* skip, const half* input,
   for (int i = 0; i < elementsPerThread; i++) {
     int localIndex = i * C + c;
     int inputIndex = n * C * elementsPerThread + localIndex;
-    half val = localData[i].y + localData[i].x * S + B;
+    half val =
+        __high2half(localData[i]) + __low2half(localData[i]) * S + B;
 
     // Relu activation function.
     val = (half)activate((float)val, activation);

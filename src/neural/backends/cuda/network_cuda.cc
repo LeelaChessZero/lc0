@@ -127,6 +127,17 @@ static size_t getMaxAttentionBodySize(const MultiHeadWeights& weights, int N) {
   return size;
 }
 
+// Largest shared memory (LDS) a block may use after opting in.
+int MaxSharedMemPerBlockOptin(const cudaDeviceProp& prop) {
+#if defined(USE_HIP) && HIP_VERSION_MAJOR < 6
+  // hipDeviceProp_t has no sharedMemPerBlockOptin before ROCm 6. AMD GPUs have
+  // no opt-in carve-out beyond the regular per-block LDS limit anyway.
+  return static_cast<int>(prop.sharedMemPerBlock);
+#else
+  return static_cast<int>(prop.sharedMemPerBlockOptin);
+#endif
+}
+
 template <typename DataType>
 class CudaNetworkComputation : public NetworkComputation {
  public:
@@ -288,9 +299,11 @@ class CudaNetwork : public Network {
     } else if (fp16) {
 #if defined(USE_HIP)
       // hipDeviceProp_t.major/minor do not follow CUDA SM numbering, so the SM
-      // checks below misfire. Every ROCm GPU lc0 targets (gfx9 CDNA and gfx10/11
-      // RDNA) has native FP16 with matrix acceleration (MFMA / WMMA), so enable
-      // the FP16 path and the tensor-core math unconditionally.
+      // checks below misfire. Every GPU ROCm supports (gfx9 GCN/CDNA and
+      // gfx10/11/12 RDNA) has native full-rate FP16, so enable the FP16 path
+      // unconditionally. On HIP has_tensor_cores_ selects no cuBLAS math mode:
+      // rocBLAS picks MFMA/WMMA kernels itself where the GPU has them, and uses
+      // packed FP16 math where it has none (gfx906, e.g. Radeon Instinct MI50).
       has_tensor_cores_ = true;
 #else
       // Check if the GPU support FP16.
@@ -487,7 +500,7 @@ class CudaNetwork : public Network {
           auto layer = std::make_unique<ResidualBlock<DataType>>(
               getLastLayer(), kNumFilters, has_se, se_k, use_gemm_ex,
               block == 0, block == (numBlocks_ - 1), act,
-              deviceProp.sharedMemPerBlockOptin);
+              MaxSharedMemPerBlockOptin(deviceProp));
           layer->LoadWeights0(&weights.residual[block].conv1.weights[0],
                               &weights.residual[block].conv1.biases[0],
                               scratch_mem_);
@@ -1226,15 +1239,26 @@ class CudaNetwork : public Network {
       case cudaErrorNoDevice:
         throw Exception("No " BACKEND_NAME "-capable devices detected");
     }
+#ifdef USE_HIP
+    // HIP encodes versions as major * 10000000 + minor * 100000 + patch, and
+    // hipDriverGetVersion() reports the same number as the runtime.
+    auto hip_version_string = [](int v) {
+      return std::to_string(v / 10000000) + "." +
+             std::to_string(v / 100000 % 100) + "." +
+             std::to_string(v % 100000);
+    };
+    CERR << BACKEND_NAME " Runtime version: " << hip_version_string(version);
+    if (version / 100000 != HIP_VERSION / 100000) {
+      CERR << "WARNING: " BACKEND_NAME " Runtime version mismatch, was "
+              "compiled with version "
+           << hip_version_string(HIP_VERSION);
+    }
+#else
     int major = version / 1000;
     int minor = (version - major * 1000) / 10;
     int pl = version - major * 1000 - minor * 10;
     CERR << BACKEND_NAME " Runtime version: " << major << "." << minor << "." << pl;
-#ifdef USE_HIP
-    const size_t build_version = HIP_VERSION;
-#else
     const size_t build_version = CUDART_VERSION;
-#endif
     if (version != build_version) {
       major = build_version / 1000;
       minor = (build_version - major * 1000) / 10;
@@ -1255,11 +1279,17 @@ class CudaNetwork : public Network {
     if (version < CUDART_VERSION) {
       CERR << "WARNING: code was compiled with unsupported " BACKEND_NAME " version.";
     }
+#endif
   }
 
   void showDeviceInfo(const cudaDeviceProp& deviceProp,
                       [[maybe_unused]] int deviceId) const {
     CERR << "GPU: " << deviceProp.name;
+#ifdef USE_HIP
+    // The lc0 kernels only run on the architecture they were built for
+    // (-Damd_gfx), so show the one the device reports, e.g. gfx906 for MI50.
+    CERR << "GPU architecture: " << deviceProp.gcnArchName;
+#endif
     CERR << "GPU memory: " << deviceProp.totalGlobalMem / std::pow(2.0f, 30)
          << " Gb";
     // Get clock rate

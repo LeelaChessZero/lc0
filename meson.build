@@ -727,17 +727,23 @@ if get_option('build_backends')
     hip_files = ['src/neural/backends/cuda/layers.cc',
                   'src/neural/backends/cuda/network_cuda.cc']
 
+    # The kernels also include hip_compat.h (via -include) and cuda_common.h;
+    # list them so that editing either one rebuilds the kernel objects.
+    hip_kernel_deps = ['src/neural/backends/cuda/winograd_helper.inc',
+                       'src/neural/backends/cuda/hip_compat.h',
+                       'src/neural/backends/cuda/cuda_common.h']
+
     hip_files += custom_target('hip fp32 code',
       input : 'src/neural/backends/cuda/common_kernels.cu',
       output : 'common_kernels.hip.o',
-      depend_files: 'src/neural/backends/cuda/winograd_helper.inc',
+      depend_files: hip_kernel_deps,
       command : [hipcc, hipcc_args, hipcc_io_args]
     )
 
     hip_files += custom_target('hip fp16 code',
       input : 'src/neural/backends/cuda/fp16_kernels.cu',
       output : 'fp16_kernels.hip.o',
-      depend_files: 'src/neural/backends/cuda/winograd_helper.inc',
+      depend_files: hip_kernel_deps,
       command : [hipcc, hipcc_args, hipcc_io_args]
     )
 

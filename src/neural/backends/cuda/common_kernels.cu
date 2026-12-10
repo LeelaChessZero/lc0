@@ -650,7 +650,7 @@ __global__ void globalAvgPool_kernel(T* output, const T* input,
 // reads are discarded and a 64-lane wavefront yields two correct plane sums.
 #pragma unroll
   for (int offset = 1; offset < 32; offset *= 2) {
-    S += __shfl_down_sync(LC0_FULL_WARP_MASK, S, offset);
+    S += lc0ShflDown(S, offset);
   }
 
   float avg = S / elementsPerWarp;
