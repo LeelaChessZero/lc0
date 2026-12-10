@@ -25,10 +25,14 @@
   Program grant you additional permission to convey the resulting work.
 */
 
+#import <cmath>
+#import <string>
 #import <vector>
 #import "neural/network_legacy.h"
 #import "neural/tables/attention_policy_map.h"
 #import "neural/tables/policy_map.h"
+#import "utils/exception.h"
+#import "utils/fp16_utils.h"
 #import "NetworkGraph.h"
 
 static MPSGraphConvolution2DOpDescriptor * __nonnull convolution2DDescriptor = [MPSGraphConvolution2DOpDescriptor descriptorWithStrideInX:1
@@ -48,12 +52,6 @@ static MPSGraphPooling2DOpDescriptor * __nonnull averagePoolingDescriptor = [MPS
                                                                                                                           dataLayout:MPSGraphTensorNamedDataLayoutNCHW];
 
 static const NSUInteger kNumPolicyOutputs = 1858;
-
-// Maximum number of metal command buffers that can run simultaneously.
-static const NSUInteger kMaxInflightBuffers = 2;
-
-// Minimum batch size below which parallel command buffers will not be used.
-static const NSInteger kMinSubBatchSize = 20;
 
 @implementation MPSGraphTensor(Lc0Extensions)
 
@@ -86,54 +84,64 @@ static const NSInteger kMinSubBatchSize = 20;
 
 @implementation Lc0NetworkGraph
 
-// This is the Lc0NetworkGraph dictionary getter method.
-// It is a singleton object that is used to store the Lc0NetworkGraph.
-+(NSMutableDictionary * _Nonnull) getGraphs {
-    // This is the Lc0NetworkGraph dictionary.
-    static NSMutableDictionary * graphs = nil;
-
-    @synchronized (self) {
-        if (graphs == nil) {
-            graphs = [NSMutableDictionary dictionaryWithCapacity:1];
-        }
-    }
-
-    return graphs;
-}
-
-// This is the Lc0NetworkGraph getter method.
-+(Lc0NetworkGraph * _Nonnull) getGraphAt:(NSNumber * _Nonnull)index {
-    NSMutableDictionary * graphs = [Lc0NetworkGraph getGraphs];
-
-    return graphs[index];
-}
-
-// This is the Lc0NetworkGraph factory method.
-// It is used to create a Lc0NetworkGraph object.
-// The Lc0NetworkGraph object is stored in the dictionary.
-// The Lc0NetworkGraph object is initialized with the Metal device.
-+(void) graphWithDevice:(id<MTLDevice> __nonnull)device
-                  index:(NSNumber * _Nonnull)index {
-    NSMutableDictionary * graphs = [Lc0NetworkGraph getGraphs];
-
-    @synchronized (self) {
-        if (graphs[index] == nil) {
-            graphs[index] = [[Lc0NetworkGraph alloc] initWithDevice:device];
-        }
-    }
-}
-
 -(nonnull instancetype) initWithDevice:(id<MTLDevice> __nonnull)device
 {
     self = [super init];
     _device = [MPSGraphDevice deviceWithMTLDevice:device];
     _queue = [device newCommandQueue];
     _resultTensors = @[];
-    _readVariables = [[NSMutableDictionary alloc] init];
-    _doubleBufferingSemaphore = dispatch_semaphore_create(kMaxInflightBuffers);
-    _resultDataDicts = [NSMutableDictionary dictionaryWithCapacity:kMaxInflightBuffers];
+    [self setMaxBatchSize:1024];
+    _executables = [NSMutableDictionary dictionary];
 
     return self;
+}
+
+-(void) setMaxBatchSize:(NSUInteger)maxBatchSize
+{
+    // Batch sizes are padded to a bucket, because MPSGraph compiles a new
+    // executable (seconds for large nets) for every input shape it has not
+    // seen, which otherwise stalls the search whenever the batch size varies.
+    _batchBuckets.clear();
+    for (NSUInteger size : {1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128}) {
+        if (size < maxBatchSize) _batchBuckets.push_back(size);
+    }
+    for (NSUInteger size = 160; size < maxBatchSize; size += 32) {
+        _batchBuckets.push_back(size);
+    }
+    _batchBuckets.push_back(maxBatchSize);
+}
+
+-(NSUInteger) paddedBatchSize:(NSUInteger)batchSize
+{
+    for (NSUInteger size : _batchBuckets) {
+        if (size >= batchSize) return size;
+    }
+    return batchSize;
+}
+
+-(nonnull MPSGraphExecutable *) executableForBatchSize:(NSUInteger)batchSize
+{
+    @synchronized (self) {
+        MPSGraphExecutable * executable = _executables[@(batchSize)];
+        if (executable != nil) return executable;
+
+        MPSShape * shape = @[@(batchSize), _inputTensor.shape[1], _inputTensor.shape[2]];
+        MPSGraphCompilationDescriptor * compilationDescriptor = [[MPSGraphCompilationDescriptor alloc] init];
+        // Keep the whole graph on the GPU. The default level also tries the
+        // ANE, which fails for transformer graphs ("Failed to import MPS
+        // module") after spending compile time on it.
+        compilationDescriptor.optimizationLevel = MPSGraphOptimizationLevel0;
+        executable = [self compileWithDevice:_device
+                                       feeds:@{
+                                           _inputTensor : [[MPSGraphShapedType alloc] initWithShape:shape dataType:_inputTensor.dataType],
+                                           _maskTensor : [[MPSGraphShapedType alloc] initWithShape:shape dataType:MPSDataTypeUInt64],
+                                       }
+                               targetTensors:_resultTensors
+                            targetOperations:nil
+                       compilationDescriptor:compilationDescriptor];
+        _executables[@(batchSize)] = executable;
+        return executable;
+    }
 }
 
 -(nonnull NSArray<MPSGraphTensor *> *) runInferenceWithBatchSize:(NSUInteger)batchSize
@@ -141,117 +149,53 @@ static const NSInteger kMinSubBatchSize = 20;
                                                            masks:(uint64_t * __nonnull)masks
                                                          outputs:(float * __nonnull * __nonnull)outputBuffers
 {
-    // Calculate number of sub-batches to split across GPU command buffers for parallel execution.
-    // Shouldn't be more than kMaxInflightBuffers and each sub-batch shouldn't be smaller than kMinSubBatchSize.
-    NSUInteger splits = (batchSize + kMinSubBatchSize + 1) / kMinSubBatchSize;
-    if (splits > kMaxInflightBuffers) splits = kMaxInflightBuffers;
-    NSUInteger subBatchSize = batchSize / splits;
-    NSUInteger inputDataLength = subBatchSize * [_inputTensor sizeOfDimensionsFrom:@1];
+    // Rows past batchSize hold stale data; their outputs are discarded.
+    const NSUInteger paddedSize = [self paddedBatchSize:batchSize];
+    const NSUInteger planes = [_inputTensor sizeOfDimensionsFrom:@1];
 
-    // Split batchSize into smaller sub-batches and run using double-buffering.
-    NSUInteger subBatch = 0;
-    MPSCommandBuffer * commandBuffer;
-    for (subBatch = 0; subBatch < splits - 1; subBatch++) {
-        commandBuffer = [self runCommandSubBatchWithInputs:inputs + subBatch * inputDataLength
-                                                     masks:masks + subBatch * inputDataLength
-                                                  subBatch:subBatch
-                                              subBatchSize:subBatchSize];
-    }
-    // Last sub-batch may be smaller or larger than others.
-    MPSCommandBuffer * latestCommandBuffer = [self runCommandSubBatchWithInputs:inputs + subBatch * inputDataLength
-                                                                          masks:masks + subBatch * inputDataLength
-                                                                       subBatch:subBatch
-                                                                   subBatchSize:batchSize - subBatch * subBatchSize];
-
-    // Wait for the last batch to be processed.
-    [latestCommandBuffer waitUntilCompleted];
-    [commandBuffer waitUntilCompleted];
-
-    [self copyResultsToBuffers:outputBuffers subBatchSize:subBatchSize];
-
-    return _resultTensors;
-}
-
--(nonnull MPSCommandBuffer *) runCommandSubBatchWithInputs:(float * __nonnull)inputs
-                                                     masks:(uint64_t * __nonnull)masks
-                                                  subBatch:(NSUInteger)subBatch
-                                              subBatchSize:(NSUInteger)subBatchSize
-{
-    // Double buffering semaphore to correctly double buffer iterations.
-    dispatch_semaphore_wait(_doubleBufferingSemaphore, DISPATCH_TIME_FOREVER);
-
-    // Create command buffer for this sub-batch.
-    MPSCommandBuffer * commandBuffer = [MPSCommandBuffer commandBufferFromCommandQueue:_queue];
-
-    MPSShape * shape = @[@(subBatchSize), _inputTensor.shape[1], _inputTensor.shape[2]];
+    MPSShape * shape = @[@(paddedSize), _inputTensor.shape[1], _inputTensor.shape[2]];
 
     NSData * inputData = [NSData dataWithBytesNoCopy:inputs
-                                              length:subBatchSize * sizeof(float)
+                                              length:paddedSize * planes * sizeof(float)
                                         freeWhenDone:NO];
-
     MPSGraphTensorData * inputTensorData = [[MPSGraphTensorData alloc] initWithDevice:_device
                                                                                  data:inputData
                                                                                 shape:shape
                                                                              dataType:_inputTensor.dataType];
 
     NSData * maskData = [NSData dataWithBytesNoCopy:masks
-                                             length:subBatchSize * sizeof(uint64_t)
+                                             length:paddedSize * planes * sizeof(uint64_t)
                                        freeWhenDone:NO];
-
     MPSGraphTensorData * inputMaskData = [[MPSGraphTensorData alloc] initWithDevice:_device
                                                                                data:maskData
                                                                               shape:shape
                                                                            dataType:MPSDataTypeUInt64];
 
-    NSDictionary * feeds = @{_inputTensor : inputTensorData, _maskTensor : inputMaskData};
+    MPSGraphExecutable * executable = [self executableForBatchSize:paddedSize];
 
-    // Create execution descriptor with block to update results for each iteration.
-    MPSGraphExecutionDescriptor * executionDescriptor = [[MPSGraphExecutionDescriptor alloc] init];
-    executionDescriptor.completionHandler = ^(MPSGraphTensorDataDictionary * resultDictionary, NSError * _Nullable error) {
-        if (error) {
-            NSLog(@"Error occurred during execution: %@", error);
-        } else {
-            _resultDataDicts[@(subBatch)] = resultDictionary;
-        }
-
-        // Release double buffering semaphore for the next training iteration to be encoded.
-        dispatch_semaphore_signal(_doubleBufferingSemaphore);
-    };
-
-    [self encodeToCommandBuffer:commandBuffer
-                          feeds:feeds
-                  targetTensors:_targetTensors
-               targetOperations:nil
-            executionDescriptor:executionDescriptor];
-
-    // Commit the command buffer
-    [commandBuffer commit];
-    return commandBuffer;
-}
-
-
--(void) copyResultsToBuffers:(float * __nonnull * __nonnull)outputBuffers
-                subBatchSize:(NSUInteger)subBatchSize
-{
-    // Copy results for batch back into the output buffers.
-    for (NSUInteger rsIdx = 0; rsIdx < [_resultTensors count]; rsIdx++) {
-        NSUInteger outputDataLength = [_resultTensors[rsIdx] sizeOfDimensions:@[@1, @2, @3]] * subBatchSize;
-        for (NSUInteger subBatch = 0; subBatch < [_resultDataDicts count]; subBatch++) {
-            [[_resultDataDicts[@(subBatch)][_resultTensors[rsIdx]] mpsndarray] readBytes:outputBuffers[rsIdx] + subBatch * outputDataLength
-                                                                             strideBytes:nil];
-        }
+    // Feeds must be passed in the executable's own placeholder order.
+    NSMutableArray<MPSGraphTensorData *> * feeds = [NSMutableArray arrayWithCapacity:2];
+    for (MPSGraphTensor * feed in executable.feedTensors) {
+        [feeds addObject:(feed == _inputTensor ? inputTensorData : inputMaskData)];
     }
-}
 
+    NSArray<MPSGraphTensorData *> * results = [executable runWithMTLCommandQueue:_queue
+                                                                     inputsArray:feeds
+                                                                    resultsArray:nil
+                                                             executionDescriptor:nil];
+
+    for (NSUInteger rsIdx = 0; rsIdx < [_resultTensors count]; rsIdx++) {
+        [[results[rsIdx] mpsndarray] readBytes:outputBuffers[rsIdx] strideBytes:nil];
+    }
+
+    return _resultTensors;
+}
 
 -(void) setResultTensors:(NSArray<MPSGraphTensor *> * __nonnull)results
 {
     // Set the results we're interested in.
     _resultTensors = results;
 
-    // Target tensor for graph is combination of both.
-    _targetTensors = [NSArray arrayWithArray:_resultTensors];
-    _targetTensors = [_targetTensors arrayByAddingObjectsFromArray:[_readVariables allValues]];
 }
 
 -(nonnull MPSGraphTensor *) inputPlaceholderWithInputChannels:(NSUInteger)channels
@@ -359,6 +303,46 @@ static const NSInteger kMinSubBatchSize = 20;
     return [self stackTensors:stackedTensors axis:axis name:name];
 }
 
+-(nonnull MPSGraphTensor *) constantWithFloats:(const float * __nonnull)values
+                                         shape:(MPSShape * __nonnull)shape
+                                      dataType:(MPSDataType)dataType
+{
+    // Weights are copied into constants (not variables), so MPSGraph can fold
+    // and fuse them. Because of the copy, the caller's weight buffers only need
+    // to live until the graph is built.
+    NSUInteger count = 1;
+    for (NSNumber * dim in shape) {
+        count *= [dim unsignedIntegerValue];
+    }
+    NSData * data;
+    if (dataType == MPSDataTypeFloat16) {
+        NSMutableData * halfData = [NSMutableData dataWithLength:count * sizeof(uint16_t)];
+        uint16_t * halves = (uint16_t *)halfData.mutableBytes;
+        for (NSUInteger i = 0; i < count; i++) {
+            halves[i] = lczero::FP32toFP16(values[i]);
+            // A finite weight that rounds to infinity is beyond FP16's range.
+            if ((halves[i] & 0x7fff) == 0x7c00 && std::isfinite(values[i])) {
+                throw lczero::Exception("Weight " + std::to_string(values[i]) +
+                                        " is out of FP16 range; use the Metal "
+                                        "backend option precision=fp32.");
+            }
+        }
+        data = halfData;
+    }
+    else {
+        data = [NSData dataWithBytes:values length:count * sizeof(float)];
+    }
+    return [self constantWithData:data shape:shape dataType:dataType];
+}
+
+-(nonnull MPSGraphTensor *) castTensor:(MPSGraphTensor * __nonnull)tensor
+                                toType:(MPSDataType)dataType
+                                 label:(NSString * __nonnull)label
+{
+    if (tensor.dataType == dataType) return tensor;
+    return [self castTensor:tensor toType:dataType name:label];
+}
+
 -(nonnull MPSGraphTensor *) addConvolutionBlockWithParent:(MPSGraphTensor * __nonnull)parent
                                            outputChannels:(NSUInteger)outputChannels
                                                kernelSize:(NSUInteger)kernelSize
@@ -369,23 +353,13 @@ static const NSInteger kMinSubBatchSize = 20;
 {
     NSUInteger inputChannels = [parent.shape[1] intValue];
 
-    NSData * weightsData = [NSData dataWithBytesNoCopy:weights
-                                                length:outputChannels * inputChannels * kernelSize * kernelSize * sizeof(float)
-                                          freeWhenDone:NO];
+    MPSGraphTensor * weightsTensor = [self constantWithFloats:weights
+                                                        shape:@[@(outputChannels), @(inputChannels), @(kernelSize), @(kernelSize)]
+                                                     dataType:parent.dataType];
 
-    MPSGraphTensor * weightsTensor = [self variableWithData:weightsData
-                                                      shape:@[@(outputChannels), @(inputChannels), @(kernelSize), @(kernelSize)]
-                                                   dataType:MPSDataTypeFloat32
-                                                       name:[NSString stringWithFormat:@"%@/weights", label]];
-
-    NSData * biasData = [NSData dataWithBytesNoCopy:biases
-                                             length:outputChannels * sizeof(float)
-                                       freeWhenDone:NO];
-
-    MPSGraphTensor * biasTensor = [self variableWithData:biasData
-                                                   shape:@[@(outputChannels), @1, @1]
-                                                dataType:MPSDataTypeFloat32
-                                                    name:[NSString stringWithFormat:@"%@/biases", label]];
+    MPSGraphTensor * biasTensor = [self constantWithFloats:biases
+                                                     shape:@[@(outputChannels), @1, @1]
+                                                  dataType:parent.dataType];
 
     MPSGraphTensor * convTensor = [self convolution2DWithSourceTensor:parent
                                                         weightsTensor:weightsTensor
@@ -464,34 +438,25 @@ static const NSInteger kMinSubBatchSize = 20;
 {
     NSUInteger inputChannels = [[parent.shape lastObject] intValue];
 
-    NSData * weightData = [NSData dataWithBytesNoCopy:weights
-                                               length:outputChannels * inputChannels * sizeof(float)
-                                         freeWhenDone:NO];
-
-    MPSGraphTensor * weightTensor = [self variableWithData:weightData
-                                                     shape:@[@(outputChannels), @(inputChannels)]
-                                                  dataType:MPSDataTypeFloat32
-                                                      name:[NSString stringWithFormat:@"%@/weights", label]];
-
-    // Leela weights are OIHW, need to be transposed to IO** to allow matmul.
-    weightTensor = [self transposeTensor:weightTensor
-                               dimension:0
-                           withDimension:1
-                                    name:[NSString stringWithFormat:@"%@/weights_transpose", label]];
+    // Leela weights are [out, in]; transpose on the CPU to [in, out] for matmul.
+    std::vector<float> transposed(outputChannels * inputChannels);
+    for (NSUInteger o = 0; o < outputChannels; o++) {
+        for (NSUInteger i = 0; i < inputChannels; i++) {
+            transposed[i * outputChannels + o] = weights[o * inputChannels + i];
+        }
+    }
+    MPSGraphTensor * weightTensor = [self constantWithFloats:transposed.data()
+                                                       shape:@[@(inputChannels), @(outputChannels)]
+                                                    dataType:parent.dataType];
 
     parent = [self matrixMultiplicationWithPrimaryTensor:parent
                                          secondaryTensor:weightTensor
                                                     name:[NSString stringWithFormat:@"%@/matmul", label]];
 
     if (biases != nil) {
-        NSData * biasData = [NSData dataWithBytesNoCopy:biases
-                                                 length:outputChannels * sizeof(float)
-                                           freeWhenDone:NO];
-
-        MPSGraphTensor * biasTensor = [self variableWithData:biasData
-                                                       shape:@[@(outputChannels)]
-                                                    dataType:MPSDataTypeFloat32
-                                                        name:[NSString stringWithFormat:@"%@/biases", label]];
+        MPSGraphTensor * biasTensor = [self constantWithFloats:biases
+                                                         shape:@[@(outputChannels)]
+                                                      dataType:parent.dataType];
 
         parent = [self additionWithPrimaryTensor:parent
                                  secondaryTensor:biasTensor
@@ -512,8 +477,11 @@ static const NSInteger kMinSubBatchSize = 20;
                                           label:(NSString * __nonnull)label
 {
 
-    // 1. Global Average Pooling 2D
-    MPSGraphTensor * seunit = [self avgPooling2DWithSourceTensor:parent
+    // 1. Global Average Pooling 2D. The SE unit runs in FP32.
+    MPSGraphTensor * seunit = [self castTensor:parent
+                                        toType:MPSDataTypeFloat32
+                                         label:[NSString stringWithFormat:@"%@/cast_in", label]];
+    seunit = [self avgPooling2DWithSourceTensor:seunit
                                                       descriptor:averagePoolingDescriptor
                                                             name:[NSString stringWithFormat:@"%@/pool", label]];
 
@@ -548,6 +516,8 @@ static const NSInteger kMinSubBatchSize = 20;
     gamma = [self sigmoidWithTensor:gamma
                                name:[NSString stringWithFormat:@"%@/sigmoid", label]];
 
+    gamma = [self castTensor:gamma toType:parent.dataType label:[NSString stringWithFormat:@"%@/cast_gamma", label]];
+
     gamma = [self reshapeTensor:gamma
                       withShape:@[@(-1), gamma.shape[1], @1, @1]
                            name:[NSString stringWithFormat:@"%@/reshape1", label]];
@@ -566,6 +536,8 @@ static const NSInteger kMinSubBatchSize = 20;
     seunit = [self reshapeTensor:seunit
                        withShape:@[@(-1), seunit.shape[1], @1, @1]
                             name:[NSString stringWithFormat:@"%@/reshape2", label]];
+
+    seunit = [self castTensor:seunit toType:parent.dataType label:[NSString stringWithFormat:@"%@/cast_beta", label]];
 
     seunit = [self additionWithPrimaryTensor:gamma
                              secondaryTensor:seunit
@@ -631,32 +603,57 @@ static const NSInteger kMinSubBatchSize = 20;
                                              normtype:(NSString * __nonnull)normtype
                                                 label:(NSString * __nonnull)label
 {
-    MPSGraphTensor * mhaQ = [self addFullyConnectedLayerWithParent:parent
-                                                    outputChannels:encoder.mha.q_b.size()
-                                                           weights:&encoder.mha.q_w[0]
-                                                            biases:&encoder.mha.q_b[0]
-                                                        activation:nil
-                                                             label:[NSString stringWithFormat:@"%@/mhaq/fc", label]];
+    // Q, K, V (and the smolgen compression, when present) are computed with
+    // one matmul over concatenated weights. The attention scale 1/sqrt(depth)
+    // is folded into the Q weights and biases.
+    const NSUInteger inputChannels = [[parent.shape lastObject] intValue];
+    const NSUInteger dq = encoder.mha.q_b.size();
+    const NSUInteger dk = encoder.mha.k_b.size();
+    const NSUInteger dv = encoder.mha.v_b.size();
+    const NSUInteger dsmol = encoder.mha.has_smolgen ? encoder.mha.smolgen.compress.size() / inputChannels : 0;
+    const NSUInteger dtotal = dq + dk + dv + dsmol;
+    const float qScale = 1.0f / sqrtf((float)(dq / heads));
 
-    MPSGraphTensor * mhaK = [self addFullyConnectedLayerWithParent:parent
-                                                    outputChannels:encoder.mha.k_b.size()
-                                                           weights:&encoder.mha.k_w[0]
-                                                            biases:&encoder.mha.k_b[0]
-                                                        activation:nil
-                                                             label:[NSString stringWithFormat:@"%@/mhak/fc", label]];
+    std::vector<float> fusedWeights;
+    std::vector<float> fusedBiases;
+    fusedWeights.reserve(dtotal * inputChannels);
+    fusedBiases.reserve(dtotal);
+    for (float w : encoder.mha.q_w) fusedWeights.push_back(w * qScale);
+    for (float b : encoder.mha.q_b) fusedBiases.push_back(b * qScale);
+    fusedWeights.insert(fusedWeights.end(), encoder.mha.k_w.begin(), encoder.mha.k_w.end());
+    fusedBiases.insert(fusedBiases.end(), encoder.mha.k_b.begin(), encoder.mha.k_b.end());
+    fusedWeights.insert(fusedWeights.end(), encoder.mha.v_w.begin(), encoder.mha.v_w.end());
+    fusedBiases.insert(fusedBiases.end(), encoder.mha.v_b.begin(), encoder.mha.v_b.end());
+    if (dsmol > 0) {
+        fusedWeights.insert(fusedWeights.end(), encoder.mha.smolgen.compress.begin(), encoder.mha.smolgen.compress.end());
+        fusedBiases.insert(fusedBiases.end(), dsmol, 0.0f);
+    }
 
-    MPSGraphTensor * mhaV = [self addFullyConnectedLayerWithParent:parent
-                                                    outputChannels:encoder.mha.v_b.size()
-                                                           weights:&encoder.mha.v_w[0]
-                                                            biases:&encoder.mha.v_b[0]
-                                                        activation:nil
-                                                             label:[NSString stringWithFormat:@"%@/mhav/fc", label]];
+    MPSGraphTensor * qkv = [self addFullyConnectedLayerWithParent:parent
+                                                   outputChannels:dtotal
+                                                          weights:fusedWeights.data()
+                                                           biases:fusedBiases.data()
+                                                       activation:nil
+                                                            label:[NSString stringWithFormat:@"%@/mhaqkv/fc", label]];
+
+    const NSUInteger lastDim = [qkv.shape count] - 1;
+    MPSGraphTensor * mhaQ = [self sliceTensor:qkv dimension:lastDim start:0 length:dq
+                                         name:[NSString stringWithFormat:@"%@/mhaq/slice", label]];
+    MPSGraphTensor * mhaK = [self sliceTensor:qkv dimension:lastDim start:dq length:dk
+                                         name:[NSString stringWithFormat:@"%@/mhak/slice", label]];
+    MPSGraphTensor * mhaV = [self sliceTensor:qkv dimension:lastDim start:dq + dk length:dv
+                                         name:[NSString stringWithFormat:@"%@/mhav/slice", label]];
+    MPSGraphTensor * smolgenCompressed = nil;
+    if (dsmol > 0) {
+        smolgenCompressed = [self sliceTensor:qkv dimension:lastDim start:dq + dk + dv length:dsmol
+                                         name:[NSString stringWithFormat:@"%@/smolgen/compress/slice", label]];
+    }
 
     MPSGraphTensor * mha = [self scaledMHAMatmulWithQueries:mhaQ
                                                    withKeys:mhaK
                                                  withValues:mhaV
                                                       heads:heads
-                                                     parent:parent
+                                          smolgenCompressed:smolgenCompressed
                                                     smolgen:encoder.mha.has_smolgen ? &encoder.mha.smolgen : nil
                                           smolgenActivation:smolgenActivation
                                                       label:[NSString stringWithFormat:@"%@/mha", label]];
@@ -688,15 +685,8 @@ static const NSInteger kMinSubBatchSize = 20;
                                             label:[NSString stringWithFormat:@"%@/ln1", label]];
     }
     else if ([normtype isEqual:@"skipfirst"]) {
-        if (alpha != 1.0) {
-            enc = [self constantWithScalar:alpha shape:@[@1] dataType:parent.dataType];
-            enc = [self multiplicationWithPrimaryTensor:mha
-                                        secondaryTensor:enc
-                                                   name:[NSString stringWithFormat:@"%@/multiply", label]];
-        }
-        enc = [self additionWithPrimaryTensor:parent
-                              secondaryTensor:enc
-                                         name:[NSString stringWithFormat:@"%@/add", label]];
+        enc = [self addSkipWithParent:parent scaledSecondaryTensor:mha alpha:alpha label:[NSString stringWithFormat:@"%@/skip1", label]];
+        enc = [self castTensor:enc toType:parent.dataType label:[NSString stringWithFormat:@"%@/skip1/cast_out", label]];
     }
     else {
         [NSException raise:@"Invalid normalization type."
@@ -733,7 +723,7 @@ static const NSInteger kMinSubBatchSize = 20;
                              scaledSecondaryTensor:ffn
                                             gammas:&encoder.ln2_gammas[0]
                                              alpha:alpha
-                                             label:[NSString stringWithFormat:@"%@/ln1", label]];
+                                             label:[NSString stringWithFormat:@"%@/ln2", label]];
     }
     else {
         [NSException raise:@"Invalid normalization type."
@@ -750,18 +740,10 @@ static const NSInteger kMinSubBatchSize = 20;
                                                     epsilon:(float)epsilon
                                                       label:(NSString * __nonnull)label
 {
-    if (secondary != nil) {
-        if (alpha != 1.0) {
-            MPSGraphTensor * alphaTensor = [self constantWithScalar:alpha shape:@[@1] dataType:parent.dataType];
-            secondary = [self multiplicationWithPrimaryTensor:secondary
-                                              secondaryTensor:alphaTensor
-                                                         name:[NSString stringWithFormat:@"%@/multiply", label]];
-        }
-
-        parent = [self additionWithPrimaryTensor:parent
-                                 secondaryTensor:secondary
-                                            name:[NSString stringWithFormat:@"%@/add", label]];
-    }
+    // The skip connection and the normalization statistics are computed in
+    // FP32 even when the trunk runs in FP16, then cast back.
+    const MPSDataType outType = parent.dataType;
+    parent = [self addSkipWithParent:parent scaledSecondaryTensor:secondary alpha:alpha label:label];
 
     NSUInteger axis = [parent.shape count] - 1;
     NSUInteger channelSize = [[parent.shape lastObject] intValue];
@@ -771,36 +753,50 @@ static const NSInteger kMinSubBatchSize = 20;
                                            name:[NSString stringWithFormat:@"%@/mean", label]];
 
     MPSGraphTensor * variances = [self varianceOfTensor:parent
+                                             meanTensor:means
                                                    axes:@[@(axis)]
                                                    name:[NSString stringWithFormat:@"%@/variance", label]];
 
-    NSData * gammaData = [NSData dataWithBytesNoCopy:gammas
-                                              length:channelSize * sizeof(float)
-                                        freeWhenDone:NO];
+    MPSGraphTensor * gammaTensor = [self constantWithFloats:gammas
+                                                      shape:@[@(channelSize)]
+                                                   dataType:MPSDataTypeFloat32];
 
-    MPSGraphTensor * gammaTensor = [self variableWithData:gammaData
-                                                    shape:@[@(channelSize)]
-                                                 dataType:MPSDataTypeFloat32
-                                                     name:[NSString stringWithFormat:@"%@/gamma", label]];
+    MPSGraphTensor * betaTensor = [self constantWithFloats:betas
+                                                     shape:@[@(channelSize)]
+                                                  dataType:MPSDataTypeFloat32];
 
-    NSData * betaData = [NSData dataWithBytesNoCopy:betas
-                                             length:channelSize * sizeof(float)
-                                       freeWhenDone:NO];
+    parent = [self normalizationWithTensor:parent
+                                meanTensor:means
+                            varianceTensor:variances
+                               gammaTensor:gammaTensor
+                                betaTensor:betaTensor
+                                   epsilon:epsilon
+                                      name:[NSString stringWithFormat:@"%@/norm", label]];
 
-    MPSGraphTensor * betaTensor = [self variableWithData:betaData
-                                                   shape:@[@(channelSize)]
-                                                dataType:MPSDataTypeFloat32
-                                                    name:[NSString stringWithFormat:@"%@/beta", label]];
-
-    return [self normalizationWithTensor:parent
-                              meanTensor:means
-                          varianceTensor:variances
-                             gammaTensor:gammaTensor
-                              betaTensor:betaTensor
-                                 epsilon:epsilon
-                                    name:[NSString stringWithFormat:@"%@/norm", label]];
+    return [self castTensor:parent toType:outType label:[NSString stringWithFormat:@"%@/cast_out", label]];
 }
 
+-(nonnull MPSGraphTensor *) addSkipWithParent:(MPSGraphTensor * __nonnull)parent
+                        scaledSecondaryTensor:(MPSGraphTensor * __nullable)secondary
+                                        alpha:(float)alpha
+                                        label:(NSString * __nonnull)label
+{
+    // Returns FP32 (parent + alpha * secondary).
+    parent = [self castTensor:parent toType:MPSDataTypeFloat32 label:[NSString stringWithFormat:@"%@/cast_in", label]];
+    if (secondary == nil) return parent;
+
+    secondary = [self castTensor:secondary toType:MPSDataTypeFloat32 label:[NSString stringWithFormat:@"%@/cast_skip", label]];
+    if (alpha != 1.0) {
+        MPSGraphTensor * alphaTensor = [self constantWithScalar:alpha shape:@[@1] dataType:MPSDataTypeFloat32];
+        secondary = [self multiplicationWithPrimaryTensor:secondary
+                                          secondaryTensor:alphaTensor
+                                                     name:[NSString stringWithFormat:@"%@/multiply", label]];
+    }
+
+    return [self additionWithPrimaryTensor:parent
+                           secondaryTensor:secondary
+                                      name:[NSString stringWithFormat:@"%@/add", label]];
+}
 
 -(nonnull MPSGraphTensor *) addRmsNormalizationWithParent:(MPSGraphTensor * __nonnull)parent
                                     scaledSecondaryTensor:(MPSGraphTensor * __nullable)secondary
@@ -808,49 +804,45 @@ static const NSInteger kMinSubBatchSize = 20;
                                                     alpha:(float)alpha
                                                     label:(NSString * __nonnull)label
 {
-    if (secondary != nil) {
-        if (alpha != 1.0) {
-            MPSGraphTensor * alphaTensor = [self constantWithScalar:alpha shape:@[@1] dataType:parent.dataType];
-            secondary = [self multiplicationWithPrimaryTensor:secondary
-                                              secondaryTensor:alphaTensor
-                                                         name:[NSString stringWithFormat:@"%@/multiply", label]];
-        }
-
-        parent = [self additionWithPrimaryTensor:parent
-                                 secondaryTensor:secondary
-                                            name:[NSString stringWithFormat:@"%@/add", label]];
-    }
+    const MPSDataType outType = parent.dataType;
+    parent = [self addSkipWithParent:parent scaledSecondaryTensor:secondary alpha:alpha label:label];
 
     NSUInteger axis = [parent.shape count] - 1;
     NSUInteger channelSize = [[parent.shape lastObject] intValue];
 
-    MPSGraphTensor * factor = [self multiplicationWithPrimaryTensor:parent
-                                                    secondaryTensor:parent
-                                                               name:[NSString stringWithFormat:@"%@/square", label]];
+    // x * gamma / sqrt(mean(x^2) + 1e-5), as RMSNorm in lczero-training.
+    MPSGraphTensor * factor = [self squareWithTensor:parent
+                                                name:[NSString stringWithFormat:@"%@/square", label]];
 
     factor = [self meanOfTensor:factor
                            axes:@[@(axis)]
                            name:[NSString stringWithFormat:@"%@/mean", label]];
 
+    MPSGraphTensor * epsilonTensor = [self constantWithScalar:1e-5 shape:@[@1] dataType:MPSDataTypeFloat32];
+    factor = [self additionWithPrimaryTensor:factor
+                             secondaryTensor:epsilonTensor
+                                        name:[NSString stringWithFormat:@"%@/add_epsilon", label]];
+
+    // sqrt then reciprocal: reciprocalSquareRootWithTensor needs macOS 15.
     factor = [self squareRootWithTensor:factor
                                    name:[NSString stringWithFormat:@"%@/sqrt", label]];
 
-    NSData * gammaData = [NSData dataWithBytesNoCopy:gammas
-                                              length:channelSize * sizeof(float)
-                                        freeWhenDone:NO];
+    factor = [self reciprocalWithTensor:factor
+                                   name:[NSString stringWithFormat:@"%@/reciprocal", label]];
 
-    MPSGraphTensor * gammaTensor = [self variableWithData:gammaData
-                                                    shape:@[@(channelSize)]
-                                                 dataType:MPSDataTypeFloat32
-                                                     name:[NSString stringWithFormat:@"%@/gamma", label]];
+    MPSGraphTensor * gammaTensor = [self constantWithFloats:gammas
+                                                      shape:@[@(channelSize)]
+                                                   dataType:MPSDataTypeFloat32];
 
-    factor = [self multiplicationWithPrimaryTensor:factor
+    parent = [self multiplicationWithPrimaryTensor:parent
+                                   secondaryTensor:factor
+                                              name:[NSString stringWithFormat:@"%@/normalize", label]];
+
+    parent = [self multiplicationWithPrimaryTensor:parent
                                    secondaryTensor:gammaTensor
-                                              name:[NSString stringWithFormat:@"%@/multiply2", label]];
+                                              name:[NSString stringWithFormat:@"%@/gamma", label]];
 
-    return [self multiplicationWithPrimaryTensor:parent
-                                 secondaryTensor:factor
-                                            name:[NSString stringWithFormat:@"%@/multiply3", label]];
+    return [self castTensor:parent toType:outType label:[NSString stringWithFormat:@"%@/cast_out", label]];
 }
 
 -(nonnull MPSGraphTensor *) transposeChannelsWithTensor:(MPSGraphTensor * __nonnull)tensor
@@ -875,7 +867,7 @@ static const NSInteger kMinSubBatchSize = 20;
                                               withKeys:(MPSGraphTensor * __nonnull)keys
                                             withValues:(MPSGraphTensor * __nonnull)values
                                                  heads:(NSUInteger)heads
-                                                parent:(MPSGraphTensor * __nonnull)parent
+                                     smolgenCompressed:(MPSGraphTensor * __nullable)smolgenCompressed
                                                smolgen:(lczero::MultiHeadWeights::Smolgen * __nullable)smolgen
                                      smolgenActivation:(NSString * __nullable)smolgenActivation
                                                  label:(NSString * __nonnull)label
@@ -898,22 +890,12 @@ static const NSInteger kMinSubBatchSize = 20;
     MPSGraphTensor * attn = [self matrixMultiplicationWithPrimaryTensor:queries
                                                         secondaryTensor:keys
                                                                    name:[NSString stringWithFormat:@"%@/matmul_qk", label]];
-    attn = [self divisionWithPrimaryTensor:attn
-                           secondaryTensor:[self constantWithScalar:sqrt(depth)
-                                                              shape:@[@1]
-                                                           dataType:attn.dataType]
-                                      name:[NSString stringWithFormat:@"%@/scale", label]];
+    // The 1/sqrt(depth) scale is already folded into the queries.
     // Smolgen.
     if (smolgen != nil) {
         // Smolgen weights.
         // 1. Compressed fully connected layer and reshape.
-        NSUInteger hidden_channels = smolgen->compress.size() / [[parent.shape lastObject] intValue];
-        MPSGraphTensor * smolgenWeights = [self addFullyConnectedLayerWithParent:parent
-                                                                  outputChannels:hidden_channels
-                                                                         weights:&smolgen->compress[0]
-                                                                          biases:nil
-                                                                      activation:nil
-                                                                           label:[NSString stringWithFormat:@"%@/smolgen/compress", label]];
+        MPSGraphTensor * smolgenWeights = smolgenCompressed;
         smolgenWeights = [self flatten2DTensor:smolgenWeights
                                           axis:1
                                           name:[NSString stringWithFormat:@"%@/smolgen/flatten", label]];
@@ -955,12 +937,22 @@ static const NSInteger kMinSubBatchSize = 20;
                                         name:[NSString stringWithFormat:@"%@/smolgen/reshape_1", label]];
 
         // 4. Global smolgen weights
-        smolgenWeights = [self addFullyConnectedLayerWithParent:smolgenWeights
-                                                 outputChannels:64 * 64
-                                                        weights:_globalSmolgenWeights
-                                                         biases:nil
-                                                     activation:nil
-                                                          label:[NSString stringWithFormat:@"%@/smolgen/global", label]];
+        // The global smolgen weights are shared by all encoder layers.
+        if (_globalSmolgenTensor == nil || _globalSmolgenTensor.dataType != smolgenWeights.dataType) {
+            const NSUInteger genSize = [[smolgenWeights.shape lastObject] intValue];
+            std::vector<float> transposed(64 * 64 * genSize);
+            for (NSUInteger o = 0; o < 64 * 64; o++) {
+                for (NSUInteger i = 0; i < genSize; i++) {
+                    transposed[i * 64 * 64 + o] = _globalSmolgenWeights[o * genSize + i];
+                }
+            }
+            _globalSmolgenTensor = [self constantWithFloats:transposed.data()
+                                                      shape:@[@(genSize), @(64 * 64)]
+                                                   dataType:smolgenWeights.dataType];
+        }
+        smolgenWeights = [self matrixMultiplicationWithPrimaryTensor:smolgenWeights
+                                                     secondaryTensor:_globalSmolgenTensor
+                                                                name:[NSString stringWithFormat:@"%@/smolgen/global", label]];
 
         smolgenWeights = [self reshapeTensor:smolgenWeights
                                    withShape:@[@(-1), @(heads), @64, @64]
@@ -1026,14 +1018,9 @@ static const NSInteger kMinSubBatchSize = 20;
 
     keys = [self sliceTensor:keys dimension:1 start:sliceFrom length:inputSize name:[NSString stringWithFormat:@"%@/slice", label]];
 
-    NSData * weightData = [NSData dataWithBytesNoCopy:weights
-                                               length:outputSize * channelSize * sizeof(float)
-                                         freeWhenDone:NO];
-
-    MPSGraphTensor * weightTensor = [self variableWithData:weightData
-                                                     shape:@[@(outputSize), @(channelSize)]
-                                                  dataType:parent.dataType
-                                                      name:[NSString stringWithFormat:@"%@/weights", label]];
+    MPSGraphTensor * weightTensor = [self constantWithFloats:weights
+                                                       shape:@[@(outputSize), @(channelSize)]
+                                                    dataType:parent.dataType];
 
     keys = [self transposeTensor:keys dimension:1 withDimension:2 name:[NSString stringWithFormat:@"%@/transpose", label]];
 
@@ -1089,14 +1076,9 @@ static const NSInteger kMinSubBatchSize = 20;
 {
     assert([shape count] == 2 && shape[0] == tensor.shape[1]);
 
-    NSData * encodingData = [NSData dataWithBytesNoCopy:(void *)encodings
-                                                 length:[shape[0] intValue] * [shape[1] intValue] * sizeof(float)
-                                           freeWhenDone:NO];
-
-    MPSGraphTensor * encodingTensor = [self variableWithData:encodingData
-                                                       shape:shape
-                                                    dataType:MPSDataTypeFloat32
-                                                        name:[NSString stringWithFormat:@"%@/weights", label]];
+    MPSGraphTensor * encodingTensor = [self constantWithFloats:encodings
+                                                         shape:shape
+                                                      dataType:tensor.dataType];
 
     MPSGraphTensor * shapeTensor = [self shapeOfTensor:tensor
                                                   name:[NSString stringWithFormat:@"%@/shape", label]];
@@ -1176,20 +1158,18 @@ static const NSInteger kMinSubBatchSize = 20;
                                        withOperation:(NSString * __nonnull)op
                                                label:(NSString * __nonnull)label
 {
-    NSData * weightsData = [NSData dataWithBytesNoCopy:(void *)weights
-                                                length:[parent sizeOfDimensionsFrom:@1] * sizeof(float)
-                                          freeWhenDone:NO];
-
-    MPSGraphTensor * weightsTensor = [self variableWithData:weightsData
-                                                      shape:@[parent.shape[2], parent.shape[1]]
-                                                   dataType:MPSDataTypeFloat32
-                                                       name:[NSString stringWithFormat:@"%@/weights", label]];
-
-    // Leela weights are transposed.
-    weightsTensor = [self transposeTensor:weightsTensor
-                                dimension:0
-                            withDimension:1
-                                     name:[NSString stringWithFormat:@"%@/weights_transpose", label]];
+    // Leela gating weights are [channels, squares]; transpose to [squares, channels].
+    const NSUInteger squares = [parent.shape[1] intValue];
+    const NSUInteger channels = [parent.shape[2] intValue];
+    std::vector<float> transposed(squares * channels);
+    for (NSUInteger c = 0; c < channels; c++) {
+        for (NSUInteger q = 0; q < squares; q++) {
+            transposed[q * channels + c] = weights[c * squares + q];
+        }
+    }
+    MPSGraphTensor * weightsTensor = [self constantWithFloats:transposed.data()
+                                                        shape:@[@(squares), @(channels)]
+                                                     dataType:parent.dataType];
 
     if ([op isEqual:@"add"]) {
         return [self additionWithPrimaryTensor:parent
@@ -1234,7 +1214,7 @@ static const NSInteger kMinSubBatchSize = 20;
         return [self softMaxWithTensor:tensor axis:([tensor.shape count] - 1) name:[NSString stringWithFormat:@"%@/softmax", label]];
     }
     else if ([activation isEqual:@"selu"]) {
-        return [self seluWithTensor:tensor label:[NSString stringWithFormat:@"%@/mish", label]];
+        return [self seluWithTensor:tensor label:[NSString stringWithFormat:@"%@/selu", label]];
     }
     else if ([activation isEqual:@"mish"]) {
         return [self mishWithTensor:tensor label:[NSString stringWithFormat:@"%@/mish", label]];
@@ -1249,16 +1229,30 @@ static const NSInteger kMinSubBatchSize = 20;
 -(nonnull MPSGraphTensor *) mishWithTensor:(MPSGraphTensor * __nonnull)tensor
                                      label:(NSString * __nonnull)label
 {
-    // mish(x) = x * tanh(softplus(x)) = x * tanh(ln(1 + exp(x)))
-    MPSGraphTensor * mishTensor = [self exponentWithTensor:tensor
-                                                      name:[NSString stringWithFormat:@"%@/exp", label]];
+    // mish(x) = x * tanh(softplus(x)), computed in FP32.
+    // Numerically stable softplus(x) = max(x, 0) + ln(1 + exp(-|x|)):
+    // exp(-|x|) is in (0, 1], so no intermediate overflows to inf.
+    const MPSDataType outType = tensor.dataType;
+    tensor = [self castTensor:tensor toType:MPSDataTypeFloat32 label:[NSString stringWithFormat:@"%@/cast_in", label]];
 
-    MPSGraphTensor * oneTensor = [self constantWithScalar:1.0 shape:@[@1] dataType:mishTensor.dataType];
+    MPSGraphTensor * zeroTensor = [self constantWithScalar:0.0 shape:@[@1] dataType:MPSDataTypeFloat32];
+    MPSGraphTensor * oneTensor = [self constantWithScalar:1.0 shape:@[@1] dataType:MPSDataTypeFloat32];
+
+    MPSGraphTensor * mishTensor = [self absoluteWithTensor:tensor
+                                                      name:[NSString stringWithFormat:@"%@/abs", label]];
+    mishTensor = [self negativeWithTensor:mishTensor name:[NSString stringWithFormat:@"%@/neg", label]];
+    mishTensor = [self exponentWithTensor:mishTensor name:[NSString stringWithFormat:@"%@/exp", label]];
     mishTensor = [self additionWithPrimaryTensor:mishTensor
                                  secondaryTensor:oneTensor
                                             name:[NSString stringWithFormat:@"%@/add", label]];
-
     mishTensor = [self logarithmWithTensor:mishTensor name:[NSString stringWithFormat:@"%@/ln", label]];
+
+    MPSGraphTensor * reluTensor = [self maximumWithPrimaryTensor:tensor
+                                                 secondaryTensor:zeroTensor
+                                                            name:[NSString stringWithFormat:@"%@/relu", label]];
+    mishTensor = [self additionWithPrimaryTensor:reluTensor
+                                 secondaryTensor:mishTensor
+                                            name:[NSString stringWithFormat:@"%@/softplus", label]];
 
     mishTensor = [self tanhWithTensor:mishTensor name:[NSString stringWithFormat:@"%@/tanh", label]];
 
@@ -1266,7 +1260,7 @@ static const NSInteger kMinSubBatchSize = 20;
                                        secondaryTensor:tensor
                                                   name:[NSString stringWithFormat:@"%@/multiply", label]];
 
-    return mishTensor;
+    return [self castTensor:mishTensor toType:outType label:[NSString stringWithFormat:@"%@/cast_out", label]];
 }
 
 -(nonnull MPSGraphTensor *) swishWithTensor:(MPSGraphTensor * __nonnull)tensor
@@ -1290,51 +1284,41 @@ static const NSInteger kMinSubBatchSize = 20;
 -(nonnull MPSGraphTensor *) seluWithTensor:(MPSGraphTensor * __nonnull)tensor
                                      label:(NSString * __nonnull)label
 {
-    // SELU:
-    // if x > 0: return scale * x
-    // if x < 0: return scale * alpha * (exp(x) - 1)
+    // selu(x) = scale * (max(x, 0) + alpha * (exp(min(x, 0)) - 1)), computed in FP32.
+    // exp(min(x, 0)) is in (0, 1]: exp(x) of a large x would overflow to inf,
+    // and masking that inf by multiplying with 0 gives NaN.
     // alpha=1.67326324, scale=1.05070098
-    MPSGraphTensor * zero = [self constantWithScalar:0.0 shape:@[@1] dataType:tensor.dataType];
-    MPSGraphTensor * scale = [self constantWithScalar:1.05070098 shape:@[@1] dataType:tensor.dataType];
-    MPSGraphTensor * alpha = [self constantWithScalar:1.67326324 shape:@[@1] dataType:tensor.dataType];
+    const MPSDataType outType = tensor.dataType;
+    tensor = [self castTensor:tensor toType:MPSDataTypeFloat32 label:[NSString stringWithFormat:@"%@/cast_in", label]];
 
-    MPSGraphTensor * lessThanZero = [self lessThanWithPrimaryTensor:tensor
-                                                    secondaryTensor:zero
-                                                               name:[NSString stringWithFormat:@"%@/ltzero", label]];
+    MPSGraphTensor * zero = [self constantWithScalar:0.0 shape:@[@1] dataType:MPSDataTypeFloat32];
+    MPSGraphTensor * one = [self constantWithScalar:1.0 shape:@[@1] dataType:MPSDataTypeFloat32];
+    MPSGraphTensor * scale = [self constantWithScalar:1.05070098 shape:@[@1] dataType:MPSDataTypeFloat32];
+    MPSGraphTensor * alpha = [self constantWithScalar:1.67326324 shape:@[@1] dataType:MPSDataTypeFloat32];
 
-    MPSGraphTensor * greaterThanZero = [self greaterThanOrEqualToWithPrimaryTensor:tensor
-                                                                   secondaryTensor:zero
-                                                                              name:[NSString stringWithFormat:@"%@/gtzero", label]];
+    MPSGraphTensor * positive = [self maximumWithPrimaryTensor:tensor
+                                               secondaryTensor:zero
+                                                          name:[NSString stringWithFormat:@"%@/max", label]];
 
-    MPSGraphTensor * scaled = [self multiplicationWithPrimaryTensor:tensor
-                                                    secondaryTensor:scale
-                                                               name:[NSString stringWithFormat:@"%@/scale", label]];
+    MPSGraphTensor * negative = [self minimumWithPrimaryTensor:tensor
+                                               secondaryTensor:zero
+                                                          name:[NSString stringWithFormat:@"%@/min", label]];
+    negative = [self exponentWithTensor:negative name:[NSString stringWithFormat:@"%@/exp", label]];
+    negative = [self subtractionWithPrimaryTensor:negative
+                                  secondaryTensor:one
+                                             name:[NSString stringWithFormat:@"%@/exp_1", label]];
+    negative = [self multiplicationWithPrimaryTensor:negative
+                                     secondaryTensor:alpha
+                                                name:[NSString stringWithFormat:@"%@/exp_alpha", label]];
 
-    scaled = [self multiplicationWithPrimaryTensor:scaled
-                                   secondaryTensor:greaterThanZero
-                                              name:[NSString stringWithFormat:@"%@/scale_mask", label]];
+    MPSGraphTensor * result = [self additionWithPrimaryTensor:positive
+                                              secondaryTensor:negative
+                                                         name:[NSString stringWithFormat:@"%@/sum", label]];
+    result = [self multiplicationWithPrimaryTensor:result
+                                   secondaryTensor:scale
+                                              name:[NSString stringWithFormat:@"%@/scale", label]];
 
-    MPSGraphTensor * exp = [self exponentWithTensor:tensor
-                                               name:[NSString stringWithFormat:@"%@/exp", label]];
-
-    MPSGraphTensor * one = [self constantWithScalar:1.0 shape:@[@1] dataType:tensor.dataType];
-    exp = [self subtractionWithPrimaryTensor:exp
-                             secondaryTensor:one
-                                        name:[NSString stringWithFormat:@"%@/exp_1", label]];
-
-    exp = [self multiplicationWithPrimaryTensor:exp
-                                secondaryTensor:alpha
-                                           name:[NSString stringWithFormat:@"%@/exp_alpha", label]];
-
-    exp = [self multiplicationWithPrimaryTensor:exp
-                                secondaryTensor:scale
-                                           name:[NSString stringWithFormat:@"%@/exp_scale", label]];
-
-    exp = [self multiplicationWithPrimaryTensor:exp
-                                secondaryTensor:lessThanZero
-                                           name:[NSString stringWithFormat:@"%@/exp_mask", label]];
-
-    return [self additionWithPrimaryTensor:scaled secondaryTensor:exp name:[NSString stringWithFormat:@"%@/sum", label]];
+    return [self castTensor:result toType:outType label:[NSString stringWithFormat:@"%@/cast_out", label]];
 }
 
 -(nonnull MPSGraphTensor *) makePolicyHeadWithTensor:(MPSGraphTensor * __nonnull)policy
