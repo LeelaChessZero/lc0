@@ -1918,23 +1918,33 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   DataType* mha_k;
   DataType* mha_v;
 
+#if defined(USE_HIP_FUSED_MHA)
+  const bool fuse_qkv_bias = use_fused_mha_ && hipFusedMHASupported(depth);
+#else
+  constexpr bool fuse_qkv_bias = false;
+#endif
+
   {
     const int num_inputs = embedding_op_size_;
     const int num_outputs = d_model;
     const int batch = N * 64;
-    const int max_batch = max_batch_size_ * 64;
+    // When fused MHA runs, Q/K/V don't need the max_batch_size stride required
+    // by the precomputed pointer arrays, improving cache/TLB locality.
+    const int qkv_stride = fuse_qkv_bias ? batch : (max_batch_size_ * 64);
 
     mha_q = scratch;
-    mha_k = mha_q + num_outputs * max_batch;
-    mha_v = mha_k + num_outputs * max_batch;
+    mha_k = mha_q + num_outputs * qkv_stride;
+    mha_v = mha_k + num_outputs * qkv_stride;
 
     cublasXGemmStridedBatched<DataType>(
         cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch, num_inputs, 1.0f,
         mha_qkv_w, num_inputs, num_inputs * num_outputs, in_out_tensor,
-        num_inputs, 0, 0.0f, mha_q, num_outputs, num_outputs * max_batch, 3,
+        num_inputs, 0, 0.0f, mha_q, num_outputs, num_outputs * qkv_stride, 3,
         use_gemm_ex_);
-    addBiasBatched<DataType>(mha_q, mha_q, mha_qkv_b, 3, batch, num_outputs,
-                             max_batch, ACTIVATION_NONE, stream);
+    if (!fuse_qkv_bias) {
+      addBiasBatched<DataType>(mha_q, mha_q, mha_qkv_b, 3, batch, num_outputs,
+                               qkv_stride, ACTIVATION_NONE, stream);
+    }
   }
 
   // Apply split_heads() to q, k and v
@@ -1956,13 +1966,27 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   // shape(k)[-1] = depth
   float factor = 1.0f / sqrt((float)depth);
 
-#ifdef USE_CUTLASS
-  if (use_fused_mha_) {
-    // TODO: check if we need skip in a different tensor than same tensor as
-    // output!
-    fusedMHA<DataType>(buffer2, mha_q, mha_k, mha_v,
+  DataType* attn_out = buffer2;
+#if defined(USE_CUTLASS) || defined(USE_HIP_FUSED_MHA)
+  const bool run_fused_mha = use_fused_mha_
+#if defined(USE_HIP_FUSED_MHA)
+                             && hipFusedMHASupported(depth)
+#endif
+      ;
+  if (run_fused_mha) {
+    // Write attention output to buffer1 so it never aliases the smolgen bias
+    // held in buffer2.
+    attn_out = buffer1;
+#if defined(USE_HIP_FUSED_MHA)
+    hipFusedMHAWithQkvBias<DataType>(attn_out, mha_q, mha_k, mha_v, mha_q_b,
+                                     mha_k_b, mha_v_b,
+                                     has_smolgen_ ? buffer2 : nullptr, N,
+                                     encoder_heads_, depth, stream);
+#else
+    fusedMHA<DataType>(attn_out, mha_q, mha_k, mha_v,
                        has_smolgen_ ? buffer2 : nullptr, N, encoder_heads_,
                        depth, stream);
+#endif
   } else
 #endif
   // matmul_qk = tf.matmul(q, k, transpose_b=True)
@@ -2034,21 +2058,22 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
         N * encoder_heads_);
   }
 
-  // #final dense layer (mha_dense), buffer2 -> buffer1
+  // #final dense layer (mha_dense), attn_out -> dense_out
+  DataType* dense_out = (attn_out == buffer2) ? buffer1 : buffer2;
   {
     const int num_inputs = d_model;
     const int num_outputs = embedding_op_size_;
     const int batch = N * 64;
     cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
                 num_inputs, 1.0f, (const DataType*)mha_dense_w, num_inputs,
-                buffer2, num_inputs, 0.0f, buffer1, num_outputs);
+                attn_out, num_inputs, 0.0f, dense_out, num_outputs);
   }
 
   // LN1: skip connection and layer normalization (also bias add of prev gemm)
-  // buffer1/in_out_tensor -> scratch
-  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, buffer1, mha_dense_b,
-                      in_out_tensor, ln1_gammas, ln1_betas, default_eps_,
-                      alpha_, ACTIVATION_NONE, stream);
+  // dense_out/in_out_tensor -> scratch
+  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, dense_out,
+                      mha_dense_b, in_out_tensor, ln1_gammas, ln1_betas,
+                      default_eps_, alpha_, ACTIVATION_NONE, stream);
 
   // #FFN dense 1, scratch -> in_out_tensor
   {

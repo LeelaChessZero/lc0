@@ -168,5 +168,15 @@ template <typename DataType>
 void fusedMHA(void* output, void* mha_q, void* mha_k, void* mha_v, void* skip,
               int batch_size, int num_heads, int depth, cudaStream_t stream);
 
+#if defined(USE_HIP_FUSED_MHA)
+bool hipFusedMHASupported(int depth);
+
+template <typename DataType>
+void hipFusedMHAWithQkvBias(void* output, void* mha_q, void* mha_k, void* mha_v,
+                            const void* q_bias, const void* k_bias,
+                            const void* v_bias, void* skip, int batch_size,
+                            int num_heads, int depth, cudaStream_t stream);
+#endif
+
 }  // namespace cudnn_backend
 }  // namespace lczero
