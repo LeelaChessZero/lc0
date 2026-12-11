@@ -35,11 +35,11 @@
 #include "neural/loader.h"
 #include "neural/network.h"
 #include "neural/onnx/converter.h"
+#include "utils/bititer.h"
 
 namespace lczero {
 namespace {
 
-constexpr int kPlanes = 112;
 constexpr int kSquares = 64;
 constexpr int kPolicySize = 1858;
 
@@ -77,20 +77,17 @@ class JSComputation : public NetworkComputation {
 
 class JSNetwork : public Network {
  public:
-  JSNetwork(std::string_view bytes);
+  JSNetwork(std::string_view bytes,
+            const NetworkCapabilities& capabilities);
   ~JSNetwork() override;
   const NetworkCapabilities& GetCapabilities() const override {
-    return capabilities;
-  };
+    return capabilities_;
+  }
   std::unique_ptr<NetworkComputation> NewComputation() override;
   bool IsCpu() const override;
  private:
-  int id;
-  const NetworkCapabilities capabilities = {
-      pblczero::NetworkFormat_InputFormat_INPUT_CLASSICAL_112_PLANE,
-      pblczero::NetworkFormat_OutputFormat_OUTPUT_WDL,
-      pblczero::NetworkFormat_MovesLeftFormat_MOVES_LEFT_V1,
-  };
+  int id_;
+  NetworkCapabilities capabilities_;
 };
 
 std::unique_ptr<Network> MakeJSNetwork(const std::optional<WeightsFile>& w,
@@ -100,8 +97,16 @@ std::unique_ptr<Network> MakeJSNetwork(const std::optional<WeightsFile>& w,
     throw Exception("The JS backend requires a network file.");
   }
 
+  const auto& format = w->format();
+  NetworkCapabilities capabilities = {
+      format.network_format().input(),
+      format.network_format().output(),
+      format.network_format().moves_left(),
+  };
+
   if (w->has_onnx_model()) {
-    return std::make_unique<JSNetwork>(w->onnx_model().model());
+    return std::make_unique<JSNetwork>(
+        w->onnx_model().model(), capabilities);
   }
 
   WeightsToOnnxConverterOptions onnx_options;
@@ -109,16 +114,18 @@ std::unique_ptr<Network> MakeJSNetwork(const std::optional<WeightsFile>& w,
   onnx_options.alt_selu = true;
 
   auto weights = ConvertWeightsToOnnx(*w, onnx_options);
-  return std::make_unique<JSNetwork>(weights.onnx_model().model());
+  return std::make_unique<JSNetwork>(
+      weights.onnx_model().model(), capabilities);
 }
 
 void JSComputation::AddInput(InputPlanes&& input) {
   const size_t base = input_.size();
-  input_.resize(base + static_cast<size_t>(kPlanes) * kSquares);
+  input_.resize(base + static_cast<size_t>(kInputPlanes) * kSquares);
+
   float* out = input_.data() + base;
   for (const auto& plane : input) {
-    for (int sq = 0; sq < kSquares; ++sq) {
-      out[sq] = (plane.mask & (uint64_t{1} << sq)) ? plane.value : 0.0f;
+    for (const int sq : IterateBits(plane.mask)) {
+      out[sq] = plane.value;
     }
     out += kSquares;
   }
@@ -134,17 +141,20 @@ void JSComputation::ComputeBlocking() {
                  d_.data(), policy_.data(), m_.data());
 }
 
-bool JSNetwork::IsCpu() const { return lc0web_is_cpu(id); }
+bool JSNetwork::IsCpu() const { return lc0web_is_cpu(id_); }
 
 std::unique_ptr<NetworkComputation> JSNetwork::NewComputation() {
-  return std::make_unique<JSComputation>(id);
+  return std::make_unique<JSComputation>(id_);
 }
 
-JSNetwork::JSNetwork(std::string_view bytes) {
-  id = lc0web_network(bytes.data(), bytes.length());
-}
+JSNetwork::JSNetwork(std::string_view bytes,
+                     const NetworkCapabilities& capabilities)
+    : id_(lc0web_network(bytes.data(), bytes.length())),
+      capabilities_(capabilities) {}
 
-JSNetwork::~JSNetwork() { lc0web_remove(id); }
+JSNetwork::~JSNetwork() {
+  lc0web_remove(id_);
+}
 
 REGISTER_NETWORK("js", MakeJSNetwork, 1000)
 
