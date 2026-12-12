@@ -1048,12 +1048,19 @@ void ApplyDeblunder(FileData<FrameType>& data, SyzygyTablebase* tablebase) {
   }
   bool deblunderingStarted = false;
   {
-    const auto& last = data.fileContents[history.GetLength() - 1];
+    const size_t last_idx = history.GetLength() - 1;
+    const auto& last = data.fileContents[last_idx];
     if (IsUndecided(last)) {
-      // Game stopped at the ply limit, use the final best eval as the result.
-      activeZ[0] = last.best_q;
-      activeZ[1] = last.best_d;
-      activeZ[2] = last.plies_left;
+      // Game stopped at the ply limit. Keep the tablebase seed if the position
+      // one ply ahead has a result, otherwise use the best eval as the result.
+      const bool tablebase_seed =
+          last_idx < data.moves.size() &&
+          !IsUndecided(data.fileContents[last_idx + 1]);
+      if (!tablebase_seed) {
+        activeZ[0] = last.best_q;
+        activeZ[1] = last.best_d;
+        activeZ[2] = last.plies_left;
+      }
       deblunderingStarted = true;
     }
   }
