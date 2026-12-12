@@ -32,11 +32,13 @@
 #include <cstdlib>
 #include <cstring>
 
-#include <hip/hip_bf16.h>
-#include <hip/hip_fp16.h>
+// hip_runtime.h must come first: with ROCm 5.x headers hip_fp16.h/hip_bf16.h
+// depend on macros (e.g. __HIP_CLANG_ONLY__) that only hip_runtime.h defines,
+// and including them first leaves the ockl dot-product builtins undeclared.
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_version.h>
 #include <hip/library_types.h>
-#include <hipblas/hipblas.h>
 
 // fp16_kernels.cu and the fp16 bodies in winograd_helper.inc gate their device
 // code on HAS_FP16_SUPPORT. The NVIDIA build defines it only for compute
@@ -45,7 +47,42 @@
 // unconditionally here. Without it those fp16 SE / fused conv-transform kernels
 // would compile to empty bodies and leave their output uninitialized.
 #define HAS_FP16_SUPPORT 1
+
+// The bf16 path needs a CUDA-like __hip_bfloat16 (arithmetic and float
+// conversion operators). ROCm 5.x/6.x ship a plain storage struct instead, so
+// the hip-bf16 backend is only built with ROCm 7 or newer. ROCm 7's
+// <hip/hip_bf16.h> also uses clang-only builtins and vector types, so it is
+// only included when clang compiles the host code too (the host translation
+// units never depend on it otherwise). GPUs without bf16 hardware (e.g.
+// gfx906 / MI50, gfx908) gain nothing from it anyway; they use hip-fp16.
+#if HIP_VERSION_MAJOR >= 7 && defined(__clang__)
+#include <hip/hip_bf16.h>
 #define LC0_CUDA_BF16_SUPPORTED 1
+#else
+#define LC0_CUDA_BF16_SUPPORTED 0
+#endif
+
+// hipBLAS 2.x (ROCm 6.x) exposes the hipDataType / hipblasComputeType_t
+// flavour of the *GemmEx API (the one hipBLAS 3.x / ROCm 7.x uses by default)
+// only when HIPBLAS_V2 is defined. Newer hipBLAS ignores the macro. hipBLAS
+// older than 2.0 (ROCm 5.x) only has the hipblasDatatype_t API; the GEMM shims
+// below translate to it.
+#ifndef HIPBLAS_V2
+#define HIPBLAS_V2
+#endif
+#include <hipblas/hipblas.h>
+
+#if defined(hipblasVersionMajor)
+#if hipblasVersionMajor >= 2
+#define LC0_HIPBLAS_V2_API 1
+#else
+#define LC0_HIPBLAS_V2_API 0
+#endif
+#elif HIP_VERSION_MAJOR >= 6
+#define LC0_HIPBLAS_V2_API 1
+#else
+#define LC0_HIPBLAS_V2_API 0
+#endif
 
 // Deliberately report a pre-11.0 CUDA runtime so every `CUDART_VERSION >= 11000`
 // / `>= 11010` block in the backend (NVIDIA L2-persistence cache hints, CUDA
@@ -99,9 +136,25 @@
 #define cudaMemcpyAsync hipMemcpyAsync
 #define cudaMemset hipMemset
 #define cudaMemsetAsync hipMemsetAsync
-#define cudaHostAlloc hipHostAlloc
+// Pinned host memory. ROCm 6.4+ has the CUDA-style hipHostAlloc (typed
+// template overload, hipHostAllocMapped flag, non-deprecated hipFreeHost).
+// Older releases (e.g. the ROCm 5.7 / 6.x many gfx906 systems run) only have
+// the equivalent hipHostMalloc / hipHostMallocMapped / hipHostFree. The
+// wrapper takes any T** like CUDA's templated cudaHostAlloc does.
+#if defined(hipHostAllocMapped)
+#define LC0_HIP_HOST_ALLOC hipHostAlloc
 #define cudaHostAllocMapped hipHostAllocMapped
 #define cudaFreeHost hipFreeHost
+#else
+#define LC0_HIP_HOST_ALLOC hipHostMalloc
+#define cudaHostAllocMapped hipHostMallocMapped
+#define cudaFreeHost hipHostFree
+#endif
+template <typename T>
+inline hipError_t lc0HipHostAlloc(T** ptr, size_t size, unsigned int flags) {
+  return LC0_HIP_HOST_ALLOC(reinterpret_cast<void**>(ptr), size, flags);
+}
+#define cudaHostAlloc lc0HipHostAlloc
 
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
@@ -140,7 +193,9 @@
 // __half / __half_raw / half come from <hip/hip_fp16.h> with matching names.
 
 // --- bf16 -------------------------------------------------------------------
+#if LC0_CUDA_BF16_SUPPORTED
 using __nv_bfloat16 = __hip_bfloat16;
+#endif
 
 // --- library data types -----------------------------------------------------
 // hipDataType from <hip/library_types.h>. These are correct in the GEMM *data*
@@ -148,8 +203,11 @@ using __nv_bfloat16 = __hip_bfloat16;
 #define CUDA_R_16F HIP_R_16F
 #define CUDA_R_16BF HIP_R_16BF
 #define CUDA_R_32F HIP_R_32F
+#if LC0_HIPBLAS_V2_API
+// Only used by the bf16 path, which needs ROCm 7 (and so hipBLAS 3) anyway.
 #define CUBLAS_COMPUTE_16F HIPBLAS_COMPUTE_16F
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
+#endif
 
 // --- cuBLAS: handle / ops / status ------------------------------------------
 #define cublasHandle_t hipblasHandle_t
@@ -221,12 +279,17 @@ inline hipblasStatus_t lc0HipHgemmBatched(
 }
 
 // The cublas*Ex calls pass CUDA_R_16F / CUDA_R_32F in BOTH the data-type and the
-// compute-type argument slots. In hipBLAS v2 (ROCm 7.x) the data-type slots take
-// hipDataType (CUDA_R_* already maps there) but the compute-type slot takes a
-// distinct hipblasComputeType_t. These shims accept the compute argument as a
-// hipDataType (what the macro expansion produces) and translate it, so the call
+// compute-type argument slots. With the hipBLAS v2 API (hipBLAS >= 2.0 with
+// HIPBLAS_V2, the default from ROCm 7) the data-type slots take hipDataType
+// (CUDA_R_* already maps there) but the compute-type slot takes a distinct
+// hipblasComputeType_t. The older API (hipBLAS < 2.0, ROCm 5.x) takes
+// hipblasDatatype_t in all four slots. These shims accept every type argument as
+// the hipDataType the macro expansion produces and translate it, so the call
 // sites stay in CUDA spelling and pick the precision-correct compute type.
-inline hipblasComputeType_t hipblasComputeFromDataType(hipDataType t) {
+#if LC0_HIPBLAS_V2_API
+inline hipDataType lc0HipblasDataType(hipDataType t) { return t; }
+
+inline hipblasComputeType_t lc0HipblasComputeType(hipDataType t) {
   switch (t) {
     case HIP_R_16F:
       return HIPBLAS_COMPUTE_16F;
@@ -235,6 +298,23 @@ inline hipblasComputeType_t hipblasComputeFromDataType(hipDataType t) {
       return HIPBLAS_COMPUTE_32F;
   }
 }
+#else
+inline hipblasDatatype_t lc0HipblasDataType(hipDataType t) {
+  switch (t) {
+    case HIP_R_16F:
+      return HIPBLAS_R_16F;
+    case HIP_R_16BF:
+      return HIPBLAS_R_16B;
+    case HIP_R_32F:
+    default:
+      return HIPBLAS_R_32F;
+  }
+}
+
+inline hipblasDatatype_t lc0HipblasComputeType(hipDataType t) {
+  return lc0HipblasDataType(t);
+}
+#endif
 
 inline hipblasStatus_t lc0HipGemmStridedBatchedEx(
     hipblasHandle_t handle, hipblasOperation_t transa,
@@ -245,9 +325,10 @@ inline hipblasStatus_t lc0HipGemmStridedBatchedEx(
     long long int strideC, int batchCount, hipDataType computeType,
     hipblasGemmAlgo_t algo) {
   return hipblasGemmStridedBatchedEx(
-      handle, transa, transb, m, n, k, alpha, A, aType, lda, strideA, B, bType,
-      ldb, strideB, beta, C, cType, ldc, strideC, batchCount,
-      hipblasComputeFromDataType(computeType), algo);
+      handle, transa, transb, m, n, k, alpha, A, lc0HipblasDataType(aType),
+      lda, strideA, B, lc0HipblasDataType(bType), ldb, strideB, beta, C,
+      lc0HipblasDataType(cType), ldc, strideC, batchCount,
+      lc0HipblasComputeType(computeType), algo);
 }
 
 }  // namespace hip_backend

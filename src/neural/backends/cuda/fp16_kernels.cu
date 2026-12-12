@@ -82,9 +82,11 @@ __global__ void SE_Layer_NHWC(half* output, const half* skip, const half* input,
   for (int i = 0; i < elementsPerThread; i++) {
     int localIndex = i * C + c;
     int inputIndex = n * C * elementsPerThread + localIndex;
-    localData[i].x = input[inputIndex] + bias;
-    localData[i].y = skip[inputIndex];
-    S += localData[i].x;
+    // Use the half2 intrinsics rather than the .x/.y members: in ROCm 5.x
+    // headers those members are the raw ushort bits, not __half values.
+    const half x = input[inputIndex] + bias;
+    localData[i] = __halves2half2(x, skip[inputIndex]);
+    S += x;
   }
 
   half avg = S / (half)elementsPerThread;
@@ -129,7 +131,8 @@ __global__ void SE_Layer_NHWC(half* output, const half* skip, const half* input,
   for (int i = 0; i < elementsPerThread; i++) {
     int localIndex = i * C + c;
     int inputIndex = n * C * elementsPerThread + localIndex;
-    half val = localData[i].y + localData[i].x * S + B;
+    half val =
+        __high2half(localData[i]) + __low2half(localData[i]) * S + B;
 
     // Relu activation function.
     val = (half)activate((float)val, activation);
@@ -626,6 +629,235 @@ template void OutputInputTransform<half, false, ACTIVATION_MISH, true, false>(
     int N, int C, int se_K, half* output, const half* input, const half* skip,
     const half* bias, const half* w1, const half* b1, const half* w2,
     const half* b2, cudaStream_t stream);
+
+
+#if defined(USE_HIP)
+// Fused multi-head attention for the attention body on AMD GPUs:
+//   out = softmax(q k^T * scale + smolgen) v
+// for one (board, head) pair per 256-thread block. It replaces the two batched
+// GEMMs over 64x64 tiles and the softmax kernel of the unfused path, which run
+// at a fraction of the GPU's throughput, and the attention logits never leave
+// the LDS. Every row of the logits belongs to a quad of four adjacent threads,
+// so softmax reductions are DPP quad shuffles. The dot products use
+// v_dot2_f32_f16 where the GPU has it, with fp32 accumulation throughout.
+namespace {
+
+typedef _Float16 f16;
+typedef f16 f16x2 __attribute__((ext_vector_type(2)));
+typedef f16 f16x8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ float dot2acc(f16x2 a, f16x2 b, float c) {
+#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || \
+    defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__) || \
+    defined(__gfx950__) || defined(__GFX11__) || defined(__GFX12__) ||   \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+  return __builtin_amdgcn_fdot2(a, b, c, false);
+#else
+  return fmaf((float)a[0], (float)b[0], fmaf((float)a[1], (float)b[1], c));
+#endif
+}
+
+__device__ __forceinline__ float dot8acc(f16x8 a, f16x8 b, float c) {
+  c = dot2acc(__builtin_shufflevector(a, a, 0, 1),
+              __builtin_shufflevector(b, b, 0, 1), c);
+  c = dot2acc(__builtin_shufflevector(a, a, 2, 3),
+              __builtin_shufflevector(b, b, 2, 3), c);
+  c = dot2acc(__builtin_shufflevector(a, a, 4, 5),
+              __builtin_shufflevector(b, b, 4, 5), c);
+  return dot2acc(__builtin_shufflevector(a, a, 6, 7),
+                 __builtin_shufflevector(b, b, 6, 7), c);
+}
+
+// Value of x in the lane given by a DPP quad permutation.
+template <int kQuadPerm>
+__device__ __forceinline__ float quadShuffle(float x) {
+  return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), kQuadPerm,
+                                                 0xF, 0xF, false));
+}
+constexpr int kQuadSwap1 = 0xB1;  // quad_perm [1, 0, 3, 2]
+constexpr int kQuadSwap2 = 0x4E;  // quad_perm [2, 3, 0, 1]
+
+__device__ __forceinline__ float quadSum(float x) {
+  x += quadShuffle<kQuadSwap1>(x);
+  return x + quadShuffle<kQuadSwap2>(x);
+}
+
+__device__ __forceinline__ float quadMax(float x) {
+  x = fmaxf(x, quadShuffle<kQuadSwap1>(x));
+  return fmaxf(x, quadShuffle<kQuadSwap2>(x));
+}
+
+constexpr int kAttnThreads = 256;
+
+// q, k, v and output are [N, 64, ld] with head h in columns [h*D, (h+1)*D);
+// bias holds the biases of q, k and v, one after the other ([3, ld]); smolgen
+// (optional) is [N, heads, 64, 64].
+template <int D>
+__global__ __launch_bounds__(kAttnThreads) void fusedAttention_kernel(
+    f16* __restrict__ output, const f16* __restrict__ q,
+    const f16* __restrict__ k, const f16* __restrict__ v,
+    const f16* __restrict__ bias, const f16* __restrict__ smolgen, int heads,
+    int ld, float scale) {
+  static_assert(D % 16 == 0 && D <= 64, "unsupported head depth");
+  // Row strides padded so that the LDS reads below are free of bank
+  // conflicts.
+  constexpr int kKStride = D + 8;
+  constexpr int kPStride = 64 + 8;
+  constexpr int kChunks = D / 8;  // 16-byte chunks per row of a head.
+  // k, then the softmax output, then the output tile share one buffer, so
+  // that more blocks fit into the LDS.
+  constexpr int kKSize = 64 * kKStride;
+  constexpr int kPSize = 64 * kPStride;
+  __shared__ __attribute__((aligned(16)))
+  f16 kps[kKSize > kPSize ? kKSize : kPSize];
+  __shared__ __attribute__((aligned(16))) f16 vt[D * kPStride];  // v^T
+  f16* const ks = kps;
+  f16* const ps = kps;
+
+  const int bh = blockIdx.x;
+  const int b = bh / heads;
+  const int h = bh - b * heads;
+  const size_t base = (size_t)b * 64 * ld + h * D;
+  const int tid = threadIdx.x;
+
+  // Thread (row, quad) handles query row `row`. In the logits it owns the
+  // key pairs 8j + 2 * quad + {0, 1}, in the output the depths quad + 4i.
+  const int row = tid >> 2;
+  const int quad = tid & 3;
+  f16x8 qreg[kChunks];
+#pragma unroll
+  for (int c = 0; c < kChunks; c++) {
+    qreg[c] = *(const f16x8*)&q[base + (size_t)row * ld + c * 8] +
+              *(const f16x8*)&bias[h * D + c * 8];
+  }
+  // Issue the loads of the smolgen weights early, their latency then overlaps
+  // with the loads of k and v.
+  f16x2 sgreg[8];
+  if (smolgen != nullptr) {
+    const f16* sg = smolgen + (size_t)bh * 4096 + row * 64 + 2 * quad;
+#pragma unroll
+    for (int j = 0; j < 8; j++) sgreg[j] = *(const f16x2*)&sg[8 * j];
+  }
+
+  for (int c = tid; c < 64 * kChunks; c += kAttnThreads) {
+    const int key = c / kChunks;
+    const int col = (c - key * kChunks) * 8;
+    const size_t idx = base + (size_t)key * ld + col;
+    *(f16x8*)&ks[key * kKStride + col] =
+        *(const f16x8*)&k[idx] + *(const f16x8*)&bias[ld + h * D + col];
+    const f16x8 vv =
+        *(const f16x8*)&v[idx] + *(const f16x8*)&bias[2 * ld + h * D + col];
+#pragma unroll
+    for (int i = 0; i < 8; i++) vt[(col + i) * kPStride + key] = vv[i];
+  }
+
+  __syncthreads();
+
+  float s[16];
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+#pragma unroll
+    for (int p = 0; p < 2; p++) {
+      const int key = 8 * j + 2 * quad + p;
+      float acc = 0.0f;
+#pragma unroll
+      for (int c = 0; c < kChunks; c++) {
+        acc = dot8acc(qreg[c], *(const f16x8*)&ks[key * kKStride + c * 8],
+                      acc);
+      }
+      s[2 * j + p] = acc * scale;
+    }
+  }
+
+  if (smolgen != nullptr) {
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      s[2 * j] += (float)sgreg[j][0];
+      s[2 * j + 1] += (float)sgreg[j][1];
+    }
+  }
+
+  float m = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < 16; i++) {
+    // Guard against Inf from fp16 overflow, like the unfused softmax.
+    s[i] = fminf(fmaxf(s[i], -131008.0f), 131008.0f);
+    m = fmaxf(m, s[i]);
+  }
+  m = quadMax(m);
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 16; i++) {
+    s[i] = __expf(s[i] - m);
+    sum += s[i];
+  }
+  const float inv_sum = 1.0f / quadSum(sum);
+  __syncthreads();  // ps overwrites ks.
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    f16x2 pr;
+    pr[0] = (f16)(s[2 * j] * inv_sum);
+    pr[1] = (f16)(s[2 * j + 1] * inv_sum);
+    *(f16x2*)&ps[row * kPStride + 8 * j + 2 * quad] = pr;
+  }
+  __syncthreads();
+
+  float o[D / 4];
+#pragma unroll
+  for (int i = 0; i < D / 4; i++) o[i] = 0.0f;
+#pragma unroll
+  for (int kc = 0; kc < 8; kc++) {
+    const f16x8 p8 = *(const f16x8*)&ps[row * kPStride + kc * 8];
+#pragma unroll
+    for (int i = 0; i < D / 4; i++) {
+      o[i] = dot8acc(p8, *(const f16x8*)&vt[(quad + 4 * i) * kPStride + kc * 8],
+                     o[i]);
+    }
+  }
+
+  // Stage the output in the LDS to store whole rows.
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < D / 4; i++) {
+    ks[row * kKStride + quad + 4 * i] = (f16)o[i];
+  }
+  __syncthreads();
+  for (int c = tid; c < 64 * kChunks; c += kAttnThreads) {
+    const int r = c / kChunks;
+    const int col = (c - r * kChunks) * 8;
+    *(f16x8*)&output[base + (size_t)r * ld + col] =
+        *(const f16x8*)&ks[r * kKStride + col];
+  }
+}
+
+
+}  // namespace
+
+bool fusedAttentionHip(half* output, const half* q, const half* k,
+                       const half* v, const half* qkv_bias,
+                       const half* smolgen, int N, int heads, int depth,
+                       int ld, cudaStream_t stream) {
+  const float scale = 1.0f / sqrtf((float)depth);
+  const dim3 grid(N * heads);
+  auto launch = [&](auto kernel) {
+    kernel<<<grid, kAttnThreads, 0, stream>>>(
+        (f16*)output, (const f16*)q, (const f16*)k, (const f16*)v,
+        (const f16*)qkv_bias, (const f16*)smolgen, heads, ld, scale);
+    ReportCUDAErrors(cudaGetLastError());
+    return true;
+  };
+  switch (depth) {
+    case 16:
+      return launch(fusedAttention_kernel<16>);
+    case 32:
+      return launch(fusedAttention_kernel<32>);
+    case 64:
+      return launch(fusedAttention_kernel<64>);
+    default:
+      return false;
+  }
+}
+#endif  // USE_HIP
 
 }  // namespace cudnn_backend
 }  // namespace lczero

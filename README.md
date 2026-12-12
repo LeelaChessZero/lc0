@@ -174,6 +174,17 @@ ninja -C build-hip
 ```
 Then select the backend at runtime with `--backend=hip` (or `hip-fp16` for the half-precision path). The HIP backends have been validated on Linux with ROCm on gfx90a (CDNA2) and gfx1100 (RDNA3).
 
+`scripts/build_hip.sh` wraps these steps: it builds into `build/hip-<gfx>`, uses ROCm from `/opt/rocm` (or `ROCM_PATH`) or else the ROCm packages of the distribution, and passes any extra arguments on to meson. It builds for gfx906 unless `AMD_GFX` says otherwise. `scripts/tune_hip.sh <network file>` then measures the network throughput per batch size and the search speed for several batch sizes, thread counts and backend options, and prints the fastest settings.
+
+#### Radeon Instinct MI50 / MI60, Radeon VII (gfx906)
+
+These GPUs have no matrix cores, but do FP16 math at twice the FP32 rate, so use `hip-fp16` (`hip-auto`, the default, picks it). The simplest toolchain is the ROCm 5.7 packages of Ubuntu 24.04, whose rocBLAS includes gfx906 kernels:
+```shell
+sudo apt install hipcc libamdhip64-dev libhipblas-dev librocblas-dev rocm-device-libs-17 rocminfo meson ninja-build
+scripts/build_hip.sh
+```
+Newer ROCm releases keep gfx906 only in maintenance mode or drop it, and some ship rocBLAS without gfx906 kernels; with those, rocBLAS fails when lc0 starts. rocBLAS supports capturing its calls into HIP graphs only since ROCm 5.5, as a beta feature; if lc0 stops with a HIP error while it loads the network, try `--backend-opts=graph_capture=false`. The `hip-bf16` backend is not useful here: gfx906 has no BF16 math, and the backend is only built with ROCm 7 and clang as host compiler. The gfx906 build has been compiled with ROCm 5.7 and checked against the ROCm 6.4 and 7.2 headers, but its speed has not been measured on such a GPU yet, so run `scripts/tune_hip.sh` once. The MI50 and MI60 are passively cooled server cards: without enough airflow they throttle, which `rocm-smi` shows as high temperatures and low clocks.
+
 ### BLAS
 
 Lc0 can also run (a bit slow) on CPU, using matrix multiplication functions from a BLAS library. By default OpenBLAS is used if available as it seems to offer good performance on a wide range of processors. If your system doesn't offer an OpenBLAS package (e.g. `libopenblas-dev`), or you have a recent processor you can get DNNL from [here](<https://github.com/uxlfoundation/oneDNN/releases/v2.2>). To use DNNL you have to pass `-Ddnnl=true` to the build and specify the directory where it was installed using the `-Ddnnl_dir=` option. For macs, the Accelerate library will be used.
