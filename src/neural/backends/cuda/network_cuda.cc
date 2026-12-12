@@ -396,9 +396,10 @@ class CudaNetwork : public Network {
     }
 
     bool use_fused_mha = false;
-#if !defined(USE_HIP)
-    // The fused-MHA kernel is CUTLASS-only (USE_CUTLASS), which does not build on
-    // ROCm; HIP always takes the cuBLAS attention fallback, so keep this false.
+#if defined(USE_HIP)
+    // On HIP the fused attention is lc0's own fp16 kernel (fusedAttentionHip).
+    if (fp16) use_fused_mha = options.GetOrDefault<bool>("fused_mha", true);
+#else
     if (deviceProp.major >= 8 && (fp16 || is_bf16)) {
       use_fused_mha = options.GetOrDefault<bool>(
           "fused_mha",
