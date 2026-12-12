@@ -168,5 +168,19 @@ template <typename DataType>
 void fusedMHA(void* output, void* mha_q, void* mha_k, void* mha_v, void* skip,
               int batch_size, int num_heads, int depth, cudaStream_t stream);
 
+#if defined(USE_HIP)
+// Fused attention (bias add of q, k and v, q k^T scaling, smolgen, softmax and
+// the product with v) for fp16 on AMD GPUs. Returns false when the head depth
+// is not supported.
+bool fusedAttentionHip(half* output, const half* q, const half* k,
+                       const half* v, const half* qkv_bias,
+                       const half* smolgen, int N, int heads, int depth,
+                       int ld, cudaStream_t stream);
+// Head depths fusedAttentionHip() supports.
+inline bool fusedAttentionHipSupported(int depth) {
+  return depth == 16 || depth == 32 || depth == 64;
+}
+#endif
+
 }  // namespace cudnn_backend
 }  // namespace lczero

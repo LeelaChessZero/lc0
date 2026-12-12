@@ -1718,6 +1718,20 @@ EncoderBlock<DataType>::EncoderBlock(
     smol_dense_2_size_ = cpu_weights.mha.smolgen.dense2_b.size();
     smol_global_size_ = smolgen_global_size;
 
+#if defined(USE_HIP)
+    if constexpr (std::is_same<half, DataType>::value) {
+      // rocBLAS runs this narrow fp16 GEMM (smol_compress_size_ outputs)
+      // about twice as fast with the weights transposed, see Eval().
+      const auto& w = cpu_weights.mha.smolgen.compress;
+      std::vector<float> wt(w.size());
+      for (int o = 0; o < smol_compress_size_; o++) {
+        for (int i = 0; i < mha_q_size_; i++) {
+          wt[i * smol_compress_size_ + o] = w[o * mha_q_size_ + i];
+        }
+      }
+      allocAndUpload<DataType>(&smol_compress, wt, scratch);
+    } else
+#endif
     allocAndUpload<DataType>(&smol_compress, cpu_weights.mha.smolgen.compress,
                              scratch);
     allocAndUpload<DataType>(&smol_dense1_w, cpu_weights.mha.smolgen.dense1_w,
@@ -1857,6 +1871,14 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       const int num_inputs = d_model;
       const int num_outputs = smol_compress_size_;
       const int batch = N * 64;
+#if defined(USE_HIP)
+      if constexpr (std::is_same<half, DataType>::value) {
+        cublasXgemm<DataType>(
+            cublas, CUBLAS_OP_N, CUBLAS_OP_N, num_outputs, batch, num_inputs,
+            1.0f, (const DataType*)smol_compress, num_outputs, in_out_tensor,
+            num_inputs, 0.0f, scratch, num_outputs);
+      } else
+#endif
       cublasXgemm<DataType>(
           cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch, num_inputs,
           1.0f, (const DataType*)smol_compress, num_inputs, in_out_tensor,
@@ -1918,6 +1940,13 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   DataType* mha_k;
   DataType* mha_v;
 
+  bool fused_attention = false;
+#if defined(USE_HIP)
+  if constexpr (std::is_same<half, DataType>::value) {
+    fused_attention = use_fused_mha_ && fusedAttentionHipSupported(depth);
+  }
+#endif
+
   {
     const int num_inputs = embedding_op_size_;
     const int num_outputs = d_model;
@@ -1933,8 +1962,11 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
         mha_qkv_w, num_inputs, num_inputs * num_outputs, in_out_tensor,
         num_inputs, 0, 0.0f, mha_q, num_outputs, num_outputs * max_batch, 3,
         use_gemm_ex_);
-    addBiasBatched<DataType>(mha_q, mha_q, mha_qkv_b, 3, batch, num_outputs,
-                             max_batch, ACTIVATION_NONE, stream);
+    // The fused attention adds the biases itself.
+    if (!fused_attention) {
+      addBiasBatched<DataType>(mha_q, mha_q, mha_qkv_b, 3, batch, num_outputs,
+                               max_batch, ACTIVATION_NONE, stream);
+    }
   }
 
   // Apply split_heads() to q, k and v
@@ -1956,6 +1988,22 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   // shape(k)[-1] = depth
   float factor = 1.0f / sqrt((float)depth);
 
+  // Attention output and the output of the following dense layer.
+  DataType* attn_out = buffer2;
+  DataType* dense_out = buffer1;
+#if defined(USE_HIP)
+  if constexpr (std::is_same<half, DataType>::value) {
+    if (fused_attention) {
+      // The output must not overlap the smolgen weights in buffer2.
+      fusedAttentionHip(buffer1, mha_q, mha_k, mha_v, mha_qkv_b,
+                        has_smolgen_ ? buffer2 : nullptr, N, encoder_heads_,
+                        depth, d_model, stream);
+      attn_out = buffer1;
+      dense_out = buffer2;
+    }
+  }
+  if (!fused_attention)
+#endif
 #ifdef USE_CUTLASS
   if (use_fused_mha_) {
     // TODO: check if we need skip in a different tensor than same tensor as
@@ -2034,19 +2082,19 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
         N * encoder_heads_);
   }
 
-  // #final dense layer (mha_dense), buffer2 -> buffer1
+  // #final dense layer (mha_dense), attn_out -> dense_out
   {
     const int num_inputs = d_model;
     const int num_outputs = embedding_op_size_;
     const int batch = N * 64;
     cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
                 num_inputs, 1.0f, (const DataType*)mha_dense_w, num_inputs,
-                buffer2, num_inputs, 0.0f, buffer1, num_outputs);
+                attn_out, num_inputs, 0.0f, dense_out, num_outputs);
   }
 
   // LN1: skip connection and layer normalization (also bias add of prev gemm)
-  // buffer1/in_out_tensor -> scratch
-  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, buffer1, mha_dense_b,
+  // dense_out/in_out_tensor -> scratch
+  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, dense_out, mha_dense_b,
                       in_out_tensor, ln1_gammas, ln1_betas, default_eps_,
                       alpha_, ACTIVATION_NONE, stream);
 
