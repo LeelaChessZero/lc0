@@ -258,6 +258,13 @@ class CudaNetwork : public Network {
     } else {
       opt_batch_size_ = deviceProp.multiProcessorCount * (6 - model_size);
     }
+#if defined(USE_HIP)
+    // On ROCm, graph capture is cheap and steady-state search batches exceed the
+    // default heuristic range: floor at 4x SM count so graphs cover typical eval
+    // sizes (measured ~+72% nps on AI PRO R9700 / gfx1201). An explicit
+    // "opt_batch" backend option still overrides this default.
+    opt_batch_size_ = std::max(opt_batch_size_, deviceProp.multiProcessorCount * 4);
+#endif
     opt_batch_size_ = options.GetOrDefault("opt_batch", opt_batch_size_);
 
     opt_batch_size_ = std::clamp(opt_batch_size_, min_batch_size_, max_batch_size_);
@@ -383,9 +390,16 @@ class CudaNetwork : public Network {
     }
 
     bool use_fused_mha = false;
-#if !defined(USE_HIP)
-    // The fused-MHA kernel is CUTLASS-only (USE_CUTLASS), which does not build on
-    // ROCm; HIP always takes the cuBLAS attention fallback, so keep this false.
+#if defined(USE_HIP)
+#if defined(USE_HIP_FUSED_MHA)
+    // Native gfx12 Wave32 WMMA fused MHA kernel (FP16 and BF16 with FP32
+    // accumulation, avoiding the FP16 overflow issue that affects CUTLASS on
+    // RELU_2 networks).
+    if (deviceProp.major == 12 && (fp16 || is_bf16)) {
+      use_fused_mha = options.GetOrDefault<bool>("fused_mha", true);
+    }
+#endif
+#else
     if (deviceProp.major >= 8 && (fp16 || is_bf16)) {
       use_fused_mha = options.GetOrDefault<bool>(
           "fused_mha",
