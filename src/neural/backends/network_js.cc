@@ -47,13 +47,33 @@ extern "C" {
 
 EM_JS(int, lc0web_is_cpu, (int id), { return globalThis.lc0web_is_cpu(id) });
 EM_JS(int, lc0web_remove, (int id), { return globalThis.lc0web_remove(id) });
-EM_ASYNC_JS(int, lc0web_network, (const char* data, size_t length), { return globalThis.lc0web_network(data, length) });
+EM_ASYNC_JS(int, lc0web_network,
+            (const char* data, size_t length, int data_type, const char* input,
+             const char* wdl, const char* value, const char* policy,
+             const char* mlh),
+            { return globalThis.lc0web_network(data, length, data_type,
+                  UTF8ToString(input), UTF8ToString(wdl), UTF8ToString(value),
+                  UTF8ToString(policy), UTF8ToString(mlh));
+            });
 EM_ASYNC_JS(void, lc0web_compute,
             (int network_id, const float* input, int batch, float* q, float* d,
              float* policy, float* m),
             { return globalThis.lc0web_compute(network_id, input, batch, q, d,
                                                policy, m) });
 
+}
+
+int CreateJSNetwork(const pblczero::OnnxModel& onnx) {
+  const std::string input(onnx.input_planes());
+  const std::string wdl(onnx.output_wdl());
+  const std::string value(onnx.output_value());
+  const std::string policy(onnx.output_policy());
+  const std::string mlh(onnx.output_mlh());
+  const auto model = onnx.model();
+  return lc0web_network(model.data(), model.size(),
+                        static_cast<int>(onnx.data_type()), input.c_str(),
+                        wdl.c_str(), value.c_str(), policy.c_str(),
+                        mlh.c_str());
 }
 
 class JSComputation : public NetworkComputation {
@@ -77,7 +97,7 @@ class JSComputation : public NetworkComputation {
 
 class JSNetwork : public Network {
  public:
-  JSNetwork(std::string_view bytes,
+  JSNetwork(const pblczero::OnnxModel& onnx,
             const NetworkCapabilities& capabilities);
   ~JSNetwork() override;
   const NetworkCapabilities& GetCapabilities() const override {
@@ -105,8 +125,7 @@ std::unique_ptr<Network> MakeJSNetwork(const std::optional<WeightsFile>& w,
   };
 
   if (w->has_onnx_model()) {
-    return std::make_unique<JSNetwork>(
-        w->onnx_model().model(), capabilities);
+    return std::make_unique<JSNetwork>(w->onnx_model(), capabilities);
   }
 
   WeightsToOnnxConverterOptions onnx_options;
@@ -114,8 +133,7 @@ std::unique_ptr<Network> MakeJSNetwork(const std::optional<WeightsFile>& w,
   onnx_options.alt_selu = true;
 
   auto weights = ConvertWeightsToOnnx(*w, onnx_options);
-  return std::make_unique<JSNetwork>(
-      weights.onnx_model().model(), capabilities);
+  return std::make_unique<JSNetwork>(weights.onnx_model(), capabilities);
 }
 
 void JSComputation::AddInput(InputPlanes&& input) {
@@ -147,10 +165,9 @@ std::unique_ptr<NetworkComputation> JSNetwork::NewComputation() {
   return std::make_unique<JSComputation>(id_);
 }
 
-JSNetwork::JSNetwork(std::string_view bytes,
+JSNetwork::JSNetwork(const pblczero::OnnxModel& onnx,
                      const NetworkCapabilities& capabilities)
-    : id_(lc0web_network(bytes.data(), bytes.length())),
-      capabilities_(capabilities) {}
+    : id_(CreateJSNetwork(onnx)), capabilities_(capabilities) {}
 
 JSNetwork::~JSNetwork() {
   lc0web_remove(id_);

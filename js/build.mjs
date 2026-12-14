@@ -19,7 +19,7 @@ copyFileSync("build/lc0.wasm", "dist/build/lc0.wasm")
 writeFileSync("dist/package.json", JSON.stringify({
 	name: "lc0",
 	description: "Leela Chess Zero",
-	version: "0.0.0.1",
+	version: "0.0.1",
 	homepage: "https://lczero.org",
 	repository: {type: "git", url: "https://github.com/LeelaChessZero/lc0"},
 	main: "./main.js",
