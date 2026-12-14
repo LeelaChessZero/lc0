@@ -36,6 +36,10 @@
 #include "neural/tables/attention_policy_map.h"
 #include "utils/fp16_utils.h"
 
+#if defined(USE_HIP) && defined(USE_HIPBLASLT)
+#include "neural/backends/cuda/hipblaslt_gemm.h"
+#endif
+
 namespace lczero {
 
 #if 0
@@ -1772,6 +1776,69 @@ static void cublasXgemm(cublasHandle_t handle, cublasOperation_t transa,
 }
 
 template <typename DataType>
+static void cublasXgemmBiasAct(cublasHandle_t handle, cublasOperation_t transa,
+                               cublasOperation_t transb, int m, int n, int k,
+                               float alpha, const DataType* A, int lda,
+                               const DataType* B, int ldb, float beta,
+                               DataType* C, int ldc, const DataType* bias,
+                               ActivationFunction act, cudaStream_t stream) {
+#if defined(USE_HIP) && defined(USE_HIPBLASLT)
+  if constexpr (std::is_same_v<half, DataType>) {
+    if (alpha == 1.0f && beta == 0.0f && bias != nullptr) {
+      hipblasLtEpilogue_t epilogue = HIPBLASLT_EPILOGUE_DEFAULT;
+      bool supported = false;
+      if (act == ACTIVATION_NONE) {
+        epilogue = HIPBLASLT_EPILOGUE_BIAS;
+        supported = true;
+      } else if (act == ACTIVATION_RELU) {
+        epilogue = HIPBLASLT_EPILOGUE_RELU_BIAS;
+        supported = true;
+      } else if (act == ACTIVATION_SWISH) {
+        epilogue = HIPBLASLT_EPILOGUE_SWISH_BIAS_EXT;
+        supported = true;
+      }
+      if (supported) {
+        hipblasStatus_t lt_st = hip_backend::HipblasLtGemm(
+            handle, transa, transb, m, n, k, alpha, A, HIP_R_16F, lda, 0, B,
+            HIP_R_16F, ldb, 0, beta, C, HIP_R_16F, ldc, 0, 1, bias, HIP_R_16F,
+            epilogue);
+        if (lt_st == HIPBLAS_STATUS_SUCCESS) {
+          return;
+        }
+      }
+    }
+  }
+#endif
+
+  cublasXgemm<DataType>(handle, transa, transb, m, n, k, alpha, A, lda, B,
+                        ldb, beta, C, ldc);
+  if (bias != nullptr || act != ACTIVATION_NONE) {
+    // addBiasBatched requires C % 4 == 0, supports at most 4096 channels and a
+    // limited set of activations; fall back to the generic vector-add kernel
+    // otherwise.
+    bool useAddVectors = m > 4096 || (m % 4 != 0);
+    switch (act) {
+      case ACTIVATION_NONE:
+      case ACTIVATION_SELU:
+      case ACTIVATION_MISH:
+      case ACTIVATION_RELU:
+      case ACTIVATION_SWISH:
+      case ACTIVATION_RELU_2:
+        break;
+      default:
+        useAddVectors = true;
+        break;
+    }
+    if (useAddVectors) {
+      // The kernel only reads the bias vector.
+      addVectors(C, C, const_cast<DataType*>(bias), n * m, n * m, m, act, stream);
+    } else {
+      addBiasBatched(C, C, bias, 1, n, m, act, stream);
+    }
+  }
+}
+
+template <typename DataType>
 static void cublasXGemmStridedBatched(
     cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
     int m, int n, int k, float alpha, const void* A, int lda,
@@ -1918,23 +1985,33 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   DataType* mha_k;
   DataType* mha_v;
 
+#if defined(USE_HIP_FUSED_MHA)
+  const bool fuse_qkv_bias = use_fused_mha_ && hipFusedMHASupported(depth);
+#else
+  constexpr bool fuse_qkv_bias = false;
+#endif
+
   {
     const int num_inputs = embedding_op_size_;
     const int num_outputs = d_model;
     const int batch = N * 64;
-    const int max_batch = max_batch_size_ * 64;
+    // When fused MHA runs, Q/K/V don't need the max_batch_size stride required
+    // by the precomputed pointer arrays, improving cache/TLB locality.
+    const int qkv_stride = fuse_qkv_bias ? batch : (max_batch_size_ * 64);
 
     mha_q = scratch;
-    mha_k = mha_q + num_outputs * max_batch;
-    mha_v = mha_k + num_outputs * max_batch;
+    mha_k = mha_q + num_outputs * qkv_stride;
+    mha_v = mha_k + num_outputs * qkv_stride;
 
     cublasXGemmStridedBatched<DataType>(
         cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch, num_inputs, 1.0f,
         mha_qkv_w, num_inputs, num_inputs * num_outputs, in_out_tensor,
-        num_inputs, 0, 0.0f, mha_q, num_outputs, num_outputs * max_batch, 3,
+        num_inputs, 0, 0.0f, mha_q, num_outputs, num_outputs * qkv_stride, 3,
         use_gemm_ex_);
-    addBiasBatched<DataType>(mha_q, mha_q, mha_qkv_b, 3, batch, num_outputs,
-                             max_batch, ACTIVATION_NONE, stream);
+    if (!fuse_qkv_bias) {
+      addBiasBatched<DataType>(mha_q, mha_q, mha_qkv_b, 3, batch, num_outputs,
+                               qkv_stride, ACTIVATION_NONE, stream);
+    }
   }
 
   // Apply split_heads() to q, k and v
@@ -1956,13 +2033,27 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   // shape(k)[-1] = depth
   float factor = 1.0f / sqrt((float)depth);
 
-#ifdef USE_CUTLASS
-  if (use_fused_mha_) {
-    // TODO: check if we need skip in a different tensor than same tensor as
-    // output!
-    fusedMHA<DataType>(buffer2, mha_q, mha_k, mha_v,
+  DataType* attn_out = buffer2;
+#if defined(USE_CUTLASS) || defined(USE_HIP_FUSED_MHA)
+  const bool run_fused_mha = use_fused_mha_
+#if defined(USE_HIP_FUSED_MHA)
+                             && hipFusedMHASupported(depth)
+#endif
+      ;
+  if (run_fused_mha) {
+    // Write attention output to buffer1 so it never aliases the smolgen bias
+    // held in buffer2.
+    attn_out = buffer1;
+#if defined(USE_HIP_FUSED_MHA)
+    hipFusedMHAWithQkvBias<DataType>(attn_out, mha_q, mha_k, mha_v, mha_q_b,
+                                     mha_k_b, mha_v_b,
+                                     has_smolgen_ ? buffer2 : nullptr, N,
+                                     encoder_heads_, depth, stream);
+#else
+    fusedMHA<DataType>(attn_out, mha_q, mha_k, mha_v,
                        has_smolgen_ ? buffer2 : nullptr, N, encoder_heads_,
                        depth, stream);
+#endif
   } else
 #endif
   // matmul_qk = tf.matmul(q, k, transpose_b=True)
@@ -2034,32 +2125,32 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
         N * encoder_heads_);
   }
 
-  // #final dense layer (mha_dense), buffer2 -> buffer1
+  // #final dense layer (mha_dense), attn_out -> dense_out
+  DataType* dense_out = (attn_out == buffer2) ? buffer1 : buffer2;
   {
     const int num_inputs = d_model;
     const int num_outputs = embedding_op_size_;
     const int batch = N * 64;
     cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
                 num_inputs, 1.0f, (const DataType*)mha_dense_w, num_inputs,
-                buffer2, num_inputs, 0.0f, buffer1, num_outputs);
+                attn_out, num_inputs, 0.0f, dense_out, num_outputs);
   }
 
   // LN1: skip connection and layer normalization (also bias add of prev gemm)
-  // buffer1/in_out_tensor -> scratch
-  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, buffer1, mha_dense_b,
-                      in_out_tensor, ln1_gammas, ln1_betas, default_eps_,
-                      alpha_, ACTIVATION_NONE, stream);
+  // dense_out/in_out_tensor -> scratch
+  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, dense_out,
+                      mha_dense_b, in_out_tensor, ln1_gammas, ln1_betas,
+                      default_eps_, alpha_, ACTIVATION_NONE, stream);
 
   // #FFN dense 1, scratch -> in_out_tensor
   {
     const int num_inputs = embedding_op_size_;
     const int num_outputs = ffn_dense1_size_;  // encoder_dff
     const int batch = N * 64;
-    cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
-                num_inputs, 1.0f, (const DataType*)ffn_dense1_w, num_inputs,
-                scratch, num_inputs, 0.0f, in_out_tensor, num_outputs);
-    addBiasBatched(in_out_tensor, in_out_tensor, ffn_dense1_b, 1, batch,
-                   num_outputs, ffn_activation_, stream);
+    cublasXgemmBiasAct<DataType>(
+        cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch, num_inputs, 1.0f,
+        (const DataType*)ffn_dense1_w, num_inputs, scratch, num_inputs, 0.0f,
+        in_out_tensor, num_outputs, ffn_dense1_b, ffn_activation_, stream);
   }
 
   // #FFN dense 2, in_out_tensor -> buffer1
@@ -2101,13 +2192,12 @@ void AttentionPolicyHead<DataType>::Eval(
     const int num_outputs = embedding_op_size_;
     const int num_inputs = inputC;
     const int batch = N * 64;
-    cublasXgemm<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
-                          num_inputs, 1.0f, (const DataType*)ip_pol_w_,
-                          num_inputs,
-                          input_nhwc ? input : (DataType*)scratch,
-                          num_inputs, 0.0f, pol_embedding, num_outputs);
-    addBiasBatched(pol_embedding, pol_embedding, ip_pol_b_, 1, batch,
-                   num_outputs, act_, stream);
+    cublasXgemmBiasAct<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs,
+                                batch, num_inputs, 1.0f, (const DataType*)ip_pol_w_,
+                                num_inputs,
+                                input_nhwc ? input : (DataType*)scratch,
+                                num_inputs, 0.0f, pol_embedding, num_outputs,
+                                ip_pol_b_, act_, stream);
   }
 
   // 2. Encoder layers
@@ -2233,10 +2323,10 @@ void EmbeddingLayer<DataType>::Eval(
   const int num_outputs = this->GetC();
   const int num_inputs = this->input_->GetC();
   const int batch = N * 64;
-  cublasXgemm<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
-                        num_inputs, 1.0f, weights_, num_inputs, input,
-                        num_inputs, 0.0f, output, num_outputs);
-  addBiasBatched(output, output, biases_, 1, batch, num_outputs, act_, stream);
+  cublasXgemmBiasAct<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs,
+                              batch, num_inputs, 1.0f, weights_, num_inputs,
+                              input, num_inputs, 0.0f, output, num_outputs,
+                              biases_, act_, stream);
 }
 
 template <typename DataType>
@@ -2378,17 +2468,13 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
 
       convertNCHWtoNHWC((DataType*)scratch, input, N, inputC, N, 12, 8, 8,
                         stream);
-      cublasXgemm<DataType>(
+      // cublasXgemmBiasAct fuses the bias into the GEMM epilogue (hipBLASLt on
+      // HIP) and has no channel limit, unlike addBiasBatched.
+      cublasXgemmBiasAct<DataType>(
           cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch, num_inputs,
           1.0f, (const DataType*)ip_emb_pre_w_, num_inputs,
-          (const DataType*)scratch, num_inputs, 0.0f, buffer1, num_outputs);
-
-      // addBiasBatched(buffer1, buffer1, ip_emb_pre_b_, batch, N, num_outputs,
-      //               ACTIVATION_NONE, stream);
-      const int size = num_outputs * N;
-      // @todo addBiasBatched has a 4096 channel limit, needs refactoring.
-      addVectors(buffer1, buffer1, ip_emb_pre_b_, size, size, num_outputs,
-                 ACTIVATION_NONE, stream);
+          (const DataType*)scratch, num_inputs, 0.0f, buffer1, num_outputs,
+          ip_emb_pre_b_, ACTIVATION_NONE, stream);
       inputPreprocessForAttentionBody((DataType*)scratch, input, buffer1, N,
                                       kInputPlanes, embedding_dense_size_, true,
                                       stream);
@@ -2447,11 +2533,11 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
       const int num_inputs = embedding_ffn_size_;
       const int num_outputs = embedding_ffn_dff_;  // encoder_dff
       const int batch = N * 64;
-      cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
-                  num_inputs, 1.0f, (const DataType*)ip_emb_ffn_d1_w_,
-                  num_inputs, temp, num_inputs, 0.0f, buffer1, num_outputs);
-      addBiasBatched(buffer1, buffer1, ip_emb_ffn_d1_b_, 1, batch, num_outputs,
-                     activations_.ffn_activation, stream);
+      cublasXgemmBiasAct<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs,
+                                  batch, num_inputs, 1.0f, (const DataType*)ip_emb_ffn_d1_w_,
+                                  num_inputs, temp, num_inputs, 0.0f, buffer1,
+                                  num_outputs, ip_emb_ffn_d1_b_,
+                                  activations_.ffn_activation, stream);
     }
 
     // embedding FFN dense 2
@@ -2479,12 +2565,11 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
       const int num_outputs = embedding_op_size_;
       const int num_inputs = inputC;
       const int batch = N * 64;
-      cublasXgemm<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs,
-                            batch, num_inputs, 1.0f, (const DataType*)ip_emb_w_,
-                            num_inputs, (DataType*)scratch, num_inputs, 0.0f,
-                            embedding, num_outputs);
-      addBiasBatched(embedding, embedding, ip_emb_b_, 1, batch, num_outputs,
-                     activations_.default_activation, stream);
+      cublasXgemmBiasAct<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs,
+                                  batch, num_inputs, 1.0f, (const DataType*)ip_emb_w_,
+                                  num_inputs, (DataType*)scratch, num_inputs, 0.0f,
+                                  embedding, num_outputs, ip_emb_b_,
+                                  activations_.default_activation, stream);
     }
     // Input gating
     if (has_gating_) {
@@ -2556,12 +2641,10 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
     const int num_outputs = embedding_size_;
     const int batch = N * 64;
     if (attention_body_) {
-      cublasXgemm<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs,
-                            batch, num_inputs, 1.0f, (const DataType*)ip_val_w_,
-                            num_inputs, input, num_inputs, 0.0f, buffer,
-                            num_outputs);
-      addBiasBatched<DataType>(buffer, buffer, ip_val_b_, 1, batch, num_outputs,
-                               act_, stream);
+      cublasXgemmBiasAct<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs,
+                                  batch, num_inputs, 1.0f, (const DataType*)ip_val_w_,
+                                  num_inputs, input, num_inputs, 0.0f, buffer,
+                                  num_outputs, ip_val_b_, act_, stream);
 
     } else {
       conv_->Eval(N, buffer, input, nullptr, scratch, scratch_size, nullptr,
@@ -2575,12 +2658,10 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
     const int num_outputs = value_hidden_size_;
     const int batch = N;
     DataType* layer_out = (DataType*)scratch;
-    cublasXgemm<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
-                          num_inputs, 1.0f, (const DataType*)ip1_val_w_,
-                          num_inputs, buffer, num_inputs, 0.0f, layer_out,
-                          num_outputs);
-    addBiasBatched<DataType>(layer_out, layer_out, ip1_val_b_, 1, batch,
-                             num_outputs, act_, stream);
+    cublasXgemmBiasAct<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs,
+                                batch, num_inputs, 1.0f, (const DataType*)ip1_val_w_,
+                                num_inputs, buffer, num_inputs, 0.0f, layer_out,
+                                num_outputs, ip1_val_b_, act_, stream);
   }
 
   {
@@ -2589,13 +2670,11 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
     const int num_outputs = wdl_ ? 3 : 1;
     const int batch = N;
     DataType* layer_out = (DataType*)output;
-    cublasXgemm<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
-                          num_inputs, 1.0f, (const DataType*)ip2_val_w_,
-                          num_inputs, (DataType*)scratch, num_inputs, 0.0f,
-                          layer_out, num_outputs);
-    addVectors(layer_out, layer_out, ip2_val_b_, num_outputs * batch,
-               num_outputs * batch, num_outputs,
-               wdl_ ? ACTIVATION_NONE : ACTIVATION_TANH, stream);
+    cublasXgemmBiasAct<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs,
+                                batch, num_inputs, 1.0f, (const DataType*)ip2_val_w_,
+                                num_inputs, (DataType*)scratch, num_inputs, 0.0f,
+                                layer_out, num_outputs, ip2_val_b_,
+                                wdl_ ? ACTIVATION_NONE : ACTIVATION_TANH, stream);
   }
 }
 

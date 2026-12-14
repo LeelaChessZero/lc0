@@ -479,19 +479,30 @@ __device__ void OutputTransform_kernel(int N, int C, int se_K, T* output,
 
 // fast reduction for the warp
 __device__ __forceinline__ float warpReduce(float x) {
+#if defined(USE_HIP) && defined(__AMDGCN_WAVEFRONT_SIZE) && \
+    (__AMDGCN_WAVEFRONT_SIZE == 32)
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) x += __shfl_xor(x, mask, 32);
+#else
 #pragma unroll
   for (int mask = 16; mask > 0; mask >>= 1)
     x += __shfl_xor_sync(LC0_FULL_WARP_MASK, x, mask);
-
+#endif
   return x;
 }
 
 // fast max reduction for the warp
 __device__ __forceinline__ float warpMax(float x) {
+#if defined(USE_HIP) && defined(__AMDGCN_WAVEFRONT_SIZE) && \
+    (__AMDGCN_WAVEFRONT_SIZE == 32)
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1)
+    x = fmaxf(x, __shfl_xor(x, mask, 32));
+#else
 #pragma unroll
   for (int mask = 16; mask > 0; mask >>= 1)
     x = max(x, __shfl_xor_sync(LC0_FULL_WARP_MASK, x, mask));
-
+#endif
   return x;
 }
 
@@ -501,7 +512,12 @@ __device__ __forceinline__ float warpMax(float x) {
 // upper half (a different data row) is not clobbered with the lower half's value
 // -- the wave64 softmax-broadcast correctness fix.
 __device__ __forceinline__ float subgroupBroadcast0(float x) {
+#if defined(USE_HIP) && defined(__AMDGCN_WAVEFRONT_SIZE) && \
+    (__AMDGCN_WAVEFRONT_SIZE == 32)
+  return __shfl(x, 0, 32);
+#else
   return __shfl_sync(LC0_FULL_WARP_MASK, x, 0, 32);
+#endif
 }
 
 // atomic max implementation for floats
