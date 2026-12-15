@@ -40,6 +40,7 @@
 #include "neural/onnx/converter.h"
 #include "neural/register.h"
 #include "neural/shared_params.h"
+#include "utils/atomic_vector.h"
 #include "utils/bititer.h"
 #include "utils/exception.h"
 #include "utils/fastmath.h"
@@ -160,27 +161,21 @@ class JSBackend : public Backend {
 
 class JSComputation : public BackendComputation {
  public:
-  explicit JSComputation(JSBackend* backend) : backend_(backend) {}
+    explicit JSComputation(JSBackend* backend)
+      : backend_(backend),
+        entries_(backend->attrs_.maximum_batch_size) {}
 
   size_t UsedBatchSize() const override { return entries_.size(); }
 
   AddInputResult AddInput(const EvalPosition& pos,
                           EvalResultPtr result) override {
     int transform;
-    const InputPlanes planes =
+    InputPlanes planes =
         EncodePositionForNN(backend_->input_format_, pos.pos, 8,
                             backend_->fill_empty_history_, &transform);
-
-    const size_t base = input_.size();
-    input_.resize(base + static_cast<size_t>(kInputPlanes) * kSquares);
-    float* out = input_.data() + base;
-    for (const auto& plane : planes) {
-      for (const int sq : IterateBits(plane.mask)) out[sq] = plane.value;
-      out += kSquares;
-    }
-
-    entries_.push_back(
-        Entry{MoveList(pos.legal_moves.begin(), pos.legal_moves.end()), result,
+    entries_.emplace_back(
+        Entry{std::move(planes),
+              MoveList(pos.legal_moves.begin(), pos.legal_moves.end()), result,
               transform});
     return ENQUEUED_FOR_EVAL;
   }
@@ -188,6 +183,14 @@ class JSComputation : public BackendComputation {
   void ComputeBlocking() override {
     const int batch = static_cast<int>(entries_.size());
     if (batch == 0) return;
+    input_.assign(static_cast<size_t>(batch) * kInputPlanes * kSquares, 0.0f);
+    float* out = input_.data();
+    for (const Entry& entry : entries_) {
+      for (const auto& plane : entry.input) {
+        for (const int sq : IterateBits(plane.mask)) out[sq] = plane.value;
+        out += kSquares;
+      }
+    }
     q_.resize(batch);
     d_.resize(batch);
     m_.resize(batch);
@@ -206,6 +209,7 @@ class JSComputation : public BackendComputation {
 
  private:
   struct Entry {
+    InputPlanes input;
     MoveList legal_moves;
     EvalResultPtr result;
     int transform;
@@ -232,7 +236,7 @@ class JSComputation : public BackendComputation {
 
   JSBackend* backend_;
   std::vector<float> input_, q_, d_, m_, policy_;
-  std::vector<Entry> entries_;
+  AtomicVector<Entry> entries_;
 };
 
 std::unique_ptr<BackendComputation> JSBackend::CreateComputation() {
