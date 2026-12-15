@@ -126,24 +126,24 @@ export function Lc0(network, {args = []} = {})
         worker.terminate();
     }
 
-    worker.addEventListener("message", ({data}) =>
-    {
-        if (data?.type === "ready" && state === "starting")
-        {
+    worker.addEventListener("message", ({data}) => {
+        if (data?.type === "init" && state === "starting") {
             try {
                 worker.postMessage({network, args}, [network]);
-
-                state = "ready";
-                resolveReady();
-
-                for (const command of commands)
-                    worker.postMessage(command);
-
-                commands = [];
             }
             catch (error) {
                 fail(error);
             }
+        }
+
+        if (data?.type === "ready" && state === "starting") {
+            state = "ready";
+            resolveReady();
+
+            for (const command of commands)
+                worker.postMessage(command);
+
+            commands = [];
         }
 
         if (data?.type === "error")

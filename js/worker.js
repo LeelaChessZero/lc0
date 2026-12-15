@@ -66,7 +66,7 @@ addEventListener("message", ({data}) =>
 
 const {data: {network, args = []}} = await new Promise(resolve =>
 {
-	postMessage({type: "ready"})
+	postMessage({type: "init"})
 	addEventListener("message", resolve, {once: true})
 })
 
