@@ -24,18 +24,25 @@
   terms of the respective license agreement, the licensors of this
   Program grant you additional permission to convey the resulting work.
 */
-
+#include <algorithm>
 #include <cstdint>
 #include <emscripten.h>
+#include <limits>
 #include <memory>
-#include <string_view>
+#include <optional>
+#include <string>
 #include <vector>
 
-#include "neural/factory.h"
+#include "neural/backend.h"
+#include "neural/encoder.h"
 #include "neural/loader.h"
 #include "neural/network.h"
 #include "neural/onnx/converter.h"
+#include "neural/register.h"
+#include "neural/shared_params.h"
 #include "utils/bititer.h"
+#include "utils/exception.h"
+#include "utils/fastmath.h"
 
 namespace lczero {
 namespace {
@@ -63,117 +70,192 @@ EM_ASYNC_JS(void, lc0web_compute,
 
 }
 
-int CreateJSNetwork(const pblczero::OnnxModel& onnx) {
-  const std::string input(onnx.input_planes());
-  const std::string wdl(onnx.output_wdl());
-  const std::string value(onnx.output_value());
-  const std::string policy(onnx.output_policy());
-  const std::string mlh(onnx.output_mlh());
-  const auto model = onnx.model();
+int CreateJSNetwork(const WeightsFile& w) {
+  std::optional<WeightsFile> converted;
+  const pblczero::OnnxModel* onnx;
+  if (w.has_onnx_model()) {
+    onnx = &w.onnx_model();
+  } else {
+    WeightsToOnnxConverterOptions onnx_options;
+    onnx_options.alt_mish = true;
+    onnx_options.alt_selu = true;
+    converted = ConvertWeightsToOnnx(w, onnx_options);
+    onnx = &converted->onnx_model();
+  }
+
+  const std::string input(onnx->input_planes());
+  const std::string wdl(onnx->output_wdl());
+  const std::string value(onnx->output_value());
+  const std::string policy(onnx->output_policy());
+  const std::string mlh(onnx->output_mlh());
+  const auto model = onnx->model();
   return lc0web_network(model.data(), model.size(),
-                        static_cast<int>(onnx.data_type()), input.c_str(),
+                        static_cast<int>(onnx->data_type()), input.c_str(),
                         wdl.c_str(), value.c_str(), policy.c_str(),
                         mlh.c_str());
 }
 
-class JSComputation : public NetworkComputation {
- public:
-  explicit JSComputation(int network_id) : network_id_(network_id) {}
-  void AddInput(InputPlanes&& input) override;
-  int GetBatchSize() const override { return batch_size_; }
-  void ComputeBlocking() override;
-  float GetQVal(int sample) const override { return q_[sample]; }
-  float GetDVal(int sample) const override { return d_[sample]; }
-  float GetPVal(int sample, int move_id) const override {
-    return policy_[static_cast<size_t>(sample) * kPolicySize + move_id];
-  }
-  float GetMVal(int sample) const override { return m_[sample]; }
+FillEmptyHistory EncodeHistoryFill(const std::string& history_fill) {
+  if (history_fill == "fen_only") return FillEmptyHistory::FEN_ONLY;
+  if (history_fill == "always") return FillEmptyHistory::ALWAYS;
+  return FillEmptyHistory::NO;
+}
 
- private:
-  int network_id_;
-  int batch_size_ = 0;
-  std::vector<float> input_, q_, d_, m_, policy_;
-};
-
-class JSNetwork : public Network {
+class JSBackend : public Backend {
  public:
-  JSNetwork(const pblczero::OnnxModel& onnx,
-            const NetworkCapabilities& capabilities);
-  ~JSNetwork() override;
-  const NetworkCapabilities& GetCapabilities() const override {
-    return capabilities_;
+  JSBackend(const WeightsFile& w, const OptionsDict& options)
+      : id_(CreateJSNetwork(w)),
+        backend_opts_(
+            options.Get<std::string>(SharedBackendParams::kBackendOptionsId)),
+        weights_path_(
+            options.Get<std::string>(SharedBackendParams::kWeightsId)) {
+    UpdateConfiguration(options);
+    const auto& nf = w.format().network_format();
+    const NetworkCapabilities caps = {nf.input(), nf.output(),
+                                      nf.moves_left()};
+    input_format_ = caps.input_format;
+    attrs_ = BackendAttributes{
+        .has_mlh = caps.has_mlh(),
+        .has_wdl = caps.has_wdl(),
+        .runs_on_cpu = lc0web_is_cpu(id_) != 0,
+        .suggested_num_search_threads = 1,
+        .recommended_batch_size = 256,
+        .maximum_batch_size = 1024,
+    };
   }
-  std::unique_ptr<NetworkComputation> NewComputation() override;
-  bool IsCpu() const override;
+  ~JSBackend() override { lc0web_remove(id_); }
+
+  BackendAttributes GetAttributes() const override { return attrs_; }
+  std::unique_ptr<BackendComputation> CreateComputation() override;
+
+  UpdateConfigurationResult UpdateConfiguration(
+      const OptionsDict& options) override {
+    Backend::UpdateConfiguration(options);
+    if (backend_opts_ !=
+        options.Get<std::string>(SharedBackendParams::kBackendOptionsId)) {
+      return NEED_RESTART;
+    }
+    if (weights_path_ !=
+        options.Get<std::string>(SharedBackendParams::kWeightsId)) {
+      return NEED_RESTART;
+    }
+    softmax_policy_temperature_ =
+        1.0f / options.Get<float>(SharedBackendParams::kPolicySoftmaxTemp);
+    fill_empty_history_ = EncodeHistoryFill(
+        options.Get<std::string>(SharedBackendParams::kHistoryFill));
+    return UPDATE_OK;
+  }
+
  private:
   int id_;
-  NetworkCapabilities capabilities_;
+  BackendAttributes attrs_;
+  pblczero::NetworkFormat::InputFormat input_format_;
+  float softmax_policy_temperature_;
+  FillEmptyHistory fill_empty_history_;
+  const std::string backend_opts_;
+  const std::string weights_path_;
+
+  friend class JSComputation;
 };
 
-std::unique_ptr<Network> MakeJSNetwork(const std::optional<WeightsFile>& w,
-                                       const OptionsDict& opts) {
-  (void)opts;
-  if (!w) {
-    throw Exception("The JS backend requires a network file.");
+class JSComputation : public BackendComputation {
+ public:
+  explicit JSComputation(JSBackend* backend) : backend_(backend) {}
+
+  size_t UsedBatchSize() const override { return entries_.size(); }
+
+  AddInputResult AddInput(const EvalPosition& pos,
+                          EvalResultPtr result) override {
+    int transform;
+    const InputPlanes planes =
+        EncodePositionForNN(backend_->input_format_, pos.pos, 8,
+                            backend_->fill_empty_history_, &transform);
+
+    const size_t base = input_.size();
+    input_.resize(base + static_cast<size_t>(kInputPlanes) * kSquares);
+    float* out = input_.data() + base;
+    for (const auto& plane : planes) {
+      for (const int sq : IterateBits(plane.mask)) out[sq] = plane.value;
+      out += kSquares;
+    }
+
+    entries_.push_back(
+        Entry{MoveList(pos.legal_moves.begin(), pos.legal_moves.end()), result,
+              transform});
+    return ENQUEUED_FOR_EVAL;
   }
 
-  const auto& format = w->format();
-  NetworkCapabilities capabilities = {
-      format.network_format().input(),
-      format.network_format().output(),
-      format.network_format().moves_left(),
+  void ComputeBlocking() override {
+    const int batch = static_cast<int>(entries_.size());
+    if (batch == 0) return;
+    q_.resize(batch);
+    d_.resize(batch);
+    m_.resize(batch);
+    policy_.resize(static_cast<size_t>(batch) * kPolicySize);
+    lc0web_compute(backend_->id_, input_.data(), batch, q_.data(), d_.data(),
+                   policy_.data(), m_.data());
+
+    for (int i = 0; i < batch; ++i) {
+      const EvalResultPtr& result = entries_[i].result;
+      if (result.q) *result.q = q_[i];
+      if (result.d) *result.d = d_[i];
+      if (result.m) *result.m = m_[i];
+      if (!result.p.empty()) SoftmaxPolicy(result.p, i);
+    }
+  }
+
+ private:
+  struct Entry {
+    MoveList legal_moves;
+    EvalResultPtr result;
+    int transform;
   };
 
-  if (w->has_onnx_model()) {
-    return std::make_unique<JSNetwork>(w->onnx_model(), capabilities);
-  }
-
-  WeightsToOnnxConverterOptions onnx_options;
-  onnx_options.alt_mish = true;
-  onnx_options.alt_selu = true;
-
-  auto weights = ConvertWeightsToOnnx(*w, onnx_options);
-  return std::make_unique<JSNetwork>(weights.onnx_model(), capabilities);
-}
-
-void JSComputation::AddInput(InputPlanes&& input) {
-  const size_t base = input_.size();
-  input_.resize(base + static_cast<size_t>(kInputPlanes) * kSquares);
-
-  float* out = input_.data() + base;
-  for (const auto& plane : input) {
-    for (const int sq : IterateBits(plane.mask)) {
-      out[sq] = plane.value;
+  void SoftmaxPolicy(std::span<float> dst, int idx) {
+    const float* src = policy_.data() + static_cast<size_t>(idx) * kPolicySize;
+    const Entry& entry = entries_[idx];
+    size_t counter = 0;
+    float max_p = -std::numeric_limits<float>::infinity();
+    for (const Move& move : entry.legal_moves) {
+      max_p = std::max(
+          max_p, dst[counter++] = src[MoveToNNIndex(move, entry.transform)]);
     }
-    out += kSquares;
+    const float temperature = backend_->softmax_policy_temperature_;
+    float total = 0.0f;
+    for (float& val : dst) {
+      val = FastExp((val - max_p) * temperature);
+      total += val;
+    }
+    const float scale = total > 0.0f ? 1.0f / total : 1.0f;
+    for (float& val : dst) val *= scale;
   }
-  ++batch_size_;
+
+  JSBackend* backend_;
+  std::vector<float> input_, q_, d_, m_, policy_;
+  std::vector<Entry> entries_;
+};
+
+std::unique_ptr<BackendComputation> JSBackend::CreateComputation() {
+  return std::make_unique<JSComputation>(this);
 }
 
-void JSComputation::ComputeBlocking() {
-  q_.resize(batch_size_);
-  d_.resize(batch_size_);
-  m_.resize(batch_size_);
-  policy_.resize(static_cast<size_t>(batch_size_) * kPolicySize);
-  lc0web_compute(network_id_, input_.data(), batch_size_, q_.data(),
-                 d_.data(), policy_.data(), m_.data());
-}
+class JSBackendFactory : public BackendFactory {
+ public:
+  int GetPriority() const override { return 1000; }
+  std::string_view GetName() const override { return "js"; }
+  std::unique_ptr<Backend> Create(const OptionsDict& options) override {
+    OptionsDict backend_options;
+    backend_options.AddSubdictFromString(
+        options.Get<std::string>(SharedBackendParams::kBackendOptionsId));
+    std::optional<WeightsFile> weights =
+        LoadWeights(options.Get<std::string>(SharedBackendParams::kWeightsId));
+    if (!weights) throw Exception("The JS backend requires a network file.");
+    backend_options.CheckAllOptionsRead(std::string(GetName()));
+    return std::make_unique<JSBackend>(*weights, options);
+  }
+};
 
-bool JSNetwork::IsCpu() const { return lc0web_is_cpu(id_); }
-
-std::unique_ptr<NetworkComputation> JSNetwork::NewComputation() {
-  return std::make_unique<JSComputation>(id_);
-}
-
-JSNetwork::JSNetwork(const pblczero::OnnxModel& onnx,
-                     const NetworkCapabilities& capabilities)
-    : id_(CreateJSNetwork(onnx)), capabilities_(capabilities) {}
-
-JSNetwork::~JSNetwork() {
-  lc0web_remove(id_);
-}
-
-REGISTER_NETWORK("js", MakeJSNetwork, 1000)
+REGISTER_BACKEND(JSBackendFactory)
 
 }  // namespace
 }  // namespace lczero
