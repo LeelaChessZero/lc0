@@ -27,6 +27,10 @@
 
 #include "trainingdata/trainingdata.h"
 
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
 namespace lczero {
 
 namespace {
@@ -115,7 +119,8 @@ void V6TrainingDataArray::Add(
     const classic::Node* node, const PositionHistory& history,
     classic::Eval best_eval, classic::Eval played_eval, bool best_is_proven,
     Move best_move, Move played_move, std::span<Move> legal_moves,
-    const std::optional<EvalResult>& nneval, float policy_softmax_temp) {
+    const std::optional<EvalResult>& nneval, float policy_softmax_temp,
+    const TrainingTargetParams& target_params) {
   V6TrainingData result;
   const auto& position = history.Last();
 
@@ -144,13 +149,84 @@ void V6TrainingDataArray::Add(
   // Set illegal moves to have -1 probability.
   std::fill(std::begin(result.probabilities), std::end(result.probabilities),
             -1);
-  // Set moves probabilities according to their relative amount of visits.
+
+  const float default_wl = -node->GetWL();
+  const float default_d = node->GetD();
+  const float default_m = node->GetM();
+
+  const bool use_policy_deblunder =
+      total_n > 0 && target_params.policy_deblunder_strength > 0.0f;
+  const bool use_soft_target =
+      total_n > 0 && target_params.soft_target_beta > 0.0f;
+
+  // Shared pre-scan for post-hoc Policy Deblundering (P6) and/or SoftTarget:
+  // find max visited child Q (from root side-to-move perspective).
+  double q_max = -2.0;
+  bool has_visited = false;
+  if (use_policy_deblunder || use_soft_target) {
+    for (const auto& child : node->Edges()) {
+      if (child.GetN() > 0) {
+        q_max = std::max(q_max, static_cast<double>(child.GetWL(default_wl)));
+        has_visited = true;
+      }
+    }
+  }
+
+  // Optional P6 post-hoc Policy Deblundering: suppress statistically refuted
+  // exploratory visits without altering search dynamics or game variety.
+  std::vector<double> deblunder_weights;
+  double deblunder_weight_sum = 0.0;
+  if (use_policy_deblunder && has_visited) {
+    deblunder_weights.reserve(node->GetNumEdges());
+    const double strength =
+        static_cast<double>(target_params.policy_deblunder_strength);
+    const double z_thresh =
+        static_cast<double>(target_params.policy_deblunder_z_thresh);
+    const double floor_val = std::clamp(
+        static_cast<double>(target_params.policy_deblunder_floor), 0.0, 1.0);
+    const double se_floor = std::max(
+        1e-4, static_cast<double>(target_params.policy_deblunder_se_floor));
+    for (const auto& child : node->Edges()) {
+      const uint32_t cn = child.GetN();
+      if (cn == 0) {
+        deblunder_weights.push_back(0.0);
+        continue;
+      }
+      const double n_a = static_cast<double>(cn);
+      const double q_a = static_cast<double>(child.GetWL(default_wl));
+      const double d_a = static_cast<double>(child.GetD(default_d));
+      // WDL-adaptive variance upper bound (0 for exact terminal nodes).
+      const double wdl_var =
+          child.IsTerminal()
+              ? 0.0
+              : std::max(0.015, 0.05 * std::max(0.0, 1.0 - d_a - q_a * q_a));
+      const double se = std::sqrt(se_floor * se_floor + wdl_var / n_a);
+      const double z = std::max(0.0, q_max - q_a) / se;
+      const double excess = std::max(0.0, z - z_thresh);
+      const double mult =
+          floor_val + (1.0 - floor_val) * std::exp(-strength * excess * excess);
+      const double w = n_a * mult;
+      deblunder_weights.push_back(w);
+      deblunder_weight_sum += w;
+    }
+  }
+
+  // Set moves probabilities according to their relative amount of visits
+  // (or P6 deblundered visit weights when enabled).
   // Compute Kullback-Leibler divergence in nats (between policy and visits).
   float kld_sum = 0;
   float total = 0.0;
+  size_t edge_idx = 0;
   for (const auto& child : node->Edges()) {
     const Move move = child.GetMove();
-    float fracv = total_n > 0 ? child.GetN() / static_cast<float>(total_n) : 1;
+    float fracv;
+    if (deblunder_weight_sum > 0.0) {
+      fracv = static_cast<float>(deblunder_weights[edge_idx] /
+                                 deblunder_weight_sum);
+    } else {
+      fracv = total_n > 0 ? child.GetN() / static_cast<float>(total_n) : 1;
+    }
+    ++edge_idx;
     if (nneval) {
       size_t move_idx =
           std::find(legal_moves.begin(), legal_moves.end(), move) -
@@ -229,16 +305,57 @@ void V6TrainingDataArray::Add(
   }
 
   // Aggregate evaluation WL.
-  result.root_q = -node->GetWL();
+  result.root_q = default_wl;
   result.best_q = best_eval.wl;
   result.played_q = played_eval.wl;
   result.orig_q = orig_eval.wl;
 
   // Draw probability of WDL head.
-  result.root_d = node->GetD();
+  result.root_d = default_d;
   result.best_d = best_eval.d;
   result.played_d = played_eval.d;
   result.orig_d = orig_eval.d;
+
+  result.root_m = default_m;
+  result.best_m = best_eval.ml;
+  result.played_m = played_eval.ml;
+  result.orig_m = orig_eval.ml;
+
+  // Optional 1-ply post-hoc Boltzmann SoftTarget value extraction:
+  // strips root exploration drag without crossing into winner's-curse best_q
+  // optimism, keeping (W, D, L) strictly on the simplex.
+  if (use_soft_target && has_visited) {
+    const double beta = static_cast<double>(target_params.soft_target_beta);
+    double soft_w_sum = 0.0;
+    double soft_q_sum = 0.0;
+    double soft_d_sum = 0.0;
+    double soft_m_sum = 0.0;
+    for (const auto& child : node->Edges()) {
+      const uint32_t cn = child.GetN();
+      if (cn == 0) continue;
+      const double cq = static_cast<double>(child.GetWL(default_wl));
+      const double cd = static_cast<double>(child.GetD(default_d));
+      const double cm = static_cast<double>(child.GetM(default_m - 1.0f)) + 1.0;
+      const double w = static_cast<double>(cn) * std::exp(beta * (cq - q_max));
+      soft_w_sum += w;
+      soft_q_sum += w * cq;
+      soft_d_sum += w * cd;
+      soft_m_sum += w * cm;
+    }
+    if (soft_w_sum > 0.0) {
+      const float soft_q = static_cast<float>(soft_q_sum / soft_w_sum);
+      const float soft_d = static_cast<float>(soft_d_sum / soft_w_sum);
+      const float soft_m = static_cast<float>(soft_m_sum / soft_w_sum);
+      result.root_q = soft_q;
+      result.root_d = soft_d;
+      result.root_m = soft_m;
+      if (target_params.soft_target_best_q && !best_is_proven) {
+        result.best_q = soft_q;
+        result.best_d = soft_d;
+        result.best_m = soft_m;
+      }
+    }
+  }
 
   std::tie(result.best_q, result.best_d) =
       DriftCorrect(result.best_q, result.best_d);
@@ -246,11 +363,6 @@ void V6TrainingDataArray::Add(
       DriftCorrect(result.root_q, result.root_d);
   std::tie(result.played_q, result.played_d) =
       DriftCorrect(result.played_q, result.played_d);
-
-  result.root_m = node->GetM();
-  result.best_m = best_eval.ml;
-  result.played_m = played_eval.ml;
-  result.orig_m = orig_eval.ml;
 
   result.visits = node->GetN();
   if (position.IsBlackToMove()) {

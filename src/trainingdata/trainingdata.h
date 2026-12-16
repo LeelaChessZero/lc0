@@ -34,6 +34,24 @@
 
 namespace lczero {
 
+struct TrainingTargetParams {
+  // 1-ply post-hoc Boltzmann SoftTarget inverse temperature beta_t for
+  // root_q/root_d/root_m (0.0 = disabled; recommended: 3.0).
+  float soft_target_beta = 0.0f;
+  // Also apply SoftTarget to best_q/best_d/best_m when !best_is_proven
+  // (so rescorer ApplyDeblunder avoids winner's-curse best_q optimism).
+  bool soft_target_best_q = false;
+
+  // P6 post-hoc Policy Deblundering (statistical refutation suppression):
+  //   w_a = n_a * (floor + (1 - floor) * exp(-strength * max(0, z_a - z_thresh)^2))
+  // where z_a = max(0, q_max - q_a) / se_a.
+  // strength == 0.0 disables Policy Deblundering (raw visit shares).
+  float policy_deblunder_strength = 0.0f;
+  float policy_deblunder_z_thresh = 2.0f;
+  float policy_deblunder_floor = 0.04f;
+  float policy_deblunder_se_floor = 0.03f;
+};
+
 class V6TrainingDataArray {
  public:
   V6TrainingDataArray(FillEmptyHistory white_fill_empty_history,
@@ -47,7 +65,8 @@ class V6TrainingDataArray {
            classic::Eval best_eval, classic::Eval played_eval,
            bool best_is_proven, Move best_move, Move played_move,
            std::span<Move> legal_moves,
-           const std::optional<EvalResult>& nneval, float policy_softmax_temp);
+           const std::optional<EvalResult>& nneval, float policy_softmax_temp,
+           const TrainingTargetParams& target_params = {});
 
   // Writes training data to a file.
   void Write(TrainingDataWriter* writer, GameResult result,
