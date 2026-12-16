@@ -173,6 +173,26 @@ BaseSearchParams::WDLRescaleParams SimplifiedWDLRescaleParams(
                (mu_active - mu_opp) * contempt_attenuation;
   return BaseSearchParams::WDLRescaleParams(ratio, diff);
 }
+
+BaseSearchParams::WDLRescaleParams ComputeWDLRescaleParams(
+    float contempt, const OptionsDict& options) {
+  const float draw_rate_ref =
+      options.Get<float>(BaseSearchParams::kWDLDrawRateReferenceId);
+  const float contempt_max =
+      options.Get<float>(BaseSearchParams::kContemptMaxValueId);
+  const float attenuation =
+      options.Get<float>(BaseSearchParams::kWDLContemptAttenuationId);
+  const float calibration_elo =
+      options.Get<float>(BaseSearchParams::kWDLCalibrationEloId);
+  if (calibration_elo == 0.0f) {
+    return AccurateWDLRescaleParams(
+        contempt, options.Get<float>(BaseSearchParams::kWDLDrawRateTargetId),
+        draw_rate_ref, options.Get<float>(BaseSearchParams::kWDLBookExitBiasId),
+        contempt_max, attenuation);
+  }
+  return SimplifiedWDLRescaleParams(contempt, draw_rate_ref, calibration_elo,
+                                    contempt_max, attenuation);
+}
 }  // namespace
 
 const OptionId BaseSearchParams::kMiniBatchSizeId{
@@ -688,21 +708,14 @@ BaseSearchParams::BaseSearchParams(const OptionsDict& options)
       kContempt(GetContempt(options.Get<std::string>(kUCIOpponentId),
                             options.Get<std::string>(kContemptId),
                             options.Get<float>(kUCIRatingAdvId))),
-      kWDLRescaleParams(
-          options.Get<float>(kWDLCalibrationEloId) == 0
-              ? AccurateWDLRescaleParams(
-                    kContempt, options.Get<float>(kWDLDrawRateTargetId),
-                    options.Get<float>(kWDLDrawRateReferenceId),
-                    options.Get<float>(kWDLBookExitBiasId),
-                    options.Get<float>(kContemptMaxValueId),
-                    options.Get<float>(kWDLContemptAttenuationId))
-              : SimplifiedWDLRescaleParams(
-                    kContempt, options.Get<float>(kWDLDrawRateReferenceId),
-                    options.Get<float>(kWDLCalibrationEloId),
-                    options.Get<float>(kContemptMaxValueId),
-                    options.Get<float>(kWDLContemptAttenuationId))),
+      kWDLRescaleParams(ComputeWDLRescaleParams(kContempt, options)),
       kWDLMaxS(options.Get<float>(kWDLMaxSId)),
       kWDLEvalObjectivity(options.Get<float>(kWDLEvalObjectivityId)),
+      kWDLObjRescaleParams(ComputeWDLRescaleParams(
+          std::clamp(kContempt, -options.Get<float>(kContemptMaxValueId),
+                     options.Get<float>(kContemptMaxValueId)) *
+              (1.0f - kWDLEvalObjectivity),
+          options)),
       kMaxOutOfOrderEvalsFactor(
           options.Get<float>(kMaxOutOfOrderEvalsFactorId)),
       kNpsLimit(options.Get<float>(kNpsLimitId)),

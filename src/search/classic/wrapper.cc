@@ -74,8 +74,9 @@ class ClassicSearch : public SearchBase {
 
   const OptionsDict* options_;
   std::unique_ptr<TimeManager> time_manager_;
-  std::unique_ptr<Search> search_;
   std::unique_ptr<NodeTree> tree_;
+  ObjectiveEval objective_eval_;
+  std::unique_ptr<Search> search_;
   std::optional<std::chrono::steady_clock::time_point> move_start_time_;
 };
 
@@ -106,8 +107,13 @@ void ClassicSearch::NewGame() {
 
 void ClassicSearch::SetPosition(const GameState& pos) {
   LCTRACE_FUNCTION_SCOPE;
+  // Finish any outstanding backups before changing the root or its sums.
+  search_.reset();
   if (!tree_) tree_ = std::make_unique<NodeTree>();
+  const auto* old_head = tree_->GetCurrentHead();
   const bool is_same_game = tree_->ResetToPosition(pos);
+  if (!is_same_game || old_head != tree_->GetCurrentHead())
+    objective_eval_ = {};
   if (!is_same_game) time_manager_ = MakeTimeManager(*options_);
 }
 
@@ -115,7 +121,10 @@ void ClassicSearch::StartSearch(const GoParams& params) {
   LCTRACE_FUNCTION_SCOPE;
   auto forwarder =
       std::make_unique<NonOwningUciRespondForwarder>(uci_responder_);
-  if (options_->Get<Button>(kClearTree).TestAndReset()) tree_->TrimTreeAtHead();
+  if (options_->Get<Button>(kClearTree).TestAndReset()) {
+    tree_->TrimTreeAtHead();
+    objective_eval_ = {};
+  }
 
   const auto cache_size =
       options_->Get<int>(SharedBackendParams::kNNCacheSizeId);
@@ -133,7 +142,7 @@ void ClassicSearch::StartSearch(const GoParams& params) {
       *tree_, backend_, std::move(forwarder),
       StringsToMovelist(params.searchmoves, tree_->HeadPosition().GetBoard()),
       *move_start_time_, std::move(stopper), params.infinite, params.ponder,
-      *options_, syzygy_tb_);
+      *options_, syzygy_tb_, &objective_eval_);
 
   LOGFILE << "Timer started at "
           << FormatTime(SteadyClockToSystemClock(*move_start_time_));
