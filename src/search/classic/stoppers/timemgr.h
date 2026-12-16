@@ -27,7 +27,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -37,6 +39,43 @@
 
 namespace lczero {
 namespace classic {
+
+// Per-root-edge search dynamics accumulated during a move (0 bytes per Node).
+// Tracks move-local unweighted mean, depth-weighted mean, and fast harmonic
+// EMA of backed-up WL values so adaptive time management can detect
+// depth-vs-shallow divergence and short-horizon value drift.
+struct RootEdgeStats {
+  uint32_t n_new = 0;
+  float wl_new_mean = 0.0f;
+  float wl_depth_weighted = 0.0f;
+  float wl_ema = 0.0f;
+  float depth_weight_sum = 0.0f;
+
+  void Update(float wl, float rel_depth, uint32_t multivisit = 1) {
+    constexpr float kEmaHarmonicOrder = 3.0f;
+    constexpr float kEmaMinAlpha = 0.005f;
+    const float mv = static_cast<float>(multivisit);
+    const float w_d = 1.0f + rel_depth;
+    if (n_new == 0) {
+      n_new = multivisit;
+      wl_new_mean = wl;
+      wl_ema = wl;
+      depth_weight_sum = mv * w_d;
+      wl_depth_weighted = wl;
+    } else {
+      n_new += multivisit;
+      wl_new_mean += mv * (wl - wl_new_mean) / static_cast<float>(n_new);
+      const float alpha = std::min(
+          1.0f, mv * std::max(kEmaMinAlpha,
+                              kEmaHarmonicOrder /
+                                  (static_cast<float>(n_new) + 2.0f)));
+      wl_ema += alpha * (wl - wl_ema);
+      depth_weight_sum += mv * w_d;
+      wl_depth_weighted +=
+          (mv * w_d / depth_weight_sum) * (wl - wl_depth_weighted);
+    }
+  }
+};
 
 // Various statistics that search sends to stoppers for their stopping decision.
 // It is expected that this structure will grow.
@@ -49,6 +88,12 @@ struct IterationStats {
   int average_depth = 0;
   int mate_depth = std::numeric_limits<int>::max();
   std::vector<uint32_t> edge_n;
+  std::vector<float> edge_wl;
+  std::vector<float> edge_d;
+  std::vector<uint32_t> edge_n_new;
+  std::vector<float> edge_wl_new_mean;
+  std::vector<float> edge_wl_depth_weighted;
+  std::vector<float> edge_wl_ema;
 
   // TODO: remove this in favor of time_usage_hint_=kImmediateMove when
   // smooth time manager is the default.
@@ -75,11 +120,20 @@ class StoppersHints {
   int64_t GetEstimatedRemainingPlayouts() const;
   void UpdateEstimatedNps(float v);
   std::optional<float> GetEstimatedNps() const;
+  void UpdateSmartPruningToleranceMs(int64_t v);
+  std::optional<int64_t> GetSmartPruningToleranceMs() const;
+  void UpdateSmartPruningMinNodes(int64_t v);
+  std::optional<int64_t> GetSmartPruningMinNodes() const;
+  void UpdateSmartPruningFactorOverride(float v);
+  std::optional<float> GetSmartPruningFactorOverride() const;
 
  private:
   int64_t remaining_time_ms_;
   int64_t remaining_playouts_;
   std::optional<float> estimated_nps_;
+  std::optional<int64_t> sp_tolerance_ms_;
+  std::optional<int64_t> sp_min_nodes_;
+  std::optional<float> sp_factor_override_;
 };
 
 // Interface for search stopper.

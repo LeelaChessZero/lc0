@@ -198,6 +198,9 @@ class Search {
   std::vector<std::pair<Node*, int>> shared_collisions_
       GUARDED_BY(nodes_mutex_);
 
+  // Per-root-edge search dynamics for adaptive time management (0 bytes/Node).
+  std::vector<RootEdgeStats> root_edge_stats_ GUARDED_BY(nodes_mutex_);
+
   std::unique_ptr<UciResponder> uci_responder_;
   ContemptMode contempt_mode_;
   friend class SearchWorker;

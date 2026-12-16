@@ -206,6 +206,11 @@ class Search {
   std::atomic<int> backend_waiting_counter_{0};
   std::atomic<int> thread_count_{0};
 
+  // Per-root-edge search dynamics for adaptive time management (0 bytes/Node).
+  mutable Mutex root_edge_stats_mutex_;
+  std::vector<classic::RootEdgeStats> root_edge_stats_
+      GUARDED_BY(root_edge_stats_mutex_);
+
   std::unique_ptr<UciResponder> uci_responder_;
   ContemptMode contempt_mode_;
   friend class SearchWorker;
