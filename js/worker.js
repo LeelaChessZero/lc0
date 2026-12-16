@@ -87,9 +87,15 @@ catch (error) {
 
 let nextNetworkId = 0
 const map = new Map()
+let engineReady = false
 
 function lc0web_get_line()
 {
+	if (!engineReady) {
+		engineReady = true
+		postMessage({type: "ready"})
+	}
+
 	if (lines.length !== 0) return lines.shift()
 	return new Promise(resolve => gotLine = resolve)
 }
@@ -160,11 +166,14 @@ async function createSession(model)
 
 async function lc0web_network(data, length, dataType, input, wdl, value, policy, mlh)
 {
-	if (dataType === 16) throw new Error("BFLOAT16 networks are not supported")
+	if (dataType !== 1 && dataType !== 10)
+    throw new Error(`Unsupported ONNX data type: ${dataType}`)
+
 	if (dataType === 10 && typeof Float16Array === "undefined")
-		throw new Error("This browser does not support FLOAT16 networks")
-	if (!input || !policy || !(wdl || value))
-		throw new Error("Network is missing input, policy or value/WDL metadata")
+		throw new Error("FLOAT16 is not supported by this browser")
+
+	if (!input || !policy || (!wdl && !value))
+		throw new Error("Network is missing required tensor metadata")
 
 	const model = new Uint8Array(module.wasmMemory.buffer, data, length).slice()
 	const {session, provider} = await createSession(model)
