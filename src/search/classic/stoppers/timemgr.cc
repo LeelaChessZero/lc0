@@ -55,6 +55,27 @@ std::optional<float> StoppersHints::GetEstimatedNps() const {
   return estimated_nps_;
 }
 
+void StoppersHints::UpdateSmartPruningToleranceMs(int64_t v) {
+  sp_tolerance_ms_ = v;
+}
+std::optional<int64_t> StoppersHints::GetSmartPruningToleranceMs() const {
+  return sp_tolerance_ms_;
+}
+
+void StoppersHints::UpdateSmartPruningMinNodes(int64_t v) {
+  sp_min_nodes_ = v;
+}
+std::optional<int64_t> StoppersHints::GetSmartPruningMinNodes() const {
+  return sp_min_nodes_;
+}
+
+void StoppersHints::UpdateSmartPruningFactorOverride(float v) {
+  sp_factor_override_ = v;
+}
+std::optional<float> StoppersHints::GetSmartPruningFactorOverride() const {
+  return sp_factor_override_;
+}
+
 void StoppersHints::Reset() {
   // Slightly more than 3 years.
   remaining_time_ms_ = 100000000000;
@@ -63,6 +84,9 @@ void StoppersHints::Reset() {
   remaining_playouts_ = 4000000000;
   // NPS is not known.
   estimated_nps_.reset();
+  sp_tolerance_ms_.reset();
+  sp_min_nodes_.reset();
+  sp_factor_override_.reset();
 }
 
 }  // namespace classic
