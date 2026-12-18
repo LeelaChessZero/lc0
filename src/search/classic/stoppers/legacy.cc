@@ -92,32 +92,20 @@ constexpr float kDecisiveQSlope = 1.4f;
 constexpr float kSharpnessMin = -0.75f;
 constexpr float kSharpnessMax = 0.45f;
 
-constexpr float kPhaseMidOffset = 0.50f;
 constexpr float kReuseClamp = 0.60f;
 
-constexpr uint32_t kDepthDivMinLeaderNodes = 48;
-constexpr uint32_t kDepthDivMinRivalNodes = 32;
-constexpr float kDepthDivCenter = 0.012f;
-constexpr float kDepthDivScale = 0.045f;
-constexpr float kDepthDivMin = -0.25f;
-constexpr float kDepthDivMax = 0.90f;
-
+constexpr int64_t kQShiftMinNodes = 48;
 constexpr float kQShiftCenter = 0.015f;
 constexpr float kQShiftScale = 0.055f;
 constexpr float kQShiftMin = -0.25f;
 constexpr float kQShiftMax = 0.80f;
 
-constexpr float kFastDriftCenter = 0.010f;
-constexpr float kFastDriftScale = 0.030f;
-constexpr float kFastDriftMin = -0.25f;
-constexpr float kFastDriftMax = 0.80f;
-
 // Configuration parameters for adaptive pacing in LegacyTimeManager.
 // Every parameter can be overridden via --time-manager=legacy(key=value,...).
 struct AdaptiveTimeParams {
   explicit AdaptiveTimeParams(const OptionsDict& params)
-      : init_log_pace(params.GetOrDefault<float>("init-log-pace", 0.80f)),
-        pace_rate(params.GetOrDefault<float>("pace-rate", 0.09f)),
+      : init_log_pace(params.GetOrDefault<float>("init-log-pace", 1.00f)),
+        pace_rate(params.GetOrDefault<float>("pace-rate", 0.12f)),
         min_log_pace(params.GetOrDefault<float>("min-log-pace", -0.40f)),
         max_log_pace(params.GetOrDefault<float>("max-log-pace", 1.85f)),
         min_pace_ratio(params.GetOrDefault<float>("min-pace-ratio", 0.10f)),
@@ -129,7 +117,7 @@ struct AdaptiveTimeParams {
         repeating_tc_guard_moves(
             params.GetOrDefault<int>("repeating-tc-guard-moves", 3)),
         sp_tolerance_fraction(
-            params.GetOrDefault<float>("sp-tolerance-fraction", 0.25f)),
+            params.GetOrDefault<float>("sp-tolerance-fraction", 0.08f)),
         sp_min_tolerance_ms(
             params.GetOrDefault<int>("sp-min-tolerance-ms", 10)),
         sp_max_tolerance_ms(
@@ -147,17 +135,9 @@ struct AdaptiveTimeParams {
             params.GetOrDefault<float>("q-overturn-weight", 0.60f)),
         overturn_spf(params.GetOrDefault<float>("overturn-spf", 1.0f)),
         sharpness_weight(params.GetOrDefault<float>("sharpness-weight", 0.65f)),
-        phase_weight(params.GetOrDefault<float>("phase-weight", 0.30f)),
-        phase_center_ply(
-            params.GetOrDefault<float>("phase-center-ply", 56.0f)),
-        phase_width_ply(params.GetOrDefault<float>("phase-width-ply", 22.0f)),
         reuse_weight(params.GetOrDefault<float>("reuse-weight", 0.70f)),
         reuse_center(params.GetOrDefault<float>("reuse-center", 0.50f)),
-        depth_divergence_weight(
-            params.GetOrDefault<float>("depth-divergence-weight", 0.40f)),
-        q_shift_weight(params.GetOrDefault<float>("q-shift-weight", 0.30f)),
-        fast_drift_weight(
-            params.GetOrDefault<float>("fast-drift-weight", 0.30f)) {}
+        q_shift_weight(params.GetOrDefault<float>("q-shift-weight", 0.30f)) {}
 
   // Integral pacing controller parameters.
   const float init_log_pace;
@@ -181,21 +161,16 @@ struct AdaptiveTimeParams {
   const float nps_ema_alpha;
   const float nps_blend_window_ms;
 
-  // Move-complexity log-multiplier signal weights and curves.
+  // Move-complexity log-multiplier signal weights.
   const float visit_ratio_weight;
   const float q_gap_weight;
   const float leader_flip_weight;
   const float q_overturn_weight;
   const float overturn_spf;
   const float sharpness_weight;
-  const float phase_weight;
-  const float phase_center_ply;
-  const float phase_width_ply;
   const float reuse_weight;
   const float reuse_center;
-  const float depth_divergence_weight;
   const float q_shift_weight;
-  const float fast_drift_weight;
 };
 
 void UpdateEmaNps(const IterationStats& stats, double* ema_nps,
@@ -238,11 +213,11 @@ class LegacyStopper : public TimeLimitStopper {
 // Adaptive time-allocation stopper for LegacyTimeManager.
 // Combines an amortized integral pacing controller across moves with a dynamic
 // per-move difficulty multiplier driven by root-edge competition, value
-// instability, tree-reuse ratio, sharpness/decisiveness, and game phase.
+// instability, tree-reuse ratio, and sharpness/decisiveness.
 class AdaptiveTimeStopper : public SearchStopper {
  public:
   AdaptiveTimeStopper(int64_t hard_cap_ms, double fair_move_ms,
-                      double nom_target_base_ms, int ply,
+                      double nom_target_base_ms,
                       const AdaptiveTimeParams& params, double* log_pace,
                       double* ema_nps)
       : hard_cap_ms_(hard_cap_ms),
@@ -251,7 +226,6 @@ class AdaptiveTimeStopper : public SearchStopper {
         eff_tol_ms_(std::clamp<int64_t>(
             static_cast<int64_t>(params.sp_tolerance_fraction * fair_move_ms),
             params.sp_min_tolerance_ms, params.sp_max_tolerance_ms)),
-        ply_(ply),
         params_(params),
         log_pace_(log_pace),
         ema_nps_(ema_nps) {}
@@ -381,22 +355,11 @@ class AdaptiveTimeStopper : public SearchStopper {
     const float n_ratio =
         static_cast<float>(n2) / std::max(1.0f, static_cast<float>(n1));
     const float q_gap = q1 - best_other_q;
-    const bool has_root_stats =
-        stats.edge_n_new.size() == num_edges &&
-        stats.edge_wl_new_mean.size() == num_edges &&
-        stats.edge_wl_depth_weighted.size() == num_edges &&
-        stats.edge_wl_ema.size() == num_edges;
-    const bool both_new =
-        has_root_stats && stats.edge_n_new[idx0] >= kOverturnMinVisits &&
-        stats.edge_n_new[idx1] >= kOverturnMinVisits;
-    const float em0 = both_new ? stats.edge_wl_ema[idx0] : ema_h3_[idx0];
-    const float em1 = both_new ? stats.edge_wl_ema[idx1] : ema_h3_[idx1];
-
     *q_overturn =
         (q_gap < kOverturnQGap) ||
         (ema_init_[idx0] && ema_init_[idx1] &&
-         em1 > em0 + kOverturnEmaMargin && n2 >= kOverturnMinVisits &&
-         n_ratio > kOverturnMinVisitRatio);
+         ema_h3_[idx1] > ema_h3_[idx0] + kOverturnEmaMargin &&
+         n2 >= kOverturnMinVisits && n_ratio > kOverturnMinVisitRatio);
 
     float log_m = 0.0f;
     // 1. Root visit competition and Q-gap closeness.
@@ -419,16 +382,7 @@ class AdaptiveTimeStopper : public SearchStopper {
     log_m += params_.sharpness_weight *
              std::clamp(sharpness - decisiveness, kSharpnessMin, kSharpnessMax);
 
-    // 3. Game-phase curve peaking in the middlegame.
-    if (params_.phase_width_ply > 0.0f) {
-      const float phase_z =
-          (static_cast<float>(ply_) - params_.phase_center_ply) /
-          params_.phase_width_ply;
-      const float phase_val = std::exp(-phase_z * phase_z);
-      log_m += params_.phase_weight * (phase_val - kPhaseMidOffset);
-    }
-
-    // 4. Tree-reuse modulation: spend less on heavily pre-searched lines and
+    // 3. Tree-reuse modulation: spend less on heavily pre-searched lines and
     //    more on fresh/surprising positions.
     const double init_n = static_cast<double>(
         std::max<int64_t>(0, stats.total_nodes - stats.nodes_since_movestart));
@@ -451,31 +405,12 @@ class AdaptiveTimeStopper : public SearchStopper {
                           kReuseClamp);
     }
 
-    // 5. Move-local search dynamics: depth-vs-shallow divergence, session Q
-    //    shift, and fast leader EMA drift.
-    if (has_root_stats &&
-        stats.edge_n_new[idx0] >= kDepthDivMinLeaderNodes) {
-      float dw_sig = std::max(
-          0.0f, stats.edge_wl_new_mean[idx0] - stats.edge_wl_depth_weighted[idx0]);
-      if (stats.edge_n_new[idx1] >= kDepthDivMinRivalNodes) {
-        dw_sig += std::max(
-            0.0f,
-            stats.edge_wl_depth_weighted[idx1] - stats.edge_wl_new_mean[idx1]);
-      }
-      log_m += params_.depth_divergence_weight *
-               std::clamp((dw_sig - kDepthDivCenter) / kDepthDivScale,
-                          kDepthDivMin, kDepthDivMax);
-
-      const float q_initial = q_init_set_[idx0] ? q_init_[idx0] : q1;
+    // 4. Move-session leader Q shift.
+    if (q_init_set_[idx0] && stats.nodes_since_movestart >= kQShiftMinNodes) {
       log_m += params_.q_shift_weight *
                std::clamp(
-                   (std::fabs(q1 - q_initial) - kQShiftCenter) / kQShiftScale,
+                   (std::fabs(q1 - q_init_[idx0]) - kQShiftCenter) / kQShiftScale,
                    kQShiftMin, kQShiftMax);
-      log_m += params_.fast_drift_weight *
-               std::clamp(
-                   (std::fabs(stats.edge_wl_ema[idx0] - q1) - kFastDriftCenter) /
-                       kFastDriftScale,
-                   kFastDriftMin, kFastDriftMax);
     }
 
     return std::clamp(std::exp(log_m), params_.min_diff_mult,
@@ -503,7 +438,6 @@ class AdaptiveTimeStopper : public SearchStopper {
   const double fair_move_ms_;
   const double nom_target_base_ms_;
   const int64_t eff_tol_ms_;
-  const int ply_;
   const AdaptiveTimeParams params_;
   double* const log_pace_;
   double* const ema_nps_;
@@ -624,8 +558,8 @@ std::unique_ptr<SearchStopper> LegacyTimeManager::GetStopper(
             << "ms nom_target=" << nom_target_base << "ms hard_cap=" << hard_cap
             << "ms log_pace=" << log_pace_;
     return std::make_unique<AdaptiveTimeStopper>(
-        hard_cap, fair_move, nom_target_base, position.GetGamePly(),
-        adaptive_params_, &log_pace_, &ema_nps_);
+        hard_cap, fair_move, nom_target_base, adaptive_params_, &log_pace_,
+        &ema_nps_);
   }
 
   // If there is time spared from previous searches, the `time_to_squander` part
