@@ -250,13 +250,15 @@ void PackConv3x3Weights(const int8_t* source, size_t outputs,
 
 // Per-thread owned scratch buffers for direct 9-tap NHWC convolutions.
 struct Conv3x3ThreadScratch {
-  AlignedBuffer<uint8_t> pad1;        // 10 * 10 * padded_channels
-  AlignedBuffer<uint8_t> pad2;        // 10 * 10 * padded_channels
-  AlignedBuffer<float> conv2_output;  // 64 * channels
-  AlignedBuffer<float> avg_pool;      // channels
-  AlignedBuffer<float> se_fc1;        // se_fc_outputs
-  AlignedBuffer<float> se_fc2;        // 2 * channels
-  AlignedBuffer<float> nhwc_board;    // 64 * input_channels
+  AlignedBuffer<uint8_t> pad1;           // 10 * 10 * padded_channels
+  AlignedBuffer<uint8_t> pad2;           // 10 * 10 * padded_channels
+  AlignedBuffer<float> conv2_output;     // 64 * channels
+  AlignedBuffer<float> avg_pool;         // channels
+  AlignedBuffer<float> se_fc1;           // se_fc_outputs
+  AlignedBuffer<float> se_fc2;           // 2 * channels
+  AlignedBuffer<float> nhwc_board;       // 64 * input_channels
+  AlignedBuffer<float> board_scales;     // output_channels (dynamic conv)
+  AlignedBuffer<int32_t> board_zp_corr;  // output_channels (dynamic conv)
 };
 
 }  // namespace blas_backend

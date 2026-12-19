@@ -1277,6 +1277,84 @@ TEST(BlasInt8VnniTest, SmolgenFusionAndSmallMGemmParity) {
 }
 #endif
 
+TEST(BlasInt8VnniTest, NullBiasesAcrossKernels) {
+  std::mt19937 rng(4242);
+  std::uniform_int_distribution<int> w_dist(-127, 127);
+  std::uniform_int_distribution<int> a_dist(0, 255);
+  const size_t rows = 7, outputs = 31, inputs = 65;
+  std::vector<int8_t> w(outputs * inputs);
+  for (auto& v : w) v = static_cast<int8_t>(w_dist(rng));
+  std::vector<float> w_scales(outputs);
+  for (auto& v : w_scales)
+    v = 0.001f + static_cast<float>(std::abs(w_dist(rng))) * 1e-4f;
+  std::vector<uint8_t> a(rows * inputs);
+  for (auto& v : a) v = static_cast<uint8_t>(a_dist(rng));
+  const float in_scale = 0.015f;
+  const uint8_t in_zp = 130;
+
+  for (Int8Kernel kernel : AvailableInt8Kernels()) {
+    Int8Weights layer(w, w_scales, in_scale, in_zp, kernel);
+    for (ActivationFunction act : {ACTIVATION_NONE, ACTIVATION_RELU,
+                                   ACTIVATION_MISH, ACTIVATION_SWISH}) {
+      std::vector<float> ref(rows * outputs);
+      ScalarGemmRef(rows, outputs, inputs, a.data(), w.data(), w_scales.data(),
+                    in_scale, in_zp, nullptr, act, ref.data());
+      Int8Scratch scratch;
+      std::vector<float> got(rows * outputs, -999.0f);
+      layer.Forward(rows, a.data(), nullptr, act, got.data(), scratch);
+      for (size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_NEAR(got[i], ref[i], 1e-4f * std::max(1.0f, std::abs(ref[i])))
+            << "kernel=" << Int8KernelName(kernel) << " act=" << act
+            << " idx=" << i;
+      }
+    }
+  }
+}
+
+TEST(BlasInt8VnniTest, Convolve3NhwcBiasActivationParity) {
+  std::mt19937 rng(31337);
+  std::uniform_int_distribution<int> w_dist(-64, 64);
+  std::uniform_real_distribution<float> f_dist(-2.5f, 2.5f);
+  Int8ThreadPool pool(4);
+  const size_t batch = 2, channels = 37;
+  std::vector<int8_t> w(channels * channels * 9);
+  for (auto& v : w) v = static_cast<int8_t>(w_dist(rng));
+  std::vector<float> scales(channels), biases(channels);
+  for (auto& v : scales)
+    v = 0.001f + static_cast<float>(std::abs(w_dist(rng))) * 0.0005f;
+  for (auto& v : biases) v = f_dist(rng) * 0.2f;
+  std::vector<float> input(batch * kSquares * channels);
+  for (auto& v : input) v = f_dist(rng);
+  const float in_scale = 0.02f;
+  const uint8_t in_zp = 128;
+
+  for (Int8Kernel kernel : AvailableVnniKernels()) {
+    Int8Weights layer(w, scales, in_scale, in_zp, kernel,
+                      /*is_conv3x3=*/true);
+    for (ActivationFunction act : {ACTIVATION_RELU, ACTIVATION_MISH}) {
+      const float* bias_choices[] = {biases.data(), nullptr};
+      for (const float* bias_ptr : bias_choices) {
+        std::vector<float> ref(batch * kSquares * channels, 0.0f);
+        for (size_t b = 0; b < batch; ++b) {
+          ScalarConv3NhwcRef(channels, input.data() + b * kSquares * channels,
+                             w.data(), scales.data(), in_scale, in_zp, bias_ptr,
+                             act, ref.data() + b * kSquares * channels);
+        }
+        Int8Scratch scratch;
+        scratch.pool = &pool;
+        std::vector<float> got(batch * kSquares * channels, -999.0f);
+        layer.Convolve3Nhwc(batch, input.data(), got.data(), scratch, bias_ptr,
+                            act);
+        for (size_t i = 0; i < ref.size(); ++i) {
+          ASSERT_NEAR(got[i], ref[i], 1e-3f * std::max(1.0f, std::abs(ref[i])))
+              << "kernel=" << Int8KernelName(kernel) << " act=" << act
+              << " bias=" << (bias_ptr != nullptr) << " idx=" << i;
+        }
+      }
+    }
+  }
+}
+
 TEST(BlasInt8VnniTest, NonVnniFallbackAndKernelSelection) {
   const CpuVnniCaps no_vnni{false, false};
   const CpuVnniCaps avx512_only{true, false};

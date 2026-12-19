@@ -193,6 +193,17 @@ void NhwcToNchwScalar(size_t batch_size, size_t channels, const float* input,
   }
 }
 
+void ApplyBiasAndActivation(size_t outputs, float* values, const float* biases,
+                            ActivationFunction activation) {
+  if (biases != nullptr) {
+    Activate(outputs, values, biases, values, activation);
+  } else if (activation != ACTIVATION_NONE) {
+    for (size_t o = 0; o < outputs; ++o) {
+      values[o] = Activate(values[o], activation);
+    }
+  }
+}
+
 }  // namespace
 
 bool CpuSupportsAvx512Vnni() {
@@ -708,7 +719,7 @@ void Int8Weights::Forward(size_t rows, const uint8_t* quantized_input,
                        zero_point_corrections_.data(), output);
   for (size_t row = 0; row < rows; row++) {
     float* values = output + row * outputs_;
-    Activate(outputs_, values, biases, values, activation);
+    ApplyBiasAndActivation(outputs_, values, biases, activation);
   }
   return;
 #endif
@@ -720,7 +731,7 @@ void Int8Weights::Forward(size_t rows, const uint8_t* quantized_input,
           output_scales_[i] *
           static_cast<float>(accumulators[i] - zero_point_corrections_[i]);
     }
-    Activate(outputs_, values, biases, values, activation);
+    ApplyBiasAndActivation(outputs_, values, biases, activation);
   }
 }
 
@@ -897,10 +908,6 @@ void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
   if (scratch.conv3_scratch.size() < max_threads) {
     scratch.conv3_scratch.resize(max_threads);
   }
-#ifndef LC0_HAS_AVX512_VNNI
-  (void)biases;
-  (void)activation;
-#endif
 
   auto run_boards = [&](size_t b0, size_t b1, size_t tid) {
     Conv3x3ThreadScratch& thread_scratch = scratch.conv3_scratch[tid];
@@ -922,10 +929,11 @@ void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
 #endif
 #ifdef LC0_HAS_AVX_VNNI
       if (kernel_ == Int8Kernel::kVnniAvx) {
-        Conv3x3NhwcBoardAvx(
-            input_channels, outputs_, in_board, packed_weights_.data(),
-            output_scales_.data(), zero_point_corrections_.data(),
-            inverse_input_scale_, input_zero_point_, out_board, view);
+        Conv3x3NhwcBoardAvx(input_channels, outputs_, in_board,
+                            packed_weights_.data(), output_scales_.data(),
+                            zero_point_corrections_.data(),
+                            inverse_input_scale_, input_zero_point_, out_board,
+                            view, biases, activation);
         continue;
       }
 #endif
@@ -1322,11 +1330,12 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
   auto run_boards = [&](size_t b0, size_t b1, size_t tid) {
     Conv3x3ThreadScratch& thread_scratch = scratch.conv3_scratch[tid];
     thread_scratch.pad1.Resize(kPadSquares * padded_channels);
+    thread_scratch.board_scales.Resize(output_channels_);
+    thread_scratch.board_zp_corr.Resize(output_channels_);
     Conv3x3ScratchView view;
     view.pad1 = thread_scratch.pad1.data();
-
-    std::vector<float> board_scales(output_channels_);
-    std::vector<int32_t> board_zp_corr(output_channels_);
+    float* board_scales = thread_scratch.board_scales.data();
+    int32_t* board_zp_corr = thread_scratch.board_zp_corr.data();
     const size_t board_in_elems = kSquares * input_channels_;
 
     for (size_t batch = b0; batch < b1; ++batch) {
@@ -1344,10 +1353,11 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
       if (mn > 0.0f) mn = 0.0f;
       if (mx < 0.0f) mx = 0.0f;
       const float range = mx - mn;
-      const float in_scale = (range > 1e-12f) ? (range / 255.0f) : 1.0f;
-      const float inv_in_scale = (range > 1e-12f) ? (255.0f / range) : 0.0f;
+      const bool valid_range = range > 1e-12f;
+      const float in_scale = valid_range ? (range / 255.0f) : 1.0f;
+      const float inv_in_scale = valid_range ? (255.0f / range) : 0.0f;
       const uint8_t zp =
-          (mn == 0.0f)
+          (!valid_range || mn == 0.0f)
               ? uint8_t{0}
               : static_cast<uint8_t>(std::clamp<int>(
                     static_cast<int>(std::lround(-mn * inv_in_scale)), 0, 255));
@@ -1358,9 +1368,9 @@ void DynamicConv3x3Int8::ForwardNhwc(size_t batch_size, const float* input_nhwc,
       }
 
       Conv3x3NhwcBoardAvx512(input_channels_, output_channels_, in_board,
-                             packed_weights_.data(), board_scales.data(),
-                             board_zp_corr.data(), inv_in_scale, zp, out_board,
-                             view, biases, activation);
+                             packed_weights_.data(), board_scales,
+                             board_zp_corr, inv_in_scale, zp, out_board, view,
+                             biases, activation);
     }
   };
 

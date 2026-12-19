@@ -465,7 +465,7 @@ EncoderBlock<use_eigen>::EncoderBlock(
       default_epsilon_(default_epsilon),
       use_avx512_int8_(
 #ifdef LC0_HAS_AVX512_VNNI
-          !use_eigen && use_int8 && int8_kernel == Int8Kernel::kVnniAvx512 &&
+          use_int8 && int8_kernel == Int8Kernel::kVnniAvx512 &&
           CpuSupportsAvx512Vnni()
 #else
           false
@@ -539,7 +539,7 @@ bool EncoderBlock<use_eigen>::Eval(
                     uint8_t* dyn_q = nullptr, float* dyn_s = nullptr,
                     float* dyn_m = nullptr) {
 #ifdef LC0_HAS_AVX512_VNNI
-    if (CpuSupportsAvx512Vnni()) {
+    if (use_avx512_int8_) {
       if (pool && pool->num_threads() > 1 && ln_rows >= 64) {
         pool->ParallelFor(ln_rows, 16, [&](size_t r0, size_t r1, size_t) {
           LayerNorm2DWithSkipAndQuantizeAvx512(
@@ -831,7 +831,7 @@ bool EncoderBlock<use_eigen>::Eval(
     const size_t total_heads = batch_size * heads;
     auto run_softmax = [&](size_t h0, size_t h1, size_t) {
 #ifdef LC0_HAS_AVX512_VNNI
-      if (CpuSupportsAvx512Vnni()) {
+      if (use_avx512_int8_) {
         Softmax64Avx512((h1 - h0) * kSquares, qk + h0 * kSquares * kSquares);
         return;
       }
@@ -1062,12 +1062,19 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
       is_pe_dense_embedding_(is_pe_dense_embedding),
       default_activation_(default_activation),
       ffn_activation_(ffn_activation),
-      alpha_(static_cast<float>(pow(2.0 * weights.encoder.size(), -0.25))) {
+      alpha_(static_cast<float>(pow(2.0 * weights.encoder.size(), -0.25))),
+      use_avx512_int8_(
+#ifdef LC0_HAS_AVX512_VNNI
+          use_int8 && int8_kernel == Int8Kernel::kVnniAvx512 &&
+          CpuSupportsAvx512Vnni()
+#else
+          false
+#endif
+      ) {
   assert(embedding_size_ > 0);
   const DynamicInt8Weights* smolgen_global_ptr = nullptr;
 #ifdef LC0_HAS_AVX512_VNNI
-  if (use_int8 && int8_kernel == Int8Kernel::kVnniAvx512 &&
-      CpuSupportsAvx512Vnni() && !weights.smolgen_w.empty()) {
+  if (use_avx512_int8_ && !weights.smolgen_w.empty()) {
     bool any_int8_smolgen = false;
     size_t gen_per_head = 0;
     for (const auto& layer : weights.encoder) {
@@ -1103,8 +1110,7 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
                                   dff_size);
     }
   }
-  if (!use_eigen && use_int8 && int8_kernel == Int8Kernel::kVnniAvx512 &&
-      CpuSupportsAvx512Vnni()) {
+  if (!use_eigen && use_avx512_int8_) {
     const size_t emb_in = has_residual_tower_
                               ? input_channels_
                               : input_channels_ + position_encoding_channels_;
@@ -1160,7 +1166,7 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
   Int8ThreadPool* pool = workspace.int8.pool;
   if (has_residual_tower_) {
     NchwToNhwc(batch_size, input_channels_, input, embedding_input);
-  } else if (!is_pe_dense_embedding_ && !use_eigen && CpuSupportsAvx512Vnni()) {
+  } else if (!is_pe_dense_embedding_ && !use_eigen && use_avx512_int8_) {
 #ifdef LC0_HAS_AVX512_VNNI
     auto run_prep = [&](size_t b0, size_t b1, size_t) {
       PrepAttentionInputPeMapAvx512(
@@ -1300,7 +1306,7 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
 #ifdef LC0_HAS_AVX512_VNNI
     const Int8Weights* first_qkv =
         !encoders_.empty() ? encoders_[0].q_int8() : nullptr;
-    if (CpuSupportsAvx512Vnni()) {
+    if (use_avx512_int8_) {
       const size_t ln_rows = batch_size * kSquares;
       const size_t ln_c = ffn.dense2_b.size();
       uint8_t* q_out = nullptr;
@@ -1386,11 +1392,18 @@ AttentionPolicyHead<use_eigen>::AttentionPolicyHead(
       input_channels_(input_channels),
       attention_body_(attention_body),
       input_is_nhwc_(input_is_nhwc || attention_body),
-      default_activation_(default_activation) {
+      default_activation_(default_activation),
+      use_avx512_int8_(
+#ifdef LC0_HAS_AVX512_VNNI
+          use_int8 && int8_kernel == Int8Kernel::kVnniAvx512 &&
+          CpuSupportsAvx512Vnni()
+#else
+          false
+#endif
+      ) {
   const size_t policy_embedding_size = weights.ip_pol_b.size();
 #ifdef LC0_HAS_AVX512_VNNI
-  if (use_int8 && int8_kernel == Int8Kernel::kVnniAvx512 &&
-      CpuSupportsAvx512Vnni() && !weights.ip_pol_w.empty()) {
+  if (use_avx512_int8_ && !weights.ip_pol_w.empty()) {
     const size_t policy_d_model = weights.ip2_pol_b.size();
     ip_pol_int8_.emplace(weights.ip_pol_w.data(), policy_embedding_size,
                          input_channels_);
@@ -1514,7 +1527,7 @@ void AttentionPolicyHead<use_eigen>::Eval(
 #endif
       }
 #ifdef LC0_HAS_AVX512_VNNI
-      if (!use_eigen && CpuSupportsAvx512Vnni()) {
+      if (!use_eigen && use_avx512_int8_) {
         AttentionPolicyPromoAvx512(policy_d_model, b, weights_.ip4_pol_w.data(),
                                    c);
         continue;

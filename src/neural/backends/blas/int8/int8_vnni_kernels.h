@@ -210,7 +210,9 @@ void Conv3x3NhwcBoardAvx(size_t input_channels, size_t output_channels,
                          const float* output_scales,
                          const int32_t* zero_point_corrections,
                          float inverse_scale, uint8_t zero_point,
-                         float* output_nhwc, const Conv3x3ScratchView& scratch);
+                         float* output_nhwc, const Conv3x3ScratchView& scratch,
+                         const float* biases = nullptr,
+                         ActivationFunction activation = ACTIVATION_NONE);
 #endif
 
 }  // namespace blas_backend

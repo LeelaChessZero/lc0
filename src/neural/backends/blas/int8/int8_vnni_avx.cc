@@ -749,8 +749,8 @@ void Conv3x3NhwcBoardAvx(size_t input_channels, size_t output_channels,
                          const float* output_scales,
                          const int32_t* zero_point_corrections,
                          float inverse_scale, uint8_t zero_point,
-                         float* output_nhwc,
-                         const Conv3x3ScratchView& scratch) {
+                         float* output_nhwc, const Conv3x3ScratchView& scratch,
+                         const float* biases, ActivationFunction activation) {
   const size_t channel_groups = (input_channels + 3) / 4;
   const size_t padded_channels = channel_groups * 4;
   const size_t n_blocks = (output_channels + kNr - 1) / kNr;
@@ -765,7 +765,7 @@ void Conv3x3NhwcBoardAvx(size_t input_channels, size_t output_channels,
     const size_t n_remaining = output_channels - n_offset;
     const bool full_n = (n_remaining >= kNr);
     __m256i zp_corr0, zp_corr1;
-    __m256 scale0, scale1;
+    __m256 scale0, scale1, bias0, bias1;
     if (full_n) {
       zp_corr0 = _mm256_loadu_si256(
           reinterpret_cast<const __m256i*>(zero_point_corrections + n_offset));
@@ -773,10 +773,23 @@ void Conv3x3NhwcBoardAvx(size_t input_channels, size_t output_channels,
           zero_point_corrections + n_offset + 8));
       scale0 = _mm256_loadu_ps(output_scales + n_offset);
       scale1 = _mm256_loadu_ps(output_scales + n_offset + 8);
+      if (biases != nullptr) {
+        bias0 = _mm256_loadu_ps(biases + n_offset);
+        bias1 = _mm256_loadu_ps(biases + n_offset + 8);
+      } else {
+        bias0 = _mm256_setzero_ps();
+        bias1 = _mm256_setzero_ps();
+      }
     } else {
       LoadPartial16I32(zero_point_corrections + n_offset, n_remaining, zp_corr0,
                        zp_corr1);
       LoadPartial16F32(output_scales + n_offset, n_remaining, scale0, scale1);
+      if (biases != nullptr) {
+        LoadPartial16F32(biases + n_offset, n_remaining, bias0, bias1);
+      } else {
+        bias0 = _mm256_setzero_ps();
+        bias1 = _mm256_setzero_ps();
+      }
     }
     const int8_t* weights_block = packed_weights + n_block * 9 * tap_stride;
 
@@ -798,12 +811,16 @@ void Conv3x3NhwcBoardAvx(size_t input_channels, size_t output_channels,
           }
         }
         for (size_t r = 0; r < 4; ++r) {
-          __m256 v0 = _mm256_mul_ps(
-              _mm256_cvtepi32_ps(_mm256_sub_epi32(acc[r][0], zp_corr0)),
-              scale0);
-          __m256 v1 = _mm256_mul_ps(
-              _mm256_cvtepi32_ps(_mm256_sub_epi32(acc[r][1], zp_corr1)),
-              scale1);
+          __m256 v0 = _mm256_fmadd_ps(
+              _mm256_cvtepi32_ps(_mm256_sub_epi32(acc[r][0], zp_corr0)), scale0,
+              bias0);
+          __m256 v1 = _mm256_fmadd_ps(
+              _mm256_cvtepi32_ps(_mm256_sub_epi32(acc[r][1], zp_corr1)), scale1,
+              bias1);
+          if (activation != ACTIVATION_NONE) {
+            v0 = ApplyActivationAvx(v0, activation);
+            v1 = ApplyActivationAvx(v1, activation);
+          }
           float* destination = output_nhwc +
                                (y * kBoardSize + x0 + r) * output_channels +
                                n_offset;

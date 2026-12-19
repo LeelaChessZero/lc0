@@ -298,6 +298,7 @@ class AttentionBody : public BaseLayer<use_eigen> {
   const ActivationFunction default_activation_;
   const ActivationFunction ffn_activation_;
   const float alpha_;
+  const bool use_avx512_int8_;
   std::optional<DynamicInt8Weights> ip_emb_ffn_d1_int8_;
   std::optional<DynamicInt8Weights> ip_emb_ffn_d2_int8_;
   std::optional<DynamicInt8Weights> smolgen_global_int8_;
@@ -332,6 +333,7 @@ class AttentionPolicyHead : public BaseLayer<use_eigen> {
   const bool attention_body_;
   const bool input_is_nhwc_;
   const ActivationFunction default_activation_;
+  const bool use_avx512_int8_;
   std::optional<DynamicInt8Weights> ip_pol_int8_;
   std::optional<DynamicInt8Weights> ip2_pol_int8_;
   std::optional<DynamicInt8Weights> ip3_pol_int8_;
