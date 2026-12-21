@@ -1689,14 +1689,58 @@ void SearchWorker::PickNodesToExtendTask(
                                    : even_draw_score;
       m_evaluator.SetParent(node);
       float visited_pol = 0.0f;
+      uint32_t leader_n = 0;
+      float leader_q = -2.0f;
       for (Node* child : node->VisitedNodes()) {
         int index = child->Index();
         visited_pol += node->GetEdgeToNode(child)->GetP();
         float q = child->GetQ(draw_score);
         current_util[index] = q + m_evaluator.GetMUtility(child, q);
+        const uint32_t cn = child->GetN();
+        if (cn > leader_n) {
+          leader_n = cn;
+          leader_q = q;
+        }
       }
       const float fpu =
           GetFpu(params_, node, is_root_node, draw_score, visited_pol);
+      const float damp_beta = params_.GetPriorDampBeta();
+      const uint32_t damp_min_n =
+          static_cast<uint32_t>(params_.GetPriorDampMinVisits());
+      if (damp_beta > 0.0f && node->GetN() >= 2 * damp_min_n &&
+          leader_n >= damp_min_n) {
+        const float damp_margin = params_.GetPriorDampMargin();
+        const float damp_ramp_k = params_.GetPriorDampRampK();
+        const float damp_floor = params_.GetPriorDampFloor();
+        float damped_mass = 0.0f;
+        for (Node* child : node->VisitedNodes()) {
+          const uint32_t cn = child->GetN();
+          if (cn <= damp_min_n) continue;
+          const float dq_eff =
+              (leader_q - child->GetQ(draw_score)) - damp_margin;
+          if (dq_eff > 0.0f) {
+            const float n_ex = static_cast<float>(cn - damp_min_n);
+            const float ramp =
+                (damp_ramp_k > 0.0f) ? (n_ex / (n_ex + damp_ramp_k)) : 1.0f;
+            const float mult =
+                damp_floor +
+                (1.0f - damp_floor) *
+                    FastExp(std::max(-20.0f, -damp_beta * ramp * dq_eff));
+            const int idx = child->Index();
+            damped_mass += current_pol[idx] * (1.0f - mult);
+            current_pol[idx] *= mult;
+          }
+        }
+        if (damped_mass > 1e-4f) {
+          const float ren =
+              std::min(2.5f, 1.0f / std::max(1e-6f, 1.0f - damped_mass));
+          for (Node* child : node->VisitedNodes()) {
+            if (child->GetN() >= damp_min_n) {
+              current_pol[child->Index()] *= ren;
+            }
+          }
+        }
+      }
       for (int i = 0; i < max_needed; i++) {
         if (current_util[i] == std::numeric_limits<float>::lowest()) {
           current_util[i] = fpu + m_evaluator.GetDefaultMUtility();

@@ -529,6 +529,27 @@ const OptionId BaseSearchParams::kGarbageCollectionDelayId{
     "garbage-collection-delay", "GarbageCollectionDelay",
     "The percentage of expected move time until garbage collection start. "
     "Delay lets search find transpositions to freed search tree branches."};
+const OptionId BaseSearchParams::kPriorDampBetaId{
+    "prior-damp-beta", "PriorDampBeta",
+    "Exponential prior damping strength for confirmed suboptimal edges whose "
+    "Q trails the most-visited sibling by more than PriorDampMargin. "
+    "Set to 0 to disable."};
+const OptionId BaseSearchParams::kPriorDampMarginId{
+    "prior-damp-margin", "PriorDampMargin",
+    "Dead-zone Q gap below the most-visited sibling within which child priors "
+    "are left completely untouched."};
+const OptionId BaseSearchParams::kPriorDampMinVisitsId{
+    "prior-damp-min-visits", "PriorDampMinVisits",
+    "Minimum visit count required on the most-visited sibling (and exceeded "
+    "by a suboptimal child) before prior damping activates."};
+const OptionId BaseSearchParams::kPriorDampRampKId{
+    "prior-damp-ramp-k", "PriorDampRampK",
+    "Half-saturation visit scale for the bounded maturity ramp "
+    "(n - min_visits) / ((n - min_visits) + ramp_k)."};
+const OptionId BaseSearchParams::kPriorDampFloorId{
+    "prior-damp-floor", "PriorDampFloor",
+    "Minimum multiplier applied to a damped child prior so exploration is "
+    "never hard-zeroed."};
 
 const OptionId SearchParams::kMaxPrefetchBatchId{
     "max-prefetch", "MaxPrefetch",
@@ -631,6 +652,11 @@ void BaseSearchParams::Populate(OptionsParser* options) {
   options->Add<FloatOption>(kUCIRatingAdvId, -10000.0f, 10000.0f) = 0.0f;
   options->Add<BoolOption>(kSearchSpinBackoffId) = false;
   options->Add<FloatOption>(kGarbageCollectionDelayId, 0.0f, 100.0f) = 10.0f;
+  options->Add<FloatOption>(kPriorDampBetaId, 0.0f, 50.0f) = 8.0f;
+  options->Add<FloatOption>(kPriorDampMarginId, 0.0f, 2.0f) = 0.08f;
+  options->Add<IntOption>(kPriorDampMinVisitsId, 1, 10000) = 8;
+  options->Add<FloatOption>(kPriorDampRampKId, 0.0f, 10000.0f) = 24.0f;
+  options->Add<FloatOption>(kPriorDampFloorId, 0.0f, 1.0f) = 0.05f;
 }
 
 void SearchParams::Populate(OptionsParser* options) {
@@ -725,7 +751,12 @@ BaseSearchParams::BaseSearchParams(const OptionsDict& options)
       kMaxCollisionVisitsScalingPower(
           options.Get<float>(kMaxCollisionVisitsScalingPowerId)),
       kSearchSpinBackoff(options_.Get<bool>(kSearchSpinBackoffId)),
-      kGarbageCollectionDelay(options_.Get<float>(kGarbageCollectionDelayId)) {}
+      kGarbageCollectionDelay(options_.Get<float>(kGarbageCollectionDelayId)),
+      kPriorDampBeta(options.Get<float>(kPriorDampBetaId)),
+      kPriorDampMargin(options.Get<float>(kPriorDampMarginId)),
+      kPriorDampMinVisits(options.Get<int>(kPriorDampMinVisitsId)),
+      kPriorDampRampK(options.Get<float>(kPriorDampRampKId)),
+      kPriorDampFloor(options.Get<float>(kPriorDampFloorId)) {}
 
 SearchParams::SearchParams(const OptionsDict& options)
     : BaseSearchParams(options),
