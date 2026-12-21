@@ -278,13 +278,12 @@ if get_option('build_backends')
   if get_option('blas')
     if get_option('mkl') and mkl_lib.found()
       mkl_inc = get_option('mkl_include')
-      if run_command('scripts/checkdir.py', mkl_inc, check : false).returncode() == 0
+      if fs.is_dir(mkl_inc)
         includes += include_directories(mkl_inc)
       endif
-      if cc.has_header('mkl.h')
-        add_project_arguments(['-DUSE_MKL', '-DUSE_BLAS'], language : 'cpp')
-        deps += [ mkl_lib ]
-      endif
+      cc.has_header('mkl.h', required: true, include_directories: includes)
+      add_project_arguments(['-DUSE_MKL', '-DUSE_BLAS'], language : 'cpp')
+      deps += [ mkl_lib ]
 
     elif get_option('dnnl') and dnnl_lib.found()
       add_project_arguments(['-DUSE_DNNL', '-DUSE_BLAS'], language : 'cpp')
@@ -337,7 +336,7 @@ if get_option('build_backends')
         if not ispc_native_only
           outputnames += ['@BASENAME@_sse2.obj', '@BASENAME@_sse4.obj',
                           '@BASENAME@_avx.obj', '@BASENAME@_avx2.obj',
-                          '@BASENAME@_avx512knl.obj', '@BASENAME@_avx512skx.obj' ]
+                          '@BASENAME@_avx512skx.obj' ]
         endif
       else
         ispc_extra_args += ['--pic']
@@ -345,10 +344,10 @@ if get_option('build_backends')
         if not ispc_native_only
           outputnames += ['@BASENAME@_sse2.o', '@BASENAME@_sse4.o',
                           '@BASENAME@_avx.o', '@BASENAME@_avx2.o',
-                          '@BASENAME@_avx512knl.o', '@BASENAME@_avx512skx.o' ]
+                          '@BASENAME@_avx512skx.o' ]
         endif
       endif
-      ispc_target = 'sse2-i32x8,sse4-i32x8,avx1-i32x8,avx2-i32x8,avx512knl-i32x16,avx512skx-i32x16'
+      ispc_target = 'sse2-i32x8,sse4-i32x8,avx1-i32x8,avx2-i32x8,avx512skx-i32x16'
 
       if host_machine.system() == 'android'
         ispc_extra_args += ['--target-os=android']
@@ -670,7 +669,7 @@ if get_option('build_backends')
     hipcc = find_program('hipcc', '/opt/rocm/bin/hipcc', required: true)
 
     hip_libdirs = get_option('hip_libdirs')
-    hip_args = []
+    hip_args = ['-D__HIP_PLATFORM_AMD__']
     hip_includes = []
     hip_deps = []
     foreach hip_include : get_option('hip_include')
@@ -885,14 +884,28 @@ if get_option('build_backends')
       if get_option('sycl') == 'l0'
         message('Building SYCL for the L0 backend')
         add_project_arguments('-DMKL_ILP64', language : 'cpp')
-        deps += cc.find_library('mkl_sycl', required: true)
+        # oneapi/mkl.hpp is not always found in the default icx headers.
+        mkl_include = get_option('mkl_include')
+        if fs.is_dir(mkl_include)
+          includes += include_directories(mkl_include)
+        endif
+        cc.has_header('oneapi/mkl.hpp', required: true, include_directories: includes)
+        # Various sycl versions ship with different libraries.
+        mkl_sycl_dep = cc.find_library('mkl_sycl_blas_dll', required: false)
+        if not mkl_sycl_dep.found()
+          mkl_sycl_dep = cc.find_library('mkl_sycl', required: false)
+          if not mkl_sycl_dep.found()
+            mkl_sycl_dep = cc.find_library('mkl_sycl_dll', required: true)
+          endif
+        endif
+        deps += mkl_sycl_dep
         deps += cc.find_library('mkl_intel_ilp64', required: true)
         deps += cc.find_library('mkl_sequential', required: true)
         deps += cc.find_library('mkl_core', required: true)
         deps += cc.find_library('OpenCL', required: true)
       elif get_option('sycl') == 'amd'
         hip_libdirs = get_option('hip_libdirs')
-        hip_args = []
+        hip_args = ['-D__HIP_PLATFORM_AMD__']
         foreach hip_include : get_option('hip_include')
           if run_command('scripts/checkdir.py', hip_include, check : false).returncode() == 0
             includes += include_directories(hip_include, is_system: true)
@@ -1165,6 +1178,13 @@ if get_option('gtest')
     include_directories: includes, link_with: lc0_lib,
     dependencies: [gtest]
   ), args: '--gtest_output=xml:encoder.xml', timeout: 90)
+
+  test('DemuxTest',
+    executable('network_demux_test',
+               'src/neural/backends/network_demux_test.cc',
+               'src/neural/backends/network_demux.cc', pb_files,
+    include_directories: includes, link_with: lc0_lib, dependencies: gtest),
+    args: '--gtest_output=xml:network_demux.xml', timeout: 90)
 
   test('EngineTest',
     executable('engine_test', 'src/engine_test.cc', 'src/engine.cc',
