@@ -301,12 +301,9 @@ class CudaNetwork : public Network {
         // (SM 5.3 and 6.2). SM 6.1 GPUs also have FP16, but slower than FP32.
         ;
       } else if (deviceProp.major >= 7) {
-        // Some GPUs (GTX 16xx) are SM 7.5 but don't have tensor cores
-        // enabling TENSOR_OP_MATH for them works but is very very slow
-        // (likely because the system emulates it).
-        if (!strstr(deviceProp.name, "GTX 16")) {
-          has_tensor_cores_ = true;
-        }
+        // Some Turing GPUs (GTX 16xx, Quadro T2000, ...) don't have tensor
+        // cores, see GpuHasTensorCores().
+        has_tensor_cores_ = GpuHasTensorCores(deviceProp);
       } else {
         throw Exception("Your GPU doesn't support FP16");
       }
@@ -324,21 +321,20 @@ class CudaNetwork : public Network {
                                                 cudaEventDisableTiming));
       ReportCUBLASErrors(cublasCreate(&cublas_));
       ReportCUBLASErrors(cublasSetStream(cublas_, compute_stream_));
-#if !defined(USE_HIP) && CUDART_VERSION < 11010
-      // CUBLAS_TENSOR_OP_MATH was deprecated in CUDA 11.0 while using
-      // CUBLAS_PEDANTIC_MATH was a workaround for a TU11x bug (apparently
-      // fixed in CUDA 11.1) and hipBLAS has no equivalent.
+#if !defined(USE_HIP)
+      // hipBLAS has no equivalent of the math modes below.
+#if CUDART_VERSION < 11010
       if (has_tensor_cores_)
         ReportCUBLASErrors(cublasSetMathMode(
             cublas_,
             CUBLAS_TENSOR_OP_MATH));  // Deprecated on CUDA 11.0 and later
-      else if (fp16)
-        ReportCUBLASErrors(cublasSetMathMode(
-            cublas_,
-            CUBLAS_PEDANTIC_MATH));  // Explicitly set PEDANTIC_MATH mode to
-                                     // avoid cublas bug of making use of tensor
-                                     // core math on TU11x GPUs that don't
-                                     // support it.
+#endif
+      // By default cuBLAS uses tensor core math for fp16 GEMMs even on TU11x
+      // GPUs that don't have tensor cores, which is very slow. This is still
+      // the case with CUDA 13 (hgemm ~12x slower on a Quadro T2000), so
+      // explicitly set PEDANTIC_MATH for them.
+      if (fp16 && !has_tensor_cores_)
+        ReportCUBLASErrors(cublasSetMathMode(cublas_, CUBLAS_PEDANTIC_MATH));
 #endif
     }
 
