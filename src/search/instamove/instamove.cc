@@ -76,19 +76,14 @@ class InstamoveSearch : public SearchBase {
                            const std::atomic<bool>& cancellation_requested) = 0;
 
   void SetPosition(const GameState& game_state) final {
+    // StopSearch() doesn't wait for the worker, which may still be reading the
+    // old position.
+    AbortAndJoinWorker();
     game_state_ = game_state;
   }
 
   void StartSearch(const GoParams& go_params) final {
-    if (worker_.joinable()) {
-      {
-        std::lock_guard<std::mutex> lock(response_mutex_);
-        cancellation_requested_.store(true, std::memory_order_relaxed);
-        responded_bestmove_.store(true, std::memory_order_relaxed);
-      }
-      responded_cv_.notify_all();
-      worker_.join();
-    }
+    AbortAndJoinWorker();
 
     const MoveList legal_moves =
         game_state_.CurrentPosition().GetBoard().GenerateLegalMoves();
@@ -128,6 +123,10 @@ class InstamoveSearch : public SearchBase {
       responded_bestmove_.store(true, std::memory_order_relaxed);
     }
     responded_cv_.notify_all();
+  }
+  void AbortAndJoinWorker() {
+    AbortSearch();
+    if (worker_.joinable()) worker_.join();
   }
   void RespondBestMove() {
     std::lock_guard<std::mutex> lock(response_mutex_);
@@ -177,15 +176,7 @@ class InstamoveSearch : public SearchBase {
   void StartClock() final {}
 
  protected:
-  void Shutdown() {
-    {
-      std::lock_guard<std::mutex> lock(response_mutex_);
-      cancellation_requested_.store(true, std::memory_order_relaxed);
-      responded_bestmove_.store(true, std::memory_order_relaxed);
-    }
-    responded_cv_.notify_all();
-    if (worker_.joinable()) worker_.join();
-  }
+  void Shutdown() { AbortAndJoinWorker(); }
 
   void PublishBestMoveAndOutputThinkingInfoIfActive(
       Move bestmove, std::vector<ThinkingInfo>* infos) {

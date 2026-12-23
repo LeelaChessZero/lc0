@@ -566,6 +566,42 @@ TEST(ValueHeadSearch, StartIsNonBlockingAndStopCancelsEvaluation) {
   EXPECT_EQ(responder.bestmove_count(), 1u);
 }
 
+TEST(ValueHeadSearch, SetPositionWaitsForStoppedSearchToFinish) {
+  SearchFactory* factory = SearchManager::Get()->GetFactoryByName("valuehead");
+  ASSERT_NE(factory, nullptr);
+
+  OptionsParser parser;
+  factory->PopulateParams(&parser);
+  const OptionsDict& options = parser.GetOptionsDict();
+  BlockingEvaluation blocking_evaluation;
+  FunctionBackend backend(
+      [&](std::span<const Position>) { return blocking_evaluation.Evaluate(); },
+      1);
+  CapturingResponder responder;
+  std::unique_ptr<SearchBase> search =
+      factory->CreateSearch(&responder, &options);
+  search->SetBackend(&backend);
+  search->SetPosition(MakeGameState(ChessBoard::kStartposFen, {}));
+
+  search->StartSearch(GoParams{});
+  ASSERT_TRUE(blocking_evaluation.WaitUntilEntered());
+  search->StopSearch();
+  EXPECT_EQ(responder.bestmove_count(), 1u);
+
+  // The stopped search still reads the old position.
+  std::atomic<bool> position_set{false};
+  std::thread setter([&] {
+    search->SetPosition(MakeGameState(ChessBoard::kStartposFen, {"e2e4"}));
+    position_set = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_FALSE(position_set);
+
+  blocking_evaluation.Release();
+  setter.join();
+  EXPECT_EQ(responder.bestmove_count(), 1u);
+}
+
 TEST(ValueHeadSearch, AbortCancelsWithoutResponding) {
   SearchFactory* factory = SearchManager::Get()->GetFactoryByName("valuehead");
   ASSERT_NE(factory, nullptr);
