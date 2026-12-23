@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -85,6 +86,7 @@ class InstamoveSearch : public SearchBase {
         cancellation_requested_.store(true, std::memory_order_relaxed);
         responded_bestmove_.store(true, std::memory_order_relaxed);
       }
+      responded_cv_.notify_all();
       worker_.join();
     }
 
@@ -104,6 +106,14 @@ class InstamoveSearch : public SearchBase {
     }
   }
   void WaitSearch() final {
+    {
+      // Without a time limit (go infinite, go ponder) the search is only over
+      // once it's stopped or aborted.
+      std::unique_lock<std::mutex> lock(response_mutex_);
+      responded_cv_.wait(lock, [&] {
+        return responded_bestmove_.load(std::memory_order_relaxed);
+      });
+    }
     if (worker_.joinable()) worker_.join();
   }
   void StopSearch() final {
@@ -112,9 +122,12 @@ class InstamoveSearch : public SearchBase {
     RespondBestMoveLocked();
   }
   void AbortSearch() final {
-    std::lock_guard<std::mutex> lock(response_mutex_);
-    cancellation_requested_.store(true, std::memory_order_relaxed);
-    responded_bestmove_.store(true, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(response_mutex_);
+      cancellation_requested_.store(true, std::memory_order_relaxed);
+      responded_bestmove_.store(true, std::memory_order_relaxed);
+    }
+    responded_cv_.notify_all();
   }
   void RespondBestMove() {
     std::lock_guard<std::mutex> lock(response_mutex_);
@@ -122,6 +135,7 @@ class InstamoveSearch : public SearchBase {
   }
   void RespondBestMoveLocked() {
     if (responded_bestmove_.exchange(true)) return;
+    responded_cv_.notify_all();
     BestMoveInfo info{bestmove_};
     // TODO Remove this when move will be encoded from white perspective.
     if (game_state_.CurrentPosition().IsBlackToMove()) {
@@ -169,6 +183,7 @@ class InstamoveSearch : public SearchBase {
       cancellation_requested_.store(true, std::memory_order_relaxed);
       responded_bestmove_.store(true, std::memory_order_relaxed);
     }
+    responded_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
   }
 
@@ -186,6 +201,7 @@ class InstamoveSearch : public SearchBase {
  private:
   // Guards bestmove_ and serializes the output.
   std::mutex response_mutex_;
+  std::condition_variable responded_cv_;
   Move bestmove_;
   std::thread worker_;
   std::atomic<bool> cancellation_requested_{false};

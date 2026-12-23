@@ -26,6 +26,7 @@
 */
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -641,11 +642,61 @@ TEST(ValueHeadSearch, BackendFailureDuringInfiniteWaitsForStop) {
   GoParams params;
   params.infinite = true;
   search->StartSearch(params);
-  search->WaitSearch();
+  std::atomic<bool> waited{false};
+  std::thread waiter([&] {
+    search->WaitSearch();
+    waited = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_FALSE(waited);
   EXPECT_EQ(responder.bestmove_count(), 0u);
 
   search->StopSearch();
+  waiter.join();
   EXPECT_EQ(responder.bestmove_count(), 1u);
+}
+
+TEST(ValueHeadSearch, WaitBlocksUntilStopOrAbortWithoutTimeLimit) {
+  SearchFactory* factory = SearchManager::Get()->GetFactoryByName("valuehead");
+  ASSERT_NE(factory, nullptr);
+
+  OptionsParser parser;
+  factory->PopulateParams(&parser);
+  const OptionsDict& options = parser.GetOptionsDict();
+
+  for (const bool ponder : {false, true}) {
+    for (const bool abort : {false, true}) {
+      FunctionBackend backend([](std::span<const Position>) {
+        return EvalResult{.q = 0.0f, .d = 1.0f, .m = 0.0f};
+      });
+      CapturingResponder responder;
+      std::unique_ptr<SearchBase> search =
+          factory->CreateSearch(&responder, &options);
+      search->SetBackend(&backend);
+      search->SetPosition(MakeGameState(ChessBoard::kStartposFen, {}));
+
+      GoParams params;
+      params.infinite = !ponder;
+      params.ponder = ponder;
+      search->StartSearch(params);
+      std::atomic<bool> waited{false};
+      std::thread waiter([&] {
+        search->WaitSearch();
+        waited = true;
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      EXPECT_FALSE(waited);
+      EXPECT_EQ(responder.bestmove_count(), 0u);
+
+      if (abort) {
+        search->AbortSearch();
+      } else {
+        search->StopSearch();
+      }
+      waiter.join();
+      EXPECT_EQ(responder.bestmove_count(), abort ? 0u : 1u);
+    }
+  }
 }
 
 }  // namespace
