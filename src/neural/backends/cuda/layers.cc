@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "cuda_common.h"
+#include "int8_layers.h"
 #include "kernels.h"
 #include "neural/network.h"
 #include "neural/tables/attention_policy_map.h"
@@ -2245,7 +2246,8 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
                                        int num_res_blocks, int input_c,
                                        int max_batch_size,
                                        bool is_pe_dense_embedding,
-                                       bool use_gemm_ex, bool fused_mha)
+                                       bool use_gemm_ex, bool fused_mha,
+                                       bool int8)
     : BaseLayer<DataType>(weights.ip_emb_b.size(), 8, 8, nullptr, false,
                           use_gemm_ex),
       embedding_op_size_(weights.ip_emb_b.size()),
@@ -2316,6 +2318,12 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
         activations_.smolgen_activation, activations_.ffn_activation,
         is_pe_dense_embedding_ ? 1e-3 : 1e-6, use_gemm_ex, use_fused_mha_);
     encoder_weights_.emplace_back(pW);
+  }
+  if constexpr (kHasInt8<DataType>) {
+    if (int8) {
+      int8_ = std::make_shared<Int8Body>(encoder_weights_, weights,
+                                         max_batch_size);
+    }
   }
 }
 
@@ -2495,6 +2503,13 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
   }
 
   // 2. Encoder blocks
+  if constexpr (kHasInt8<DataType>) {
+    if (int8_) {
+      int8_->Eval(N, output_tensor, (DataType*)input, (DataType*)scratch,
+                  buffer1, buffer2, cublas, stream);
+      return;
+    }
+  }
   for (const auto pEnc : encoder_weights_) {
     pEnc->Eval(N, output_tensor, (DataType*)scratch, buffer1, buffer2, cublas,
                stream, offset_pointers);

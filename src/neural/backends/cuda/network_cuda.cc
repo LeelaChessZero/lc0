@@ -33,6 +33,7 @@
 
 #include "cuda_common.h"
 #include "inputs_outputs.h"
+#include "int8_layers.h"
 #include "kernels.h"
 #include "layers.h"
 #include "neural/factory.h"
@@ -310,6 +311,17 @@ class CudaNetwork : public Network {
 #endif
     }
 
+    // int8=true: the encoder blocks are evaluated in INT8 (INT8.md).
+    const bool int8 = options.GetOrDefault<bool>("int8", false);
+    Int8Body* int8_body = nullptr;
+    if (int8 && (!kHasInt8<DataType> || !has_tensor_cores_ || multi_stream_ ||
+                 deviceProp.major * 10 + deviceProp.minor < 75)) {
+      throw Exception(
+          "int8=true needs the fp16 backend, built with the INT8 kernels, a "
+          "GPU with tensor cores and compute capability 7.5 or higher, and "
+          "multi_stream=false.");
+    }
+
     if (!multi_stream_) {
       ReportCUDAErrors(
           cudaStreamCreateWithFlags(&compute_stream_, cudaStreamNonBlocking));
@@ -547,7 +559,8 @@ class CudaNetwork : public Network {
           static_cast<InputEmbedding>(
               file.format().network_format().input_embedding()) ==
               InputEmbedding::INPUT_EMBEDDING_PE_DENSE,
-          use_gemm_ex, use_fused_mha);
+          use_gemm_ex, use_fused_mha, int8);
+      int8_body = attention_body->int8();
       network_.emplace_back(std::move(attention_body));
 
       encoder_last_ = getLastLayer();
@@ -694,6 +707,10 @@ class CudaNetwork : public Network {
     // compute may use it.
     ReportCUDAErrors(cudaDeviceSynchronize());
 
+    if constexpr (kHasInt8<DataType>) {
+      if (int8) CalibrateInt8(int8_body, file, weights);
+    }
+
     if (!options.GetOrDefault("capture_graphs_onload", true)) {
       return;
     }
@@ -725,6 +742,29 @@ class CudaNetwork : public Network {
   }
 
   bool GetGraphCaptureEnabled() const { return enable_graph_capture_; }
+
+  // Evaluates positions from random play, on which the INT8 layers measure the
+  // mean of their inputs.
+  void CalibrateInt8(Int8Body* body, const WeightsFile& file,
+                     const MultiHeadWeights& weights) {
+    if (body == nullptr) {
+      throw Exception("int8=true needs a network with an attention body.");
+    }
+    const bool capture = enable_graph_capture_;
+    enable_graph_capture_ = false;
+    const int batch = std::min(max_batch_size_, 64);
+    auto planes = Int8CalibrationPositions(
+        file.format().network_format().input(), 4 * batch);
+    for (int first = 0; first < 4 * batch; first += batch) {
+      CudaNetworkComputation<DataType> computation(this, wdl_, moves_left_);
+      for (int i = first; i < first + batch; ++i) {
+        computation.AddInput(std::move(planes[i]));
+      }
+      computation.ComputeBlocking();
+    }
+    body->FinishCalibration(weights);
+    enable_graph_capture_ = capture;
+  }
 
   CudaGraphCapture<DataType> BeginCapture(InputsOutputs<DataType>& io) {
     if (!multi_stream_) {

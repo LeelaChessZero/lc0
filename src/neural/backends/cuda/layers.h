@@ -32,6 +32,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <type_traits>
 
 #include "cuda_common.h"
 #include "neural/network_legacy.h"
@@ -45,6 +46,17 @@ typedef void* cudnnHandle_t;
 
 namespace lczero {
 namespace NS_BACKEND {
+
+// INT8 evaluation of the encoder blocks (int8_layers.h), which exists for the
+// fp16 backend if the INT8 kernels are built.
+class Int8Body;
+template <typename DataType>
+inline constexpr bool kHasInt8 =
+#ifdef USE_CUDA_INT8
+    std::is_same_v<DataType, half>;
+#else
+    false;
+#endif
 
 // The Layer objects only hold memory for weights, biases, etc
 // memory for input and output tensors is provided by caller of Eval.
@@ -485,14 +497,17 @@ class AttentionBody : public BaseLayer<DataType> {
   AttentionBody(const MultiHeadWeights& weights, void* scratch,
                 Activations activations, int num_res_blocks, int input_c,
                 int max_batch_size, bool is_pe_dense_embedding,
-                bool use_gemm_ex, bool fused_mha);
+                bool use_gemm_ex, bool fused_mha, bool int8);
   ~AttentionBody();
   void Eval(int N, DataType* output, const DataType* input,
             const DataType* input2, void* scratch, size_t scratch_size,
             cudnnHandle_t cudnn, cublasHandle_t cublas, cudaStream_t stream,
             DataType*** = nullptr) override;
+  // Null without int8.
+  Int8Body* int8() const { return int8_.get(); }
 
  private:
+  std::shared_ptr<Int8Body> int8_;
   // GPU allocations to hold various weights used by the attention net body.
   DataType *ip_emb_pre_w_, *ip_emb_pre_b_;  // input position preprocessing weights.
   DataType *ip_emb_w_, *ip_emb_b_;          // "embedding" layer in net body
