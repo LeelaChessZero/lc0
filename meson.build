@@ -209,7 +209,7 @@ files += [
 includes += include_directories('src')
 
 deps += dependency('absl_flat_hash_map', 'absl', modules:['absl::flat_hash_map'],
-                   include_type: 'system',
+                   include_type: 'system', version: '>=20220623',
                    fallback: ['abseil-cpp', 'absl_container_dep'],
                    default_options : ['warning_level=0', 'cpp_std=c++20'])
 
@@ -336,7 +336,7 @@ if get_option('build_backends')
         if not ispc_native_only
           outputnames += ['@BASENAME@_sse2.obj', '@BASENAME@_sse4.obj',
                           '@BASENAME@_avx.obj', '@BASENAME@_avx2.obj',
-                          '@BASENAME@_avx512knl.obj', '@BASENAME@_avx512skx.obj' ]
+                          '@BASENAME@_avx512skx.obj' ]
         endif
       else
         ispc_extra_args += ['--pic']
@@ -344,10 +344,10 @@ if get_option('build_backends')
         if not ispc_native_only
           outputnames += ['@BASENAME@_sse2.o', '@BASENAME@_sse4.o',
                           '@BASENAME@_avx.o', '@BASENAME@_avx2.o',
-                          '@BASENAME@_avx512knl.o', '@BASENAME@_avx512skx.o' ]
+                          '@BASENAME@_avx512skx.o' ]
         endif
       endif
-      ispc_target = 'sse2-i32x8,sse4-i32x8,avx1-i32x8,avx2-i32x8,avx512knl-i32x16,avx512skx-i32x16'
+      ispc_target = 'sse2-i32x8,sse4-i32x8,avx1-i32x8,avx2-i32x8,avx512skx-i32x16'
 
       if host_machine.system() == 'android'
         ispc_extra_args += ['--target-os=android']
@@ -694,7 +694,7 @@ __m256i f(__m256i a, __m256i b, __m256i c) { return _mm256_dpbusd_avx_epi32(a, b
     hipcc = find_program('hipcc', '/opt/rocm/bin/hipcc', required: true)
 
     hip_libdirs = get_option('hip_libdirs')
-    hip_args = []
+    hip_args = ['-D__HIP_PLATFORM_AMD__']
     hip_includes = []
     hip_deps = []
     foreach hip_include : get_option('hip_include')
@@ -908,6 +908,9 @@ __m256i f(__m256i a, __m256i b, __m256i c) { return _mm256_dpbusd_avx_epi32(a, b
 
       if get_option('sycl') == 'l0'
         message('Building SYCL for the L0 backend')
+        # One device image per kernel: the GPU driver compiles an image the
+        # first time one of its kernels runs, so it compiles only those used.
+        add_project_link_arguments('-fsycl-device-code-split=per_kernel', language : 'cpp')
         add_project_arguments('-DMKL_ILP64', language : 'cpp')
         # oneapi/mkl.hpp is not always found in the default icx headers.
         mkl_include = get_option('mkl_include')
@@ -930,7 +933,7 @@ __m256i f(__m256i a, __m256i b, __m256i c) { return _mm256_dpbusd_avx_epi32(a, b
         deps += cc.find_library('OpenCL', required: true)
       elif get_option('sycl') == 'amd'
         hip_libdirs = get_option('hip_libdirs')
-        hip_args = []
+        hip_args = ['-D__HIP_PLATFORM_AMD__']
         foreach hip_include : get_option('hip_include')
           if run_command('scripts/checkdir.py', hip_include, check : false).returncode() == 0
             includes += include_directories(hip_include, is_system: true)
@@ -1291,7 +1294,7 @@ if get_option('python_bindings')
     ] + files,
     include_directories: [includes],
     dependencies: [cpython, pybind11_dep] + deps,
-    objects: blas_vnni_objects,
+    objects: backend_objects,
     cpp_args: ['-fvisibility=hidden'],
     subdir: 'lczero',
     install: true)

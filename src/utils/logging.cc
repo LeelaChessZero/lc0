@@ -28,7 +28,7 @@
 #include "utils/logging.h"
 
 #include <version>
-#if __cpp_lib_format >= 201907L
+#if __cpp_lib_format >= 201907L && __cpp_lib_chrono >= 201907L
 #include <chrono>
 #include <format>
 #endif
@@ -106,7 +106,7 @@ std::chrono::time_point<std::chrono::system_clock> SteadyClockToSystemClock(
 }
 
 namespace {
-#if __cpp_lib_format >= 201907L
+#if __cpp_lib_format >= 201907L && __cpp_lib_chrono >= 201907L
 const std::chrono::time_zone* GetCurrentTimeZone() {
   try {
     return std::chrono::current_zone();
@@ -120,7 +120,7 @@ const std::chrono::time_zone* GetCurrentTimeZone() {
 
 std::string FormatTime(
     std::chrono::time_point<std::chrono::system_clock> time) {
-#if __cpp_lib_format >= 201907L
+#if __cpp_lib_format >= 201907L && __cpp_lib_chrono >= 201907L
   static auto* zone = GetCurrentTimeZone();
   return zone ? std::format("{0:%m%d %T}", zone->to_local(time))
               : std::format("{0:%m%d %T}", time);
