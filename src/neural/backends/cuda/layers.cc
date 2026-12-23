@@ -2288,11 +2288,13 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
     embedding_ffn_size_ = weights.ip_emb_ffn.dense2_b.size();
     embedding_ffn_dff_ = weights.ip_emb_ffn.dense1_b.size();
   } else {
-    size_t size = 64 * kNumPosEncodingChannels * sizeof(float);
-    ReportCUDAErrors(cudaMalloc(&pos_encoding_, size));
+    constexpr int kNumElements = 64 * kNumPosEncodingChannels;
     ReportCUDAErrors(
-        cudaMemcpy(scratch, kPosEncoding, size, cudaMemcpyHostToDevice));
-    copyTypeConverted(pos_encoding_, (float*)scratch, size, 0);
+        cudaMalloc(&pos_encoding_, kNumElements * sizeof(DataType)));
+    ReportCUDAErrors(cudaMemcpy(scratch, kPosEncoding,
+                                kNumElements * sizeof(float),
+                                cudaMemcpyHostToDevice));
+    copyTypeConverted(pos_encoding_, (float*)scratch, kNumElements, 0);
   }
 
   if (has_gating_) {

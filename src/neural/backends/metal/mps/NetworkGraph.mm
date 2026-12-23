@@ -207,6 +207,12 @@ static const NSInteger kMinSubBatchSize = 20;
 
     // Create execution descriptor with block to update results for each iteration.
     MPSGraphExecutionDescriptor * executionDescriptor = [[MPSGraphExecutionDescriptor alloc] init];
+    MPSGraphCompilationDescriptor * compilationDescriptor = [[MPSGraphCompilationDescriptor alloc] init];
+    // Keep graph placement on the GPU to avoid misleading ANE import failures
+    // for unsupported transformer graphs. Use MPSGraphOptimizationLevel1 to
+    // try ANE placement.
+    compilationDescriptor.optimizationLevel = MPSGraphOptimizationLevel0;
+    executionDescriptor.compilationDescriptor = compilationDescriptor;
     executionDescriptor.completionHandler = ^(MPSGraphTensorDataDictionary * resultDictionary, NSError * _Nullable error) {
         if (error) {
             NSLog(@"Error occurred during execution: %@", error);
@@ -1074,7 +1080,7 @@ static const NSInteger kMinSubBatchSize = 20;
     slice = [self sliceTensor:slice dimension:2 start:56 length:8 name:[NSString stringWithFormat:@"%@/slice_policy_2", label]];
     slice = [self reshapeTensor:slice withShape:@[@(-1), @64] name:[NSString stringWithFormat:@"%@/slice_reshape", label]];
     slice = [self broadcastByStackingTensor:slice axis:2 times:3 name:[NSString stringWithFormat:@"%@/slice_broadcast", label]];
-    slice = [self transposeTensor:slice dimension:1 withDimension:2 name:[NSString stringWithFormat:@"%@/slice_transpose", label]];
+    slice = [self reshapeTensor:slice withShape:@[@(-1), @3, @64] name:[NSString stringWithFormat:@"%@/slice_broadcast_reshape", label]];
 
     promo = [self additionWithPrimaryTensor:promo secondaryTensor:slice name:[NSString stringWithFormat:@"%@/offset_add", label]];
 
