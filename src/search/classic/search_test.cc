@@ -204,7 +204,8 @@ TEST_P(SearchContemptTest, AccurateModelInPlayMode) {
 
 TEST_P(SearchContemptTest, PreservesTerminalMateScore) {
   position_.startpos = Position::FromFen("7k/5Q2/6K1/8/8/8/8/8 w - - 0 1");
-  EXPECT_EQ(Go(50, {}).at(0).mate, 1);
+  // Equal policies are visited in an STL-dependent order, so limit the moves.
+  EXPECT_EQ(Go(50, {"f7f2", "f7g7"}).at(0).mate, 1);
 }
 
 TEST_P(SearchContemptTest, TwoFoldDraws) {
