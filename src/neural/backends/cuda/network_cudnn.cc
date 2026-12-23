@@ -44,7 +44,7 @@
 // #define DEBUG_RAW_NPS
 
 namespace lczero {
-using namespace cudnn_backend;
+using namespace NS_BACKEND;
 
 template <typename DataType>
 class CudnnNetwork;
@@ -220,10 +220,10 @@ class CudnnNetwork : public Network {
         // gemm algorithm.
         // Supported on Volta and Turing (and hopefully future GPUs too).
 
-        // Some GPUs (GTX 16xx) are SM 7.5 but don't have tensor cores
-        // enabling TENSOR_OP_MATH or nhwc_ layout for them works but is
-        // very very slow (likely because the system emulates it).
-        if (!strstr(deviceProp.name, "GTX 16")) {
+        // Some Turing GPUs (GTX 16xx, Quadro T2000, ...) don't have tensor
+        // cores. Enabling TENSOR_OP_MATH or nhwc_ layout for them works but
+        // is very very slow, see GpuHasTensorCores().
+        if (GpuHasTensorCores(deviceProp)) {
           hasTensorCores = true;
           nhwc_ = true;
         }
@@ -679,13 +679,21 @@ class CudnnNetwork : public Network {
          << " bytes of GPU memory to run the network";
 #endif
 
+    // Make sure that weight upload has stopped using scratch memory before
+    // compute may use it.
+    ReportCUDAErrors(cudaDeviceSynchronize());
+
+    if (!options.GetOrDefault("capture_graphs_onload", true)) {
+      return;
+    }
+
     // pre-allocate cuda graphs for search threads
     auto allocateCudaGraphs = [&] {
       CudnnNetworkComputation<DataType> comp(this, wdl_, moves_left_);
       comp.AddInput(InputPlanes{(size_t)kNumInputPlanes});
       // Make sure cublas is initialized in this thread.
       comp.ComputeBlocking();
-      for (int i = 0; i < GetMiniBatchSize(); i++) {
+      for (int i = 1; i < GetMiniBatchSize(); i++) {
         comp.AddInput(InputPlanes{(size_t)kNumInputPlanes});
         auto lock = LockEval();
         comp.CaptureGraph(std::move(lock));
