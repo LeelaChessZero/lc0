@@ -57,6 +57,23 @@ TEST(OptionsParser, FloatOptionCheckValueConstraints) {
   EXPECT_THROW(options.SetUciOption("float-test-a", "100.0"), Exception);
 }
 
+TEST(OptionsParser, FloatOptionRejectsMalformedValues) {
+  OptionsParser options;
+  const OptionId id{"float-test-a", "float-test-a", "help", 'a'};
+  options.Add<FloatOption>(id, 0.0f, 100.0f) = 50.0f;
+
+  EXPECT_NO_THROW(options.SetUciOption("float-test-a", "2.5"));
+  EXPECT_NO_THROW(options.SetUciOption("float-test-a", "1e1"));
+  EXPECT_THROW(options.SetUciOption("float-test-a", "nan"), Exception);
+  EXPECT_THROW(options.SetUciOption("float-test-a", "inf"), Exception);
+  EXPECT_THROW(options.SetUciOption("float-test-a", "2,5"), Exception);
+  EXPECT_THROW(options.SetUciOption("float-test-a", "1.5abc"), Exception);
+  EXPECT_THROW(options.SetUciOption("float-test-a", "abc"), Exception);
+  EXPECT_THROW(options.SetUciOption("float-test-a", ""), Exception);
+  EXPECT_THROW(options.SetUciOption("float-test-a", "1e999"), Exception);
+  EXPECT_EQ(options.GetOptionsDict().Get<float>(id), 10.0f);
+}
+
 TEST(OptionsParser, FloatOptionHelpShowsSmallDefaultsAndBounds) {
   OptionsParser options;
   const OptionId id{"slope", "Slope", "help"};
