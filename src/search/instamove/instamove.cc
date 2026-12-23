@@ -91,11 +91,8 @@ class InstamoveSearch : public SearchBase {
     const MoveList legal_moves =
         game_state_.CurrentPosition().GetBoard().GenerateLegalMoves();
     {
-      std::lock_guard<std::mutex> lock(bestmove_mutex_);
-      bestmove_ = legal_moves.empty() ? Move{} : legal_moves.front();
-    }
-    {
       std::lock_guard<std::mutex> lock(response_mutex_);
+      bestmove_ = legal_moves.empty() ? Move{} : legal_moves.front();
       cancellation_requested_.store(false, std::memory_order_relaxed);
       responded_bestmove_.store(false, std::memory_order_relaxed);
     }
@@ -125,12 +122,7 @@ class InstamoveSearch : public SearchBase {
   }
   void RespondBestMoveLocked() {
     if (responded_bestmove_.exchange(true)) return;
-    Move bestmove;
-    {
-      std::lock_guard<std::mutex> lock(bestmove_mutex_);
-      bestmove = bestmove_;
-    }
-    BestMoveInfo info{bestmove};
+    BestMoveInfo info{bestmove_};
     // TODO Remove this when move will be encoded from white perspective.
     if (game_state_.CurrentPosition().IsBlackToMove()) {
       info.bestmove.Flip();
@@ -156,12 +148,11 @@ class InstamoveSearch : public SearchBase {
   }
 
   void PublishBestMoveIfActive(Move bestmove) {
-    std::lock_guard<std::mutex> response_lock(response_mutex_);
+    std::lock_guard<std::mutex> lock(response_mutex_);
     if (cancellation_requested_.load(std::memory_order_relaxed) ||
         responded_bestmove_.load(std::memory_order_relaxed)) {
       return;
     }
-    std::lock_guard<std::mutex> bestmove_lock(bestmove_mutex_);
     bestmove_ = bestmove;
   }
 
@@ -188,17 +179,14 @@ class InstamoveSearch : public SearchBase {
         responded_bestmove_.load(std::memory_order_relaxed)) {
       return;
     }
-    {
-      std::lock_guard<std::mutex> bestmove_lock(bestmove_mutex_);
-      bestmove_ = bestmove;
-    }
+    bestmove_ = bestmove;
     uci_responder_->OutputThinkingInfo(infos);
   }
 
  private:
-  Move bestmove_;
-  std::mutex bestmove_mutex_;
+  // Guards bestmove_ and serializes the output.
   std::mutex response_mutex_;
+  Move bestmove_;
   std::thread worker_;
   std::atomic<bool> cancellation_requested_{false};
   std::atomic<bool> responded_bestmove_{true};
