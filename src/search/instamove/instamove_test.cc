@@ -344,6 +344,31 @@ TEST(ValueHeadSearch, GoDepthRunsFixedDepthMinimax) {
   EXPECT_EQ(result.infos.front().nodes, 420);
   EXPECT_EQ(result.evaluations, 400u);
   EXPECT_EQ(result.computations, 1u);
+  ASSERT_EQ(result.infos.front().pv.size(), 2u);
+  EXPECT_EQ(result.infos.front().pv[0].ToString(false), "d2d4");
+}
+
+TEST(ValueHeadSearch, ReportsPrincipalVariationFromWhitePerspective) {
+  const std::string fen =
+      "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1";
+  const std::string e5_fen = FenAfterMoves(fen, {"e7e5"});
+  const std::string e5_nf3_fen = FenAfterMoves(fen, {"e7e5", "g1f3"});
+  const SearchResult result = RunValueHeadSearch(
+      fen,
+      [=](std::span<const Position> positions) {
+        const float q = PositionToFen(positions[1]) != e5_fen ? -0.9f
+                        : PositionToFen(positions.back()) == e5_nf3_fen
+                            ? -0.5f
+                            : -0.3f;
+        return EvalResult{.q = q, .d = 0.1f, .m = 0.0f};
+      },
+      1, 2);
+
+  EXPECT_EQ(result.bestmove, "e7e5");
+  ASSERT_EQ(result.infos.size(), 1u);
+  ASSERT_EQ(result.infos.front().pv.size(), 2u);
+  EXPECT_EQ(result.infos.front().pv[0].ToString(false), "e7e5");
+  EXPECT_EQ(result.infos.front().pv[1].ToString(false), "g1f3");
 }
 
 TEST(ValueHeadSearch, UsesConfiguredDepthWithoutGoDepth) {

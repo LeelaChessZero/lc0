@@ -287,15 +287,16 @@ class ValueHeadSearch : public InstamoveSearch {
     }
 
     if (!ResolveScore(&tree->root, cancellation_requested)) return Move{};
-    SearchNode* best_child = tree->root.children.front().get();
-    Score best_score = FlipScore(best_child->score);
-    for (size_t i = 1; i < tree->root.children.size(); ++i) {
-      if (IsCancellationRequested(cancellation_requested)) return Move{};
-      Score candidate = FlipScore(tree->root.children[i]->score);
-      if (IsBetter(candidate, best_score)) {
-        best_child = tree->root.children[i].get();
-        best_score = candidate;
-      }
+    const SearchNode* best_child = tree->root.best_child;
+    const Score& best_score = tree->root.score;
+
+    // TODO Remove the flip when moves will be encoded from white perspective.
+    std::vector<Move> pv;
+    bool black_to_move = root_history.IsBlackToMove();
+    for (const SearchNode* node = best_child; node; node = node->best_child) {
+      pv.push_back(node->move);
+      if (black_to_move) pv.back().Flip();
+      black_to_move = !black_to_move;
     }
 
     auto to_int = [](double x) { return static_cast<int>(std::round(x)); };
@@ -318,7 +319,8 @@ class ValueHeadSearch : public InstamoveSearch {
                            .w = to_int(500 * (1 + best_score.q - best_score.d)),
                            .d = to_int(1000 * best_score.d),
                            .l = to_int(500 * (1 - best_score.q - best_score.d)),
-                       })}};
+                       }),
+         .pv = std::move(pv)}};
     PublishBestMoveAndOutputThinkingInfoIfActive(best_child->move, &infos);
     return best_child->move;
   }
@@ -340,6 +342,8 @@ class ValueHeadSearch : public InstamoveSearch {
     Move move;
     bool needs_evaluation = false;
     std::vector<std::unique_ptr<SearchNode>> children;
+    // Set by ResolveScore().
+    const SearchNode* best_child = nullptr;
   };
 
   struct SearchTree {
@@ -391,13 +395,17 @@ class ValueHeadSearch : public InstamoveSearch {
       return false;
     }
     node->score = FlipScore(node->children.front()->score);
+    node->best_child = node->children.front().get();
     for (size_t i = 1; i < node->children.size(); ++i) {
       if (IsCancellationRequested(cancellation_requested)) return false;
       if (!ResolveScore(node->children[i].get(), cancellation_requested)) {
         return false;
       }
       Score candidate = FlipScore(node->children[i]->score);
-      if (IsBetter(candidate, node->score)) node->score = candidate;
+      if (IsBetter(candidate, node->score)) {
+        node->score = candidate;
+        node->best_child = node->children[i].get();
+      }
     }
     return true;
   }
