@@ -445,7 +445,7 @@ TEST(ValueHeadSearch, ReturnsLegalMoveWhenDepthOneExceedsLimit) {
       },
       2, std::nullopt, 1);
 
-  const ChessBoard& board =
+  const ChessBoard board =
       Position::FromFen(ChessBoard::kStartposFen).GetBoard();
   const Move move = board.ParseMove(result.bestmove);
   const MoveList legal_moves = board.GenerateLegalMoves();
@@ -567,7 +567,7 @@ TEST(ValueHeadSearch, BackendFailureReturnsLegalMoveOnlyOnce) {
   EXPECT_NO_THROW(search->StartSearch(GoParams{}));
   search->WaitSearch();
   EXPECT_EQ(responder.bestmove_count(), 1u);
-  const ChessBoard& board =
+  const ChessBoard board =
       Position::FromFen(ChessBoard::kStartposFen).GetBoard();
   const MoveList legal_moves = board.GenerateLegalMoves();
   EXPECT_NE(
