@@ -74,6 +74,9 @@ class InstamoveSearch : public SearchBase {
   virtual Move GetBestMove(const GameState& game_state,
                            const GoParams& go_params,
                            const std::atomic<bool>& cancellation_requested) = 0;
+  // Called from StartSearch() before the worker thread is started. Options
+  // must be read here, as they can change while the worker is running.
+  virtual void PrepareSearch(const GoParams&) {}
 
   void SetPosition(const GameState& game_state) final {
     // StopSearch() doesn't wait for the worker, which may still be reading the
@@ -84,6 +87,7 @@ class InstamoveSearch : public SearchBase {
 
   void StartSearch(const GoParams& go_params) final {
     AbortAndJoinWorker();
+    PrepareSearch(go_params);
 
     const MoveList legal_moves =
         game_state_.CurrentPosition().GetBoard().GenerateLegalMoves();
@@ -240,13 +244,18 @@ class ValueHeadSearch : public InstamoveSearch {
       : InstamoveSearch(responder), options_(options) {}
   ~ValueHeadSearch() override { Shutdown(); }
 
-  Move GetBestMove(const GameState& game_state, const GoParams& go_params,
-                   const std::atomic<bool>& cancellation_requested) final {
-    if (IsCancellationRequested(cancellation_requested)) return Move{};
-    const int requested_depth = std::clamp(
+  void PrepareSearch(const GoParams& go_params) final {
+    requested_depth_ = std::clamp(
         go_params.depth.value_or(options_->Get<int>(kValueHeadDepthId)), 1,
         kMaximumValueHeadDepth);
-    const int64_t max_nodes = options_->Get<int>(kValueHeadMaxNodesId);
+    max_nodes_ = options_->Get<int>(kValueHeadMaxNodesId);
+  }
+
+  Move GetBestMove(const GameState& game_state, const GoParams&,
+                   const std::atomic<bool>& cancellation_requested) final {
+    if (IsCancellationRequested(cancellation_requested)) return Move{};
+    const int requested_depth = requested_depth_;
+    const int64_t max_nodes = max_nodes_;
 
     const PositionHistory root_history = MakeHistory(game_state);
 
@@ -489,6 +498,9 @@ class ValueHeadSearch : public InstamoveSearch {
   }
 
   const OptionsDict* options_;
+  // Set by PrepareSearch().
+  int requested_depth_ = kDefaultValueHeadDepth;
+  int64_t max_nodes_ = kDefaultValueHeadMaxNodes;
 };
 
 class PolicyHeadFactory : public SearchFactory {
