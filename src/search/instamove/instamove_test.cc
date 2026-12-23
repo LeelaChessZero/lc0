@@ -267,7 +267,8 @@ struct SearchResult {
 SearchResult RunValueHeadSearch(
     const std::string& fen, EvaluationFunction evaluator,
     std::optional<int> configured_depth = std::nullopt,
-    std::optional<int> go_depth = std::nullopt, int max_nodes = 10000) {
+    std::optional<int> go_depth = std::nullopt, int max_nodes = 10000,
+    const std::vector<std::string>& moves = {}) {
   SearchFactory* factory = SearchManager::Get()->GetFactoryByName("valuehead");
   EXPECT_NE(factory, nullptr);
 
@@ -284,7 +285,7 @@ SearchResult RunValueHeadSearch(
   std::unique_ptr<SearchBase> search =
       factory->CreateSearch(&responder, &options);
   search->SetBackend(&backend);
-  search->SetPosition(MakeGameState(fen, {}));
+  search->SetPosition(MakeGameState(fen, moves));
 
   GoParams params;
   params.depth = go_depth;
@@ -389,6 +390,24 @@ TEST(ValueHeadSearch, ReportsRuleFiftyDrawWithoutNeuralEvaluation) {
   EXPECT_EQ(result.infos.front().wdl->d, 1000);
   EXPECT_EQ(result.infos.front().wdl->l, 0);
   EXPECT_EQ(result.evaluations, 0u);
+}
+
+TEST(ValueHeadSearch, ScoresThreefoldRepetitionWithoutNeuralEvaluation) {
+  const ChessBoard startpos =
+      Position::FromFen(ChessBoard::kStartposFen).GetBoard();
+  bool evaluated_repetition = false;
+  // The line g1 g8 reaches the starting position for the third time.
+  RunValueHeadSearch(
+      ChessBoard::kStartposFen,
+      [&](std::span<const Position> positions) {
+        if (positions.back().GetBoard() == startpos) {
+          evaluated_repetition = true;
+        }
+        return EvalResult{.q = 0.0f, .d = 0.5f, .m = 0.0f};
+      },
+      1, 2, 10000, {"g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6"});
+
+  EXPECT_FALSE(evaluated_repetition);
 }
 
 TEST(ValueHeadSearch, ReturnsMoveFromBlackPerspective) {

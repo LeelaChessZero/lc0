@@ -253,6 +253,8 @@ class ValueHeadSearch : public InstamoveSearch {
         kMaximumValueHeadDepth);
     const int64_t max_nodes = options_->Get<int>(kValueHeadMaxNodesId);
 
+    const PositionHistory root_history = MakeHistory(game_state);
+
     std::unique_ptr<SearchTree> tree;
     // Build candidate trees without queuing NN inputs. A rejected tree must
     // not trigger evaluation through the batch-splitting backend.
@@ -260,7 +262,7 @@ class ValueHeadSearch : public InstamoveSearch {
       if (IsCancellationRequested(cancellation_requested)) return Move{};
       auto candidate = std::make_unique<SearchTree>();
       candidate->depth = depth;
-      PositionHistory history(game_state.GetPositions());
+      PositionHistory history = root_history;
       const BuildResult result = BuildTree(
           &history, &candidate->root, depth, 1, max_nodes, &candidate->nodes,
           &candidate->seldepth, cancellation_requested);
@@ -284,7 +286,7 @@ class ValueHeadSearch : public InstamoveSearch {
 
     std::unique_ptr<BackendComputation> computation =
         backend_->CreateComputation();
-    PositionHistory history(game_state.GetPositions());
+    PositionHistory history = root_history;
     size_t evaluations = 0;
     if (!QueueEvaluations(&history, &tree->root, computation.get(),
                           &evaluations, cancellation_requested)) {
@@ -360,6 +362,16 @@ class ValueHeadSearch : public InstamoveSearch {
   };
 
   enum class BuildResult { kComplete, kNodeLimit, kCancelled };
+
+  // GameState::GetPositions() leaves the repetition counters at zero, so replay
+  // the moves instead.
+  static PositionHistory MakeHistory(const GameState& game_state) {
+    PositionHistory history;
+    history.Reserve(game_state.moves.size() + 1);
+    history.Reset(game_state.startpos);
+    for (const Move& move : game_state.moves) history.Append(move);
+    return history;
+  }
 
   static bool IsBetter(const Score& score, const Score& other) {
     if (score.mate && other.mate) {
