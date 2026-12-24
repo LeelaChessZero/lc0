@@ -623,14 +623,21 @@ if get_option('build_backends')
           endif
         endforeach
       endif
-      cuda_files += 'src/neural/backends/cuda/int8_layers.cc'
+      cuda_files += ['src/neural/backends/cuda/int8_layers.cc', 'src/neural/backends/cuda/int8_bt6_layers.cc']
+      int8_depend_files = []
+      foreach f : ['int8.h', 'int8_attention.cuh', 'int8_gemm.cuh', 'int8_launch.cuh', 'int8_bt6.h', 'int8_bt6.cuh', 'int8_bt6_edge.cuh', 'int8_bt6_gemm.cuh', 'int8_bt6_math.cuh', 'winograd_helper.inc']
+        int8_depend_files += 'src/neural/backends/cuda/' + f
+      endforeach
+      cuda_files += custom_target('cuda int8 bt6 code',
+        input : 'src/neural/backends/cuda/int8_bt6_kernels.cu',
+        output : outputname,
+        depend_files: int8_depend_files,
+        command : [nvcc, nvcc_int8_args, nvcc_arguments, nvcc_io_arguments]
+      )
       cuda_files += custom_target('cuda int8 code',
         input : 'src/neural/backends/cuda/int8_kernels.cu',
         output : outputname,
-        depend_files: ['src/neural/backends/cuda/int8.h',
-                       'src/neural/backends/cuda/int8_attention.cuh',
-                       'src/neural/backends/cuda/int8_gemm.cuh',
-                       'src/neural/backends/cuda/winograd_helper.inc'],
+        depend_files: int8_depend_files,
         command : [nvcc, nvcc_int8_args, nvcc_arguments, nvcc_io_arguments]
       )
     endif

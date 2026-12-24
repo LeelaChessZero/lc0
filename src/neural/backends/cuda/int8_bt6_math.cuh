@@ -1,0 +1,146 @@
+/*
+  This file is part of Leela Chess Zero.
+  Copyright (C) 2026 The LCZero Authors
+
+  Leela Chess is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  Leela Chess is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with Leela Chess.  If not, see <http://www.gnu.org/licenses/>.
+
+  Additional permission under GNU GPL version 3 section 7
+
+  If you modify this Program, or any covered work, by linking or
+  combining it with NVIDIA Corporation's libraries from the NVIDIA CUDA
+  Toolkit and the NVIDIA CUDA Deep Neural Network library (or a
+  modified version of those libraries), containing parts covered by the
+  terms of the respective license agreement, the licensors of this
+  Program grant you additional permission to convey the resulting work.
+*/
+
+// What the kernels for BT6 networks have in common: products and conversions.
+#pragma once
+
+#include "neural/backends/cuda/int8_attention.cuh"
+
+namespace lczero {
+namespace NS_BACKEND {
+namespace int8 {
+
+constexpr float kLog2E = 1.44269504f;
+
+// An integer sum that starts at these bits is, read as a float, kMagic + sum,
+// for sums below 2^22. So the conversion of an integer costs nothing: FMAs
+// whose constant term makes up for kMagic take it. In the other direction the
+// low bits of x + kMagic are those of the integer nearest to x.
+constexpr float kMagic = 12582912.0f;
+constexpr int kMagicBits = 0x4B400000;
+
+// d = c + a b^T, as mma_s8(), which begins with d. With kUnsigned a is
+// unsigned.
+template <bool kUnsigned = false>
+__device__ __forceinline__ void mma_8bit(int (&d)[4], const uint32_t (&a)[4],
+                                         const uint32_t (&b)[2],
+                                         const int (&c)[4]) {
+  if constexpr (kUnsigned) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
+          "r"(c[0]), "r"(c[1]), "r"(c[2]), "r"(c[3]));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
+          "r"(c[0]), "r"(c[1]), "r"(c[2]), "r"(c[3]));
+  }
+}
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t* d, const void* p) {
+  asm volatile(
+      "ldmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16 {%0,%1,%2,%3}, "
+      "[%4];\n"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+      : "r"(shared_address(p))
+      : "memory");
+}
+__device__ __forceinline__ int dot4(uint32_t a, uint32_t b, int c) {
+  int d;
+  asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+  return d;
+}
+// Functions by the instruction alone. Those of the library add code for a
+// correct last bit or for denormals. The unit for them is narrow, 16 lanes per
+// clock and SM: sigmoid(x) = (1 + tanh(x / 2)) / 2 needs it once, 1 / (1 +
+// exp(-x)) twice.
+__device__ __forceinline__ float fast_rcp(float x) {
+  float y;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+__device__ __forceinline__ float fast_rsqrt(float x) {
+  float y;
+  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+__device__ __forceinline__ float fast_exp2(float x) {
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+__device__ __forceinline__ float fast_tanh(float x) {
+  float y;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+// The low bytes of four words as one.
+__device__ __forceinline__ uint32_t pack4(uint32_t a, uint32_t b, uint32_t c,
+                                          uint32_t d) {
+  return __byte_perm(__byte_perm(a, b, 0x0040), __byte_perm(c, d, 0x0040),
+                     0x5410);
+}
+// The bits of which the low byte is x / scale as INT8, for inv = 1 / scale.
+__device__ __forceinline__ uint32_t code_bits(float x, float inv) {
+  return __float_as_uint(__fmaf_rn(x, inv, kMagic));
+}
+
+// Vectors of 16 bytes from the registers of a warp through shared memory st,
+// for stores of whole vectors. Lanes with the words q = lane % 4 of the vectors
+// v put them in; then each lane takes the vector 32 i + lane. The words are
+// arranged so that an ldmatrix can do that, in a fifth of the time of plain
+// vector loads, and without conflicts between the memory banks.
+__device__ __forceinline__ void put_word(uint8_t* st, int v, int q,
+                                         uint32_t word) {
+  reinterpret_cast<uint32_t*>(st)[v / 32 * 128 + q * 32 + (v % 32 ^ q * 8)] =
+      word;
+}
+__device__ __forceinline__ void take_vector(const uint8_t* st, int i,
+                                            uint32_t (&x)[4]) {
+  const int w = threadIdx.x % 32 / 8;
+  const int row = threadIdx.x % 8 ^ w * 2;
+  ldmatrix_x4(x, st + i * 512 + w * 128 + row * 16);
+}
+
+// 16 bytes from global to shared memory, past the L1 cache.
+__device__ __forceinline__ void async_copy16(void* dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+               :
+               : "l"(__cvta_generic_to_shared(dst)), "l"(src)
+               : "memory");
+}
+__device__ __forceinline__ void async_commit() {
+  asm volatile("cp.async.commit_group;" : : : "memory");
+}
+
+}  // namespace int8
+}  // namespace NS_BACKEND
+}  // namespace lczero

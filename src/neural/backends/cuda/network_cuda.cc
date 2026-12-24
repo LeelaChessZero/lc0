@@ -35,6 +35,7 @@
 
 #include "cuda_common.h"
 #include "inputs_outputs.h"
+#include "int8_bt6_layers.h"
 #include "int8_layers.h"
 #include "kernels.h"
 #include "layers.h"
@@ -401,6 +402,7 @@ class CudaNetwork : public Network {
     // int8=true: the encoder blocks are evaluated in INT8 (INT8.md).
     const bool int8 = options.GetOrDefault<bool>("int8", false);
     Int8Body* int8_body = nullptr;
+    Int8Bt6Body* int8_bt6 = nullptr;
     if (int8 && (!kHasInt8<DataType> || !has_tensor_cores_ || multi_stream_ ||
                  deviceProp.major * 10 + deviceProp.minor < 75)) {
       throw Exception(
@@ -791,6 +793,7 @@ class CudaNetwork : public Network {
               InputEmbedding::INPUT_EMBEDDING_PE_DENSE,
           use_gemm_ex, use_fused_mha, int8, constants);
       int8_body = attention_body->int8();
+      int8_bt6 = attention_body->int8_bt6();
       network_.emplace_back(std::move(attention_body));
 
       encoder_last_ = getLastLayer();
@@ -987,7 +990,13 @@ class CudaNetwork : public Network {
     ReportCUDAErrors(cudaDeviceSynchronize());
 
     if constexpr (kHasInt8<DataType>) {
-      if (int8) CalibrateInt8(int8_body, file, weights);
+      if (int8) {
+        if (int8_bt6 != nullptr) {
+          CalibrateInt8(int8_bt6, file, weights);
+        } else {
+          CalibrateInt8(int8_body, file, weights);
+        }
+      }
     }
 
     if (!options.GetOrDefault("capture_graphs_onload", true)) {
@@ -1024,7 +1033,8 @@ class CudaNetwork : public Network {
 
   // Evaluates positions from random play, on which the INT8 layers measure the
   // mean of their inputs.
-  void CalibrateInt8(Int8Body* body, const WeightsFile& file,
+  template <class Body>
+  void CalibrateInt8(Body* body, const WeightsFile& file,
                      const MultiHeadWeights& weights) {
     if (body == nullptr) {
       throw Exception("int8=true needs a network with an attention body.");

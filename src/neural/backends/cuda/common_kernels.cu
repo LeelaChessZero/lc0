@@ -1329,39 +1329,32 @@ void inputPreprocessForAttentionBody(T* output, const T* input,
       is_pe_dense_embedding);
 }
 
+// Each thread processes 16 bytes. area is the size of mult and add, [HW, C].
 template <typename T>
 __global__ void input_gating_kernel(T* output, const T* input, const T* mult,
-                                    const T* add, int HW, int C) {
-  int n_offset = blockIdx.z * HW * C;
-  int idx = threadIdx.y * C + blockIdx.x * blockDim.x +
-            threadIdx.x;  // index in input
-  int idxT = (blockIdx.x * blockDim.x + threadIdx.x) * HW +
-             threadIdx.y;  // index in transposed weights arrays mult and add.
-
-  if (idx < HW * C) {
-    // Combine multiply gating, add gating and weights transpose.
-    float op =
-        (float)input[n_offset + idx] * (float)mult[idxT] + (float)add[idxT];
-    output[n_offset + idx] = (T)op;
+                                    const T* add, int size, int area) {
+  constexpr int kCount = 16 / sizeof(T);
+  const int idx = (blockIdx.x * blockDim.x + threadIdx.x) * kCount;
+  if (idx >= size) return;
+  T x[kCount], m[kCount], a[kCount];
+  copyAs<uint4>(x, input + idx);
+  copyAs<uint4>(m, mult + idx % area);
+  copyAs<uint4>(a, add + idx % area);
+#pragma unroll
+  for (int i = 0; i < kCount; ++i) {
+    x[i] = (T)((float)x[i] * (float)m[i] + (float)a[i]);
   }
+  copyAs<uint4>(output + idx, x);
 }
 
 template <typename T>
 void applyInputGating(T* output, const T* input, const T* mult, const T* add,
                       int N, int HW, int C, cudaStream_t stream) {
-  // Multiple blocks to fit into each input area / volume
-  // Block x position indicates horizontal section of area
-  // Block y position indicates batch
-  // Each thread computes a single output element
-  dim3 blockSize, gridSize;
-  blockSize.x = DivUp(1024, HW);
-  blockSize.y = HW;
-  blockSize.z = 1;
-  gridSize.x = DivUp(C, blockSize.x);
-  gridSize.y = 1;
-  gridSize.z = N;
+  const int size = N * HW * C;
+  const int kBlockSize = 256;
   input_gating_kernel<T>
-      <<<gridSize, blockSize, 0, stream>>>(output, input, mult, add, HW, C);
+      <<<DivUp(size * sizeof(T), 16 * kBlockSize), kBlockSize, 0, stream>>>(
+          output, input, mult, add, size, HW * C);
 
   ReportCUDAErrors(cudaGetLastError());
 }
@@ -1614,32 +1607,38 @@ template <typename T, int kDe>
 __global__ void computePairStream_kernel(T* z, const uint64_t* bits,
                                          const float* p_in,
                                          const float* t_off, int total) {
-  __shared__ float s_p[kAttackGraphChannels * kDe];
-  __shared__ float s_t[225 * kDe];
-  for (int k = threadIdx.x; k < kAttackGraphChannels * kDe; k += blockDim.x) {
-    s_p[k] = p_in[k];
-  }
-  for (int k = threadIdx.x; k < 225 * kDe; k += blockDim.x) s_t[k] = t_off[k];
-  __syncthreads();
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= total) return;
   const int i = (idx >> 6) & 63, j = idx & 63;
   const int rel = 15 * ((i >> 3) - (j >> 3) + 7) + ((i & 7) - (j & 7) + 7);
   float v[kDe];
 #pragma unroll
-  for (int d = 0; d < kDe; ++d) v[d] = s_t[rel * kDe + d];
+  for (int d = 0; d < kDe; d += 4) {
+    copyAs<uint4>(&v[d], t_off + rel * kDe + d);
+  }
   for (uint64_t b = bits[idx]; b; b &= b - 1) {
     const int c = __ffsll(static_cast<long long>(b)) - 1;
 #pragma unroll
-    for (int d = 0; d < kDe; ++d) v[d] += s_p[c * kDe + d];
+    for (int d = 0; d < kDe; d += 4) {
+      float p[4];
+      copyAs<uint4>(p, p_in + c * kDe + d);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v[d + i] += p[i];
+    }
   }
   float ss = 0.0f;
 #pragma unroll
   for (int d = 0; d < kDe; ++d) ss += v[d] * v[d];
   const float scale = rsqrtf(ss / kDe + 1e-6f);
   T* out = z + static_cast<size_t>(idx) * kDe;
+  constexpr int kCount = 16 / sizeof(T);
 #pragma unroll
-  for (int d = 0; d < kDe; ++d) out[d] = (T)(v[d] * scale);
+  for (int d = 0; d < kDe; d += kCount) {
+    T x[kCount];
+#pragma unroll
+    for (int i = 0; i < kCount; ++i) x[i] = (T)(v[d + i] * scale);
+    copyAs<uint4>(out + d, x);
+  }
 }
 
 template <typename T>
@@ -1771,7 +1770,13 @@ __global__ void addPairPolicyLogits_kernel(T* logits, const T* z,
   if (idx >= total) return;
   const T* zr = z + static_cast<size_t>(idx) * pair_d_e;
   float s = 0.0f;
-  for (int d = 0; d < pair_d_e; ++d) s += u[d] * (float)zr[d];
+  constexpr int kCount = 16 / sizeof(T);
+  for (int d = 0; d < pair_d_e; d += kCount) {
+    T x[kCount];
+    copyAs<uint4>(x, zr + d);
+#pragma unroll
+    for (int i = 0; i < kCount; ++i) s += u[d + i] * (float)x[i];
+  }
   T* o = logits + static_cast<size_t>(idx >> 12) * stride + (idx & 4095);
   *o = (T)((float)*o + factor * s);
 }

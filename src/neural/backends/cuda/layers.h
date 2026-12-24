@@ -32,6 +32,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <type_traits>
 #include <vector>
@@ -53,6 +54,7 @@ namespace NS_BACKEND {
 // INT8 evaluation of the encoder blocks (int8_layers.h), which exists for the
 // fp16 backend if the INT8 kernels are built.
 class Int8Body;
+class Int8Bt6Body;
 template <typename DataType>
 inline constexpr bool kHasInt8 =
 #ifdef USE_CUDA_INT8
@@ -481,6 +483,11 @@ class EncoderBlock {
             float* residual = nullptr, float* edge = nullptr,
             const float* edge_readback = nullptr) const;
 
+  // Takes the inputs of the layers that INT8 replaces (Bt6Input), if set.
+  std::function<void(int input, const DataType* x, int rows,
+                     cudaStream_t stream)>
+      collect;
+
   // all GPU side pointers
   DataType *mha_q_w, *mha_q_b;
   DataType *mha_k_w, *mha_k_b;
@@ -653,9 +660,12 @@ class AttentionBody : public BaseLayer<DataType> {
             DataType*** = nullptr) override;
   // Null without int8.
   Int8Body* int8() const { return int8_.get(); }
+  Int8Bt6Body* int8_bt6() const { return int8_bt6_.get(); }
+  bool CalibratesInt8() const;
 
  private:
   std::shared_ptr<Int8Body> int8_;
+  std::shared_ptr<Int8Bt6Body> int8_bt6_;
   // GPU allocations to hold various weights used by the attention net body.
   DataType *ip_emb_pre_w_, *ip_emb_pre_b_;  // input position preprocessing weights.
   DataType *ip_emb_w_, *ip_emb_b_;          // "embedding" layer in net body

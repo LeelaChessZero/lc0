@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "cuda_common.h"
+#include "int8_bt6_layers.h"
 #include "int8_layers.h"
 #include "kernels.h"
 #include "neural/network.h"
@@ -1958,6 +1959,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     layerNormRows<float, float, DataType, DataType>(
         in_out_tensor, nullptr, residual, nullptr, nullptr, ln1_gammas,
         ln1_betas, N * 64, embedding_op_size_, default_eps_, 1.0f, stream);
+    if (collect) collect(kBt6Qkvg, in_out_tensor, N * 64, stream);
   }
 
   // Calculate smolgen weights. Do this first so we can make use of
@@ -2182,6 +2184,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     applySigmoidGate<DataType>(buffer2, mha_og, output_gate_scale_,
                                N * 64 * d_model, stream);
   }
+  if (collect) collect(kBt6MhaOut, buffer2, N * 64, stream);
 
   // #final dense layer (mha_dense), buffer2 -> buffer1
   {
@@ -2198,6 +2201,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     layerNormRows<DataType, float, DataType, DataType>(
         scratch, residual, buffer1, mha_dense_b, residual, ln2_gammas,
         ln2_betas, N * 64, embedding_op_size_, default_eps_, alpha_, stream);
+    if (collect) collect(kBt6FfnIn, scratch, N * 64, stream);
   } else {
     // LN1: skip connection and layer normalization (also bias add of prev
     // gemm) buffer1/in_out_tensor -> scratch
@@ -2228,6 +2232,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
     }
   }
 
+  if (collect) collect(kBt6FfnOut, in_out_tensor, N * 64, stream);
   // #FFN dense 2, in_out_tensor -> buffer1
   {
     const int num_inputs = ffn_dense1_size_;  // encoder_dff
@@ -2506,14 +2511,25 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
   }
 
   if (has_gating_) {
+    // From [channels, 64] to [64, channels], the order of the tensor.
+    const auto by_square = [](const std::vector<float>& w) {
+      const size_t channels = w.size() / 64;
+      std::vector<float> out(w.size());
+      for (size_t i = 0; i < w.size(); ++i) {
+        out[i % 64 * channels + i / 64] = w[i];
+      }
+      return out;
+    };
     if (constants.input_gate_relu) {
       std::vector<float> mult = weights.ip_mult_gate;
       for (auto& g : mult) g = std::max(g, 0.0f);
-      allocAndUpload<DataType>(&ip_mult_gate_, mult, scratch);
+      allocAndUpload<DataType>(&ip_mult_gate_, by_square(mult), scratch);
     } else {
-      allocAndUpload<DataType>(&ip_mult_gate_, weights.ip_mult_gate, scratch);
+      allocAndUpload<DataType>(&ip_mult_gate_, by_square(weights.ip_mult_gate),
+                               scratch);
     }
-    allocAndUpload<DataType>(&ip_add_gate_, weights.ip_add_gate, scratch);
+    allocAndUpload<DataType>(&ip_add_gate_, by_square(weights.ip_add_gate),
+                             scratch);
   }
 
   // Static pair stream.
@@ -2643,11 +2659,35 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
     throw Exception("Attack-graph attention needs a pure transformer body.");
   }
   if constexpr (kHasInt8<DataType>) {
-    if (int8) {
+    if (int8 && prenorm_ && edge_p_in_) {
+      if (!is_pe_dense_embedding_ || !has_gating_ ||
+          activations.default_activation != ACTIVATION_MISH ||
+          activations.ffn_activation != ACTIVATION_SWIGLU) {
+        throw Exception("int8=true does not support this input embedding.");
+      }
+      int8_bt6_ = std::make_shared<Int8Bt6Body>(
+          weights, constants.edge_update_after, eps, embedding_ffn_alpha_,
+          constants.input_gate_relu);
+      for (size_t b = 0; b < encoder_weights_.size(); ++b) {
+        encoder_weights_[b]->collect =
+            [body = int8_bt6_.get(), b](int input, const half* x, int rows,
+                                        cudaStream_t stream) {
+              body->Collect(b, static_cast<Bt6Input>(input), x, rows, stream);
+            };
+      }
+    } else if (int8) {
       int8_ = std::make_shared<Int8Body>(encoder_weights_, weights,
                                          max_batch_size);
     }
   }
+}
+
+template <typename DataType>
+bool AttentionBody<DataType>::CalibratesInt8() const {
+  if constexpr (kHasInt8<DataType>) {
+    return int8_bt6_ && int8_bt6_->calibrating();
+  }
+  return false;
 }
 
 template <typename DataType>
@@ -2733,9 +2773,16 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
       pair_stream = state.pair;
     }
     if (edge) {
-      // The edge stream's seed, rms(E @ p_in + t_off[rel]), in float.
-      computePairStream<float>(edge, state.bits, edge_p_in_, edge_t_off_, N,
-                               edge_d_e_, stream);
+      // The edge stream's seed, rms(E @ p_in + t_off[rel]), in float, or FP16
+      // for the INT8 blocks.
+      if (int8_bt6_ && !CalibratesInt8()) {
+        computePairStream<DataType>(reinterpret_cast<DataType*>(edge),
+                                    state.bits, edge_p_in_, edge_t_off_, N,
+                                    edge_d_e_, stream);
+      } else {
+        computePairStream<float>(edge, state.bits, edge_p_in_, edge_t_off_, N,
+                                 edge_d_e_, stream);
+      }
     }
   }
 
@@ -2810,6 +2857,13 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
                             batch, num_inputs, 1.0f, (const DataType*)ip_emb_w_,
                             num_inputs, temp, num_inputs, 0.0f, embedding,
                             num_outputs);
+      if constexpr (kHasInt8<DataType>) {
+        if (int8_bt6_ && !CalibratesInt8()) {
+          int8_bt6_->Eval(N, output_tensor, attack_bits, pair_stream,
+                          reinterpret_cast<half*>(edge), stream);
+          return;
+        }
+      }
       // embedding layer norm with fused in bias add of previous gemm.
       LayerNorm<DataType>(N * 64, embedding_op_size_, temp, embedding,
                           ip_emb_b_, (DataType*)nullptr, ip_emb_ln_g_,
@@ -2821,6 +2875,12 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
     if (has_gating_) {
       applyInputGating<DataType>(temp, temp, ip_mult_gate_, ip_add_gate_, N, 64,
                                  embedding_op_size_, stream);
+    }
+
+    if constexpr (kHasInt8<DataType>) {
+      if (CalibratesInt8()) {
+        int8_bt6_->CollectEmbedding(0, temp, N * 64, stream);
+      }
     }
 
     // embedding FFN dense 1
@@ -2841,6 +2901,12 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
       } else {
         addBiasBatched(buffer1, buffer1, ip_emb_ffn_d1_b_, 1, batch,
                        num_outputs, activations_.ffn_activation, stream);
+      }
+    }
+
+    if constexpr (kHasInt8<DataType>) {
+      if (CalibratesInt8()) {
+        int8_bt6_->CollectEmbedding(1, buffer1, N * 64, stream);
       }
     }
 
