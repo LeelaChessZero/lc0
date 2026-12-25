@@ -469,7 +469,7 @@ if get_option('build_backends')
     cuda_includes = []
     cuda_cxxargs = []
     foreach d : get_option('cudnn_include')
-      if run_command('scripts/checkdir.py', d, check : false).returncode() == 0
+      if fs.is_dir(d)
         cuda_includes += include_directories(d, is_system: true)
       endif
     endforeach
@@ -673,7 +673,7 @@ if get_option('build_backends')
     hip_includes = []
     hip_deps = []
     foreach hip_include : get_option('hip_include')
-      if run_command('scripts/checkdir.py', hip_include, check : false).returncode() == 0
+      if fs.is_dir(hip_include)
         hip_includes += include_directories(hip_include, is_system: true)
         hip_args += '-I' + hip_include
       endif
@@ -910,7 +910,7 @@ if get_option('build_backends')
         hip_libdirs = get_option('hip_libdirs')
         hip_args = ['-D__HIP_PLATFORM_AMD__']
         foreach hip_include : get_option('hip_include')
-          if run_command('scripts/checkdir.py', hip_include, check : false).returncode() == 0
+          if fs.is_dir(hip_include)
             includes += include_directories(hip_include, is_system: true)
             hip_args += '-I' + hip_include
           endif
@@ -1022,7 +1022,7 @@ endif
     nvtx_includes = get_option('cudnn_include')
     nvtx_header_found = false
     foreach d : nvtx_includes
-      if run_command('scripts/checkdir.py', d, check : false).returncode() == 0
+      if fs.is_dir(d)
         if cc.has_header('nvtx3/nvtx3.hpp', args: '-I' + d)
           includes += include_directories(d)
           nvtx_header_found = true
