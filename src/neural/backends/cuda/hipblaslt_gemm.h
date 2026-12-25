@@ -34,7 +34,7 @@ namespace hip_backend {
 // On newer AMD architectures (e.g. RDNA 4 / gfx1200), rocBLAS ships only
 // fallback Tensile kernels while tuned WMMA kernels live in hipBLASLt.
 // Calling hipBLASLt directly (with FP32 accumulation for FP16/BF16) unlocks
-// full matrix-core throughput and supports optional fused epilogues (e.g. bias).
+// full matrix-core throughput.
 //
 // Returns HIPBLAS_STATUS_SUCCESS on success, or an error code indicating the
 // caller should fall back to hipBLAS.
@@ -43,9 +43,7 @@ hipblasStatus_t HipblasLtGemm(
     hipblasOperation_t transb, int m, int n, int k, float alpha, const void* A,
     hipDataType aType, int lda, long long int strideA, const void* B,
     hipDataType bType, int ldb, long long int strideB, float beta, void* C,
-    hipDataType cType, int ldc, long long int strideC, int batchCount,
-    const void* bias = nullptr, hipDataType biasType = HIP_R_16F,
-    hipblasLtEpilogue_t epilogue = HIPBLASLT_EPILOGUE_DEFAULT);
+    hipDataType cType, int ldc, long long int strideC, int batchCount);
 
 }  // namespace hip_backend
 }  // namespace lczero

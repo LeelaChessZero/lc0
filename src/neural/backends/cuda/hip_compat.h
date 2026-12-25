@@ -40,6 +40,7 @@
 #if defined(USE_HIPBLASLT)
 #include "neural/backends/cuda/hipblaslt_gemm.h"
 #endif
+#include "utils/fp16_utils.h"
 
 // fp16_kernels.cu and the fp16 bodies in winograd_helper.inc gate their device
 // code on HAS_FP16_SUPPORT. The NVIDIA build defines it only for compute
@@ -82,7 +83,6 @@
 #define cudaStreamNonBlocking hipStreamNonBlocking
 #define cudaEventDisableTiming hipEventDisableTiming
 #define cudaDevAttrClockRate hipDeviceAttributeClockRate
-#define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
 
 // --- runtime: device / stream / event / memory ------------------------------
 #define cudaGetDeviceCount hipGetDeviceCount
@@ -193,31 +193,7 @@ namespace hip_backend {
 inline float lc0HalfToFloat(const void* ptr) {
   uint16_t h = 0;
   std::memcpy(&h, ptr, sizeof(h));
-  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-  const uint32_t exp = (h >> 10) & 0x1Fu;
-  const uint32_t frac = h & 0x03FFu;
-  uint32_t f = 0;
-  if (exp == 0) {
-    if (frac != 0) {
-      // Subnormal FP16 -> normalized FP32.
-      uint32_t m = frac;
-      int e = -14;
-      while ((m & 0x0400u) == 0) {
-        m <<= 1;
-        --e;
-      }
-      f = sign | (static_cast<uint32_t>(e + 127) << 23) | ((m & 0x03FFu) << 13);
-    } else {
-      f = sign;
-    }
-  } else if (exp == 31) {
-    f = sign | 0x7F800000u | (frac << 13);
-  } else {
-    f = sign | ((exp + 112u) << 23) | (frac << 13);
-  }
-  float out = 0.0f;
-  std::memcpy(&out, &f, sizeof(out));
-  return out;
+  return ::lczero::FP16toFP32(h);
 }
 #endif
 
