@@ -417,25 +417,13 @@ FloatOption::FloatOption(const OptionId& id, float min, float max)
     : Option(id), min_(min), max_(max) {}
 
 void FloatOption::SetValue(const std::string& value, OptionsDict* dict) {
-  try {
-    SetVal(dict, std::stof(value));
-  } catch (std::invalid_argument&) {
-    throw Exception("invalid value " + value);
-  } catch (const std::out_of_range&) {
-    throw Exception("out of range value " + value);
-  }
+  SetVal(dict, ValidateFloatString(value));
 }
 
 bool FloatOption::ProcessLongFlag(const std::string& flag,
                                   const std::string& value, OptionsDict* dict) {
   if (flag == GetLongFlag()) {
-    try {
-      SetVal(dict, std::stof(value));
-    } catch (std::invalid_argument&) {
-      throw Exception("invalid value " + value);
-    } catch (const std::out_of_range&) {
-      throw Exception("out of range value " + value);
-    }
+    SetVal(dict, ValidateFloatString(value));
     return true;
   }
   return false;
@@ -444,13 +432,7 @@ bool FloatOption::ProcessLongFlag(const std::string& flag,
 bool FloatOption::ProcessShortFlagWithValue(char flag, const std::string& value,
                                             OptionsDict* dict) {
   if (flag == GetShortFlag()) {
-    try {
-      SetVal(dict, std::stof(value));
-    } catch (std::invalid_argument&) {
-      throw Exception("invalid value " + value);
-    } catch (const std::out_of_range&) {
-      throw Exception("out of range value " + value);
-    }
+    SetVal(dict, ValidateFloatString(value));
     return true;
   }
   return false;
@@ -480,13 +462,30 @@ FloatOption::ValueType FloatOption::GetVal(const OptionsDict& dict) const {
 }
 
 void FloatOption::SetVal(OptionsDict* dict, const ValueType& val) const {
-  if (val < min_ || val > max_) {
+  // Written this way so that NaN is rejected too.
+  if (!(val >= min_ && val <= max_)) {
     std::ostringstream buf;
     buf << "Flag '--" << GetLongFlag() << "' must be between " << min_
         << " and " << max_ << ".";
     throw Exception(buf.str());
   }
   dict->Set<ValueType>(GetId(), val);
+}
+
+float FloatOption::ValidateFloatString(const std::string& val) const {
+  float result;
+  size_t end = 0;
+  try {
+    result = std::stof(val, &end);
+  } catch (const std::invalid_argument&) {
+    throw Exception("Flag '--" + GetLongFlag() + "' has an invalid format.");
+  } catch (const std::out_of_range&) {
+    throw Exception("Flag '--" + GetLongFlag() + "' is out of range.");
+  }
+  if (end != val.size()) {
+    throw Exception("Flag '--" + GetLongFlag() + "' has trailing characters.");
+  }
+  return result;
 }
 
 /////////////////////////////////////////////////////////////////
