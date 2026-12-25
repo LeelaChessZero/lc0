@@ -1988,27 +1988,25 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   // shape(k)[-1] = depth
   float factor = 1.0f / sqrt((float)depth);
 
-  // Attention output and the output of the following dense layer.
   DataType* attn_out = buffer2;
-  DataType* dense_out = buffer1;
 #if defined(USE_HIP)
   if constexpr (std::is_same<half, DataType>::value) {
     if (fused_attention) {
-      // The output must not overlap the smolgen weights in buffer2.
-      fusedAttentionHip(buffer1, mha_q, mha_k, mha_v, mha_qkv_b,
+      // buffer1, as buffer2 holds the smolgen weights the kernel reads.
+      attn_out = buffer1;
+      fusedAttentionHip(attn_out, mha_q, mha_k, mha_v, mha_qkv_b,
                         has_smolgen_ ? buffer2 : nullptr, N, encoder_heads_,
                         depth, d_model, stream);
-      attn_out = buffer1;
-      dense_out = buffer2;
     }
   }
   if (!fused_attention)
 #endif
 #ifdef USE_CUTLASS
   if (use_fused_mha_) {
-    // TODO: check if we need skip in a different tensor than same tensor as
-    // output!
-    fusedMHA<DataType>(buffer2, mha_q, mha_k, mha_v,
+    // Write attention output to buffer1 so it never aliases the smolgen
+    // bias (skip) held in buffer2.
+    attn_out = buffer1;
+    fusedMHA<DataType>(attn_out, mha_q, mha_k, mha_v,
                        has_smolgen_ ? buffer2 : nullptr, N, encoder_heads_,
                        depth, stream);
   } else
@@ -2083,6 +2081,7 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   }
 
   // #final dense layer (mha_dense), attn_out -> dense_out
+  DataType* dense_out = (attn_out == buffer2) ? buffer1 : buffer2;
   {
     const int num_inputs = d_model;
     const int num_outputs = embedding_op_size_;
@@ -2094,9 +2093,9 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
 
   // LN1: skip connection and layer normalization (also bias add of prev gemm)
   // dense_out/in_out_tensor -> scratch
-  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, dense_out, mha_dense_b,
-                      in_out_tensor, ln1_gammas, ln1_betas, default_eps_,
-                      alpha_, ACTIVATION_NONE, stream);
+  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, dense_out,
+                      mha_dense_b, in_out_tensor, ln1_gammas, ln1_betas,
+                      default_eps_, alpha_, ACTIVATION_NONE, stream);
 
   // #FFN dense 1, scratch -> in_out_tensor
   {

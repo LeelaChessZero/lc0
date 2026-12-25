@@ -188,6 +188,7 @@ class FloatOption : public OptionsParser::Option {
 
   ValueType GetVal(const OptionsDict&) const;
   void SetVal(OptionsDict* dict, const ValueType& val) const;
+  float ValidateFloatString(const std::string& val) const;
 
   float min_;
   float max_;
