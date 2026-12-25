@@ -95,7 +95,7 @@ class InstamoveSearch : public SearchBase {
       std::lock_guard<std::mutex> lock(response_mutex_);
       bestmove_ = legal_moves.empty() ? Move{} : legal_moves.front();
       cancellation_requested_.store(false, std::memory_order_relaxed);
-      responded_bestmove_.store(false, std::memory_order_relaxed);
+      responded_bestmove_ = false;
     }
     try {
       worker_ = std::thread([this, go_params] { RunSearch(go_params); });
@@ -109,9 +109,7 @@ class InstamoveSearch : public SearchBase {
       // Without a time limit (go infinite, go ponder) the search is only over
       // once it's stopped or aborted.
       std::unique_lock<std::mutex> lock(response_mutex_);
-      responded_cv_.wait(lock, [&] {
-        return responded_bestmove_.load(std::memory_order_relaxed);
-      });
+      responded_cv_.wait(lock, [&] { return responded_bestmove_; });
     }
     if (worker_.joinable()) worker_.join();
   }
@@ -124,7 +122,7 @@ class InstamoveSearch : public SearchBase {
     {
       std::lock_guard<std::mutex> lock(response_mutex_);
       cancellation_requested_.store(true, std::memory_order_relaxed);
-      responded_bestmove_.store(true, std::memory_order_relaxed);
+      responded_bestmove_ = true;
     }
     responded_cv_.notify_all();
   }
@@ -137,7 +135,8 @@ class InstamoveSearch : public SearchBase {
     RespondBestMoveLocked();
   }
   void RespondBestMoveLocked() {
-    if (responded_bestmove_.exchange(true)) return;
+    if (responded_bestmove_) return;
+    responded_bestmove_ = true;
     responded_cv_.notify_all();
     BestMoveInfo info{bestmove_};
     // TODO Remove this when move will be encoded from white perspective.
@@ -167,7 +166,7 @@ class InstamoveSearch : public SearchBase {
   void PublishBestMoveIfActive(Move bestmove) {
     std::lock_guard<std::mutex> lock(response_mutex_);
     if (cancellation_requested_.load(std::memory_order_relaxed) ||
-        responded_bestmove_.load(std::memory_order_relaxed)) {
+        responded_bestmove_) {
       return;
     }
     bestmove_ = bestmove;
@@ -186,7 +185,7 @@ class InstamoveSearch : public SearchBase {
       Move bestmove, std::vector<ThinkingInfo>* infos) {
     std::lock_guard<std::mutex> lock(response_mutex_);
     if (cancellation_requested_.load(std::memory_order_relaxed) ||
-        responded_bestmove_.load(std::memory_order_relaxed)) {
+        responded_bestmove_) {
       return;
     }
     bestmove_ = bestmove;
@@ -194,13 +193,13 @@ class InstamoveSearch : public SearchBase {
   }
 
  private:
-  // Guards bestmove_ and serializes the output.
+  // Guards bestmove_, responded_bestmove_, and serializes the output.
   std::mutex response_mutex_;
   std::condition_variable responded_cv_;
   Move bestmove_;
   std::thread worker_;
   std::atomic<bool> cancellation_requested_{false};
-  std::atomic<bool> responded_bestmove_{true};
+  bool responded_bestmove_ = true;
   std::unique_ptr<Backend> batchsplit_backend_;
   GameState game_state_;
 };
@@ -357,7 +356,7 @@ class ValueHeadSearch : public InstamoveSearch {
     Score score;
     Move move;
     bool needs_evaluation = false;
-    std::vector<std::unique_ptr<SearchNode>> children;
+    std::vector<SearchNode> children;
     // Set by ResolveScore().
     const SearchNode* best_child = nullptr;
   };
@@ -407,20 +406,20 @@ class ValueHeadSearch : public InstamoveSearch {
                            const std::atomic<bool>& cancellation_requested) {
     if (IsCancellationRequested(cancellation_requested)) return false;
     if (node->children.empty()) return true;
-    if (!ResolveScore(node->children.front().get(), cancellation_requested)) {
+    if (!ResolveScore(&node->children.front(), cancellation_requested)) {
       return false;
     }
-    node->score = FlipScore(node->children.front()->score);
-    node->best_child = node->children.front().get();
+    node->score = FlipScore(node->children.front().score);
+    node->best_child = &node->children.front();
     for (size_t i = 1; i < node->children.size(); ++i) {
       if (IsCancellationRequested(cancellation_requested)) return false;
-      if (!ResolveScore(node->children[i].get(), cancellation_requested)) {
+      if (!ResolveScore(&node->children[i], cancellation_requested)) {
         return false;
       }
-      Score candidate = FlipScore(node->children[i]->score);
+      Score candidate = FlipScore(node->children[i].score);
       if (IsBetter(candidate, node->score)) {
         node->score = candidate;
-        node->best_child = node->children[i].get();
+        node->best_child = &node->children[i];
       }
     }
     return true;
@@ -442,33 +441,32 @@ class ValueHeadSearch : public InstamoveSearch {
       }
       if (*nodes >= max_nodes) return BuildResult::kNodeLimit;
       ++*nodes;
-      auto child = std::make_unique<SearchNode>();
-      child->move = move;
+      SearchNode& child = node->children.emplace_back();
+      child.move = move;
       history->Append(move);
       *seldepth = std::max(*seldepth, ply);
       switch (history->ComputeGameResult()) {
         case GameResult::UNDECIDED:
           if (remaining_depth == 1) {
-            child->needs_evaluation = true;
+            child.needs_evaluation = true;
           } else {
             const BuildResult result =
-                BuildTree(history, child.get(), remaining_depth - 1, ply + 1,
+                BuildTree(history, &child, remaining_depth - 1, ply + 1,
                           max_nodes, nodes, seldepth, cancellation_requested);
             if (result != BuildResult::kComplete) return result;
           }
           break;
         case GameResult::DRAW:
-          child->score = {.q = 0.0f, .d = 1.0f};
+          child.score = {.q = 0.0f, .d = 1.0f};
           break;
         default:
-          child->score = {
+          child.score = {
               .q = -1.0f,
               .d = 0.0f,
               .mate = MateScore{.winning = false, .plies = 0},
           };
       }
       history->Pop();
-      node->children.push_back(std::move(child));
     }
     return BuildResult::kComplete;
   }
@@ -478,16 +476,16 @@ class ValueHeadSearch : public InstamoveSearch {
       BackendComputation* computation, size_t* evaluations,
       const std::atomic<bool>& cancellation_requested) {
     if (IsCancellationRequested(cancellation_requested)) return false;
-    for (const auto& child : node->children) {
+    for (auto& child : node->children) {
       if (IsCancellationRequested(cancellation_requested)) return false;
-      history->Append(child->move);
-      if (child->needs_evaluation) {
+      history->Append(child.move);
+      if (child.needs_evaluation) {
         computation->AddInput(
             EvalPosition{history->GetPositions(), {}},
-            EvalResultPtr{.q = &child->score.q, .d = &child->score.d});
+            EvalResultPtr{.q = &child.score.q, .d = &child.score.d});
         ++*evaluations;
-      } else if (!child->children.empty()) {
-        if (!QueueEvaluations(history, child.get(), computation, evaluations,
+      } else if (!child.children.empty()) {
+        if (!QueueEvaluations(history, &child, computation, evaluations,
                               cancellation_requested)) {
           return false;
         }
