@@ -49,13 +49,14 @@
 #define HAS_FP16_SUPPORT 1
 
 // The bf16 path needs a CUDA-like __hip_bfloat16 (arithmetic and float
-// conversion operators). ROCm 5.x/6.x ship a plain storage struct instead, so
-// the hip-bf16 backend is only built with ROCm 7 or newer. ROCm 7's
-// <hip/hip_bf16.h> also uses clang-only builtins and vector types, so it is
-// only included when clang compiles the host code too (the host translation
-// units never depend on it otherwise). GPUs without bf16 hardware (e.g.
-// gfx906 / MI50, gfx908) gain nothing from it anyway; they use hip-fp16.
-#if HIP_VERSION_MAJOR >= 7 && defined(__clang__)
+// conversion operators) in the host code as well. <hip/hip_bf16.h> provides it
+// for clang from ROCm 7.1 on, and for other host compilers such as g++ from HIP
+// 7.13 on (e.g. ROCm 10); before that it uses clang-only builtins and vector
+// types. Older releases (ROCm 5.x / 6.x) only have a plain storage struct.
+// Where the header can't be used, the hip-bf16 backend is left out.
+#if HIP_VERSION_MAJOR > 7 ||                                 \
+    (HIP_VERSION_MAJOR == 7 && (HIP_VERSION_MINOR >= 13 ||   \
+                                (HIP_VERSION_MINOR >= 1 && defined(__clang__))))
 #include <hip/hip_bf16.h>
 #define LC0_CUDA_BF16_SUPPORTED 1
 #else
