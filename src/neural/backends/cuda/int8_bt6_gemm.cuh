@@ -143,30 +143,25 @@ struct LargeTiles {
       const int8_t* a = A + static_cast<size_t>(row + threadIdx.x / 8) * K + k;
       const int8_t* b = B + static_cast<size_t>(col + threadIdx.x / 8) * K + k;
       uint8_t* dst = stage(g, threadIdx.x * 16);
-      const auto copy = [](uint8_t* dst, const int8_t* src) {
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                     :
-                     : "l"(__cvta_generic_to_shared(dst)), "l"(src)
-                     : "memory");
-      };
 #pragma unroll
       for (int i = 0; i < kRows / 32; ++i) {
-        copy(dst + i * 32 * kChunk, a + static_cast<size_t>(i) * 32 * K);
+        async_copy16(dst + i * 32 * kChunk,
+                     a + static_cast<size_t>(i) * 32 * K);
       }
 #pragma unroll
       for (int i = 0; i < kCols / 32; ++i) {
-        copy(dst + (kRows + i * 32) * kChunk,
-             b + static_cast<size_t>(i) * 32 * K);
+        async_copy16(dst + (kRows + i * 32) * kChunk,
+                     b + static_cast<size_t>(i) * 32 * K);
       }
     }
-    asm volatile("cp.async.commit_group;" : : : "memory");
+    async_commit();
   }
   // The integer products of the next tile, for the warp's part.
   __device__ __forceinline__ void multiply(LargePart& sum) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x / 32;
     for (int i = 0; i < chunks; ++i, ++g) {
-      asm volatile("cp.async.wait_group 0;" : : : "memory");
+      async_wait();
       __syncthreads();
 #pragma unroll
       for (int step = 0; step < 4; ++step) {

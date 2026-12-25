@@ -43,13 +43,36 @@ constexpr float kLog2E = 1.44269504f;
 constexpr float kMagic = 12582912.0f;
 constexpr int kMagicBits = 0x4B400000;
 
+// These kernels need more shared memory than a thread block has on sm_75, so
+// Int8Bt6Body does not take such a GPU. But a build for it compiles them too:
+// what sm_75 lacks is made up for here, as in int8_gemm.cuh.
+
 // d = c + a b^T, as mma_s8(), which begins with d. With kUnsigned a is
 // unsigned.
 template <bool kUnsigned = false>
 __device__ __forceinline__ void mma_8bit(int (&d)[4], const uint32_t (&a)[4],
                                          const uint32_t (&b)[2],
                                          const int (&c)[4]) {
-  if constexpr (kUnsigned) {
+  if constexpr (!kCpAsync) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) d[i] = c[i];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if constexpr (kUnsigned) {
+        asm volatile(
+            "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 "
+            "{%0, %1}, {%2}, {%3}, {%0, %1};\n"
+            : "+r"(d[i % 2 * 2]), "+r"(d[i % 2 * 2 + 1])
+            : "r"(a[i]), "r"(b[i / 2]));
+      } else {
+        asm volatile(
+            "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+            "{%0, %1}, {%2}, {%3}, {%0, %1};\n"
+            : "+r"(d[i % 2 * 2]), "+r"(d[i % 2 * 2 + 1])
+            : "r"(a[i]), "r"(b[i / 2]));
+      }
+    }
+  } else if constexpr (kUnsigned) {
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
@@ -130,15 +153,27 @@ __device__ __forceinline__ void take_vector(const uint8_t* st, int i,
   ldmatrix_x4(x, st + i * 512 + w * 128 + row * 16);
 }
 
-// 16 bytes from global to shared memory, past the L1 cache.
+// 16 bytes from global to shared memory, past the L1 cache. They are there for
+// the thread after async_commit() and async_wait().
 __device__ __forceinline__ void async_copy16(void* dst, const void* src) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-               :
-               : "l"(__cvta_generic_to_shared(dst)), "l"(src)
-               : "memory");
+  if constexpr (kCpAsync) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :
+                 : "l"(__cvta_generic_to_shared(dst)), "l"(src)
+                 : "memory");
+  } else {
+    copyAs<uint4>(dst, src);
+  }
 }
 __device__ __forceinline__ void async_commit() {
-  asm volatile("cp.async.commit_group;" : : : "memory");
+  if constexpr (kCpAsync) {
+    asm volatile("cp.async.commit_group;" : : : "memory");
+  }
+}
+__device__ __forceinline__ void async_wait() {
+  if constexpr (kCpAsync) {
+    asm volatile("cp.async.wait_group 0;" : : : "memory");
+  }
 }
 
 }  // namespace int8

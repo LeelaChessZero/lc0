@@ -261,7 +261,7 @@ __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
       copyAs<uint32_t>(&sm.listed[group * 16 + r + 8][quad * 2], &down);
     }
   }
-  asm volatile("cp.async.wait_group 0;" : : : "memory");
+  async_wait();
   __syncthreads();
 
   // The warp's rows of Q: 16 from 16 side, 16 from 32 + 16 side. K stays in
@@ -427,7 +427,7 @@ __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
       ldmatrix_x4(listed[i], rows + lane % 8 * kTokens +
                                  ((i * 4 + lane / 8) ^ lane % 8) * 8);
     }
-    asm volatile("cp.async.wait_group 0;" : : : "memory");
+    async_wait();
     __syncthreads();
     const uint8_t* edge_rows =
         (e == 0 ? sm.edge0 : sm.edge1) + side * kGroup + lane * 16;
@@ -457,7 +457,7 @@ __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
       const half2 add = __hadd2_rn(
           fixed[n], *reinterpret_cast<const half2*>(&listed[n / 4][n % 4]));
       const float2 adds = __half22float2(add);
-      float logit[2];
+      [[maybe_unused]] float logit[2];
 #pragma unroll
       for (int k = 0; k < 2; ++k) {
         float l = __fmaf_rn(__int_as_float(sums[n][e * 2 + k]), scale_s,
@@ -504,7 +504,7 @@ __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
     }
   }
 
-  asm volatile("cp.async.wait_group 0;" : : : "memory");
+  async_wait();
   __syncthreads();
   // P V. The B fragments want words of V over four squares j, a transposing
   // ldmatrix gives such of two j and two channels.
