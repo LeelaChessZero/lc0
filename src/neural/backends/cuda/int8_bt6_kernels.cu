@@ -198,7 +198,6 @@ __global__ void bt6_norm_kernel(int N, const half* r,
     }
   }
   const int step = gridDim.x * blockDim.x / 32;
-#pragma nounroll
   for (int n = (blockIdx.x * blockDim.x + threadIdx.x) / 32; n < N; n += step) {
     const LaneRow<V> in(r + static_cast<size_t>(n) * C);
     // The values reach 20,000 with a common part per row: the squares are taken

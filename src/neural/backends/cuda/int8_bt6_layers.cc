@@ -90,9 +90,9 @@ std::vector<float> Interleave(const std::vector<float>& a,
 Int8Bt6Body::Int8Bt6Body(const MultiHeadWeights& weights,
                          const std::vector<int>& edge_update_after, float eps,
                          float embedding_alpha, bool relu_gate)
-    : device_(Int8GetDevice()),
+    : embedding_alpha_(embedding_alpha),
+      device_(Int8GetDevice()),
       eps_(eps),
-      embedding_alpha_(embedding_alpha),
       blocks_(weights.encoder.size()) {
   for (const auto& e : weights.encoder) {
     const auto& m = e.mha;
