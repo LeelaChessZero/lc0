@@ -1781,41 +1781,10 @@ static void cublasXgemmBiasAct(cublasHandle_t handle, cublasOperation_t transa,
                                float alpha, const DataType* A, int lda,
                                const DataType* B, int ldb, float beta,
                                DataType* C, int ldc, const DataType* bias,
-                               ActivationFunction act, cudaStream_t stream,
-                               bool bias_via_add_vectors = false) {
-#if defined(USE_HIP) && defined(USE_HIPBLASLT)
-  if constexpr (std::is_same_v<half, DataType>) {
-    if (alpha == 1.0f && beta == 0.0f && bias != nullptr) {
-      hipblasLtEpilogue_t epilogue = HIPBLASLT_EPILOGUE_DEFAULT;
-      bool supported = false;
-      if (act == ACTIVATION_NONE) {
-        epilogue = HIPBLASLT_EPILOGUE_BIAS;
-        supported = true;
-      } else if (act == ACTIVATION_RELU) {
-        epilogue = HIPBLASLT_EPILOGUE_RELU_BIAS;
-        supported = true;
-      } else if (act == ACTIVATION_SWISH) {
-        epilogue = HIPBLASLT_EPILOGUE_SWISH_BIAS_EXT;
-        supported = true;
-      }
-      if (supported) {
-        hipblasStatus_t lt_st = hip_backend::HipblasLtGemm(
-            handle, transa, transb, m, n, k, alpha, A, HIP_R_16F, lda, 0, B,
-            HIP_R_16F, ldb, 0, beta, C, HIP_R_16F, ldc, 0, 1, bias, HIP_R_16F,
-            epilogue);
-        if (lt_st == HIPBLAS_STATUS_SUCCESS) {
-          return;
-        }
-      }
-    }
-  }
-#endif
-
+                               ActivationFunction act, cudaStream_t stream) {
   cublasXgemm<DataType>(handle, transa, transb, m, n, k, alpha, A, lda, B,
                         ldb, beta, C, ldc);
   if (bias != nullptr || act != ACTIVATION_NONE) {
-#if defined(USE_HIP)
-    (void)bias_via_add_vectors;
     // addBiasBatched requires C % 4 == 0, supports at most 4096 channels and a
     // limited set of activations; fall back to the generic vector-add kernel
     // otherwise.
@@ -1838,14 +1807,6 @@ static void cublasXgemmBiasAct(cublasHandle_t handle, cublasOperation_t transa,
     } else {
       addBiasBatched(C, C, bias, 1, n, m, act, stream);
     }
-#else
-    // Same kernels the CUDA backend always used for the separate bias step.
-    if (bias_via_add_vectors) {
-      addVectors(C, C, const_cast<DataType*>(bias), n * m, n * m, m, act, stream);
-    } else {
-      addBiasBatched(C, C, bias, 1, n, m, act, stream);
-    }
-#endif
   }
 }
 
@@ -2485,7 +2446,7 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
           cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch, num_inputs,
           1.0f, (const DataType*)ip_emb_pre_w_, num_inputs,
           (const DataType*)scratch, num_inputs, 0.0f, buffer1, num_outputs,
-          ip_emb_pre_b_, ACTIVATION_NONE, stream, true);
+          ip_emb_pre_b_, ACTIVATION_NONE, stream);
       inputPreprocessForAttentionBody((DataType*)scratch, input, buffer1, N,
                                       kInputPlanes, embedding_dense_size_, true,
                                       stream);
@@ -2685,7 +2646,7 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
                                 batch, num_inputs, 1.0f, (const DataType*)ip2_val_w_,
                                 num_inputs, (DataType*)scratch, num_inputs, 0.0f,
                                 layer_out, num_outputs, ip2_val_b_,
-                                wdl_ ? ACTIVATION_NONE : ACTIVATION_TANH, stream, true);
+                                wdl_ ? ACTIVATION_NONE : ACTIVATION_TANH, stream);
   }
 }
 
