@@ -184,13 +184,13 @@ std::unique_ptr<Backend> NetworkAsBackendFactory::Create(
   OptionsDict network_options;
   network_options.AddSubdictFromString(backend_options);
 
-  const float blend_optimistic =
-      options.Get<float>(SharedBackendParams::kPolicyBlendOptimistic);
+  const float blend_optimistic = options.GetOrDefault<float>(
+      SharedBackendParams::kPolicyBlendOptimistic, 0.0f);
   if (blend_optimistic > 0.0f) {
     network_options.Set<float>("policy_blend_optimistic", blend_optimistic);
   }
-  const float blend_soft =
-      options.Get<float>(SharedBackendParams::kPolicyBlendSoft);
+  const float blend_soft = options.GetOrDefault<float>(
+      SharedBackendParams::kPolicyBlendSoft, 0.0f);
   if (blend_soft > 0.0f) {
     network_options.Set<float>("policy_blend_soft", blend_soft);
   }
