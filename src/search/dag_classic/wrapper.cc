@@ -76,8 +76,9 @@ class DagClassicSearch : public SearchBase {
 
   const OptionsDict* options_;
   std::unique_ptr<classic::TimeManager> time_manager_;
-  std::unique_ptr<Search> search_;
   std::unique_ptr<NodeTree> tree_;
+  classic::ObjectiveEval objective_eval_;
+  std::unique_ptr<Search> search_;
   TranspositionTable tt_;
   std::optional<std::chrono::steady_clock::time_point> move_start_time_;
 };
@@ -111,8 +112,13 @@ void DagClassicSearch::NewGame() {
 
 void DagClassicSearch::SetPosition(const GameState& pos) {
   LCTRACE_FUNCTION_SCOPE;
+  // Finish any outstanding backups before changing the root or its sums.
+  search_.reset();
   if (!tree_) tree_ = std::make_unique<NodeTree>();
+  const auto* old_head = tree_->GetCurrentHead();
   const bool is_same_game = tree_->ResetToPosition(pos);
+  if (!is_same_game || old_head != tree_->GetCurrentHead())
+    objective_eval_ = {};
   LOGFILE << "Tree reset to a new position.";
   if (!is_same_game) time_manager_ = classic::MakeTimeManager(*options_);
 }
@@ -123,6 +129,7 @@ void DagClassicSearch::StartSearch(const GoParams& params) {
       std::make_unique<NonOwningUciRespondForwarder>(uci_responder_);
   if (options_->Get<Button>(kClearTree).TestAndReset()) {
     tree_->TrimTreeAtHead();
+    objective_eval_ = {};
     LOGFILE << "Tree cleared.";
   }
 
@@ -146,7 +153,7 @@ void DagClassicSearch::StartSearch(const GoParams& params) {
       *tree_, backend_, std::move(forwarder),
       StringsToMovelist(params.searchmoves, tree_->HeadPosition().GetBoard()),
       *move_start_time_, std::move(stopper), params.infinite, params.ponder,
-      *options_, &tt_, syzygy_tb_);
+      *options_, &tt_, syzygy_tb_, &objective_eval_);
 
   LOGFILE << "Timer started at "
           << FormatTime(SteadyClockToSystemClock(*move_start_time_));

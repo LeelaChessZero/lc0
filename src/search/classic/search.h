@@ -38,6 +38,7 @@
 #include "chess/uciloop.h"
 #include "neural/backend.h"
 #include "search/classic/node.h"
+#include "search/classic/objective_eval.h"
 #include "search/classic/params.h"
 #include "search/classic/stoppers/timemgr.h"
 #include "syzygy/syzygy.h"
@@ -54,7 +55,8 @@ class Search {
          const MoveList& searchmoves,
          std::chrono::steady_clock::time_point start_time,
          std::unique_ptr<SearchStopper> stopper, bool infinite, bool ponder,
-         const OptionsDict& options, SyzygyTablebase* syzygy_tb);
+         const OptionsDict& options, SyzygyTablebase* syzygy_tb,
+         ObjectiveEval* objective_eval = nullptr);
 
   ~Search();
 
@@ -114,7 +116,8 @@ class Search {
   // Sets stop to true and notifies watchdog thread.
   void FireStopInternal();
 
-  void SendMovesStats() const;
+  void SendMovesStats() const REQUIRES_SHARED(nodes_mutex_)
+      REQUIRES(counters_mutex_);
   // Function which runs in a separate thread and watches for time and
   // uci `stop` command;
   void WatchdogThread();
@@ -126,7 +129,19 @@ class Search {
 
   // Returns verbose information about given node, as vector of strings.
   // Node can only be root or ponder (depth 1).
-  std::vector<std::string> GetVerboseStats(const Node* node) const;
+  std::vector<std::string> GetVerboseStats(const Node* node) const
+      REQUIRES_SHARED(nodes_mutex_);
+
+  // Whether reported evals use the objective sums below.
+  bool TrackObjectiveEval() const {
+    return contempt_mode_ != ContemptMode::NONE &&
+           params_.GetWDLRescaleDiff() != 0.0f &&
+           params_.GetWDLEvalObjectivity() > 0.0f;
+  }
+  // Objectivity-adjusted WL and D of the root or a root child, in the node's
+  // own perspective. Returns false if there is nothing to report from.
+  bool GetObjectiveEval(const Node* node, float* wl, float* d) const
+      REQUIRES_SHARED(nodes_mutex_);
 
   // Returns the draw score at the root of the search. At odd depth pass true to
   // the value of @is_odd_depth to change the sign of the draw score.
@@ -197,6 +212,10 @@ class Search {
 
   std::vector<std::pair<Node*, int>> shared_collisions_
       GUARDED_BY(nodes_mutex_);
+
+  // Standalone searches have no wrapper to retain the sums.
+  ObjectiveEval local_objective_eval_;
+  ObjectiveEval& objective_eval_ GUARDED_BY(nodes_mutex_);
 
   std::unique_ptr<UciResponder> uci_responder_;
   ContemptMode contempt_mode_;
@@ -327,6 +346,9 @@ class SearchWorker {
 
     // Details that are filled in as we go.
     bool ooo_completed = false;
+    // Objectivity-rescaled leaf value, in the same perspective as eval.
+    float obj_v = 0.0f;
+    float obj_d = 0.0f;
 
     static NodeToProcess Collision(Node* node, uint16_t depth,
                                    int collision_count, int max_count) {

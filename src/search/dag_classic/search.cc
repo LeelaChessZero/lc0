@@ -195,7 +195,8 @@ Search::Search(const NodeTree& tree, Backend* backend,
                std::chrono::steady_clock::time_point start_time,
                std::unique_ptr<classic::SearchStopper> stopper, bool infinite,
                bool ponder, const OptionsDict& options, TranspositionTable* tt,
-               SyzygyTablebase* syzygy_tb)
+               SyzygyTablebase* syzygy_tb,
+               classic::ObjectiveEval* objective_eval)
     : ok_to_respond_bestmove_(!infinite && !ponder),
       stopper_(std::move(stopper)),
       root_node_(tree.GetCurrentHead()),
@@ -211,6 +212,7 @@ Search::Search(const NodeTree& tree, Backend* backend,
       root_move_filter_(MakeRootMoveFilter(
           searchmoves_, syzygy_tb_, played_history_,
           params_.GetSyzygyFastPlay(), &tb_hits_, &root_is_in_dtz_)),
+      objective_eval_(objective_eval ? *objective_eval : local_objective_eval_),
       uci_responder_(std::move(uci_responder)) {
   // Evict expired entries from the transposition table.
   // Garbage collection may lead to expiration at any time so this is not
@@ -244,6 +246,7 @@ Search::Search(const NodeTree& tree, Backend* backend,
                            : ContemptMode::WHITE;
     }
   }
+  objective_eval_.Configure(params_, contempt_mode_);
 }
 
 namespace {
@@ -308,6 +311,19 @@ inline double WDLRescale(float& v, float& d, float wdl_rescale_ratio,
 }
 }  // namespace
 
+bool Search::GetObjectiveEval(const Node* node, bool is_root_child, float* wl,
+                              float* d) const {
+  if (!TrackObjectiveEval() || !node || node->IsTerminal()) return false;
+  if (node == root_node_) {
+    return objective_eval_.root.Apply(node->GetWL(), node->GetD(), wl, d);
+  }
+  if (is_root_child && node->Index() < objective_eval_.edges.size()) {
+    return objective_eval_.edges[node->Index()].Apply(node->GetWL(),
+                                                      node->GetD(), wl, d);
+  }
+  return false;
+}
+
 void Search::SendUciInfo(const classic::IterationStats& stats)
                          REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
   const auto max_pv = params_.GetMultiPv();
@@ -337,17 +353,38 @@ void Search::SendUciInfo(const classic::IterationStats& stats)
 
   int multipv = 0;
   const auto default_q = -root_node_->GetQ(-draw_score);
-  const auto default_wl = -root_node_->GetWL();
-  const auto default_d = root_node_->GetD();
+  auto default_wl = -root_node_->GetWL();
+  auto default_d = root_node_->GetD();
+  bool have_root_obj = false;
+  if (GetObjectiveEval(root_node_, /*is_root_child=*/false, &default_wl,
+                       &default_d)) {
+    default_wl = -default_wl;
+    have_root_obj = true;
+  }
   for (const auto& edge : edges) {
     ++multipv;
     uci_infos.emplace_back(common_info);
     auto& uci_info = uci_infos.back();
     auto wl = edge.GetWL(default_wl);
     auto d = edge.GetD(default_d);
+    bool used_obj = false;
+    if (edge.GetN() > 0) {
+      used_obj = GetObjectiveEval(edge.node(), /*is_root_child=*/true, &wl, &d);
+    } else {
+      used_obj = have_root_obj;
+    }
     float mu_uci = 0.0f;
-    if (score_type == "WDL_mu" || (params_.GetWDLRescaleDiff() != 0.0f &&
-                                   contempt_mode_ != ContemptMode::NONE)) {
+    if (used_obj) {
+      if (score_type == "WDL_mu") {
+        // Unshifted mu of the reported WDL, leaving wl and d untouched.
+        auto mu_wl = wl;
+        auto mu_d = d;
+        mu_uci = WDLRescale(mu_wl, mu_d, 1.0f, 0.0f, 1.0f, false,
+                            params_.GetWDLMaxS());
+      }
+    } else if (score_type == "WDL_mu" ||
+               (params_.GetWDLRescaleDiff() != 0.0f &&
+                contempt_mode_ != ContemptMode::NONE)) {
       auto sign = ((contempt_mode_ == ContemptMode::BLACK) ==
                    played_history_.IsBlackToMove())
                       ? 1.0f
@@ -544,21 +581,27 @@ std::vector<std::string> Search::GetVerboseStats(
     print(oss, "(+", f, ") ", 2);
     print(oss, "(P: ", p * 100, "%) ", 5, p >= 0.99995f ? 1 : 2);
   };
-  auto print_stats = [&](auto* oss, const auto* n) {
+  auto print_stats = [&](auto* oss,
+                         const auto* n) REQUIRES_SHARED(nodes_mutex_) {
     const auto sign = n == node ? -1 : 1;
     if (n) {
       auto wl = sign * n->GetWL();
       auto d = n->GetD();
-      auto is_perspective = ((contempt_mode_ == ContemptMode::BLACK) ==
-                             played_history_.IsBlackToMove())
-                                ? 1.0f
-                                : -1.0f;
-      WDLRescale(
-          wl, d, params_.GetWDLRescaleRatio(),
-          contempt_mode_ == ContemptMode::NONE
-              ? 0
-              : params_.GetWDLRescaleDiff() * params_.GetWDLEvalObjectivity(),
-          is_perspective, true, params_.GetWDLMaxS());
+      const bool is_root_child = (n == node) ? !is_root : is_root;
+      if (GetObjectiveEval(n, is_root_child, &wl, &d)) {
+        wl *= sign;
+      } else {
+        auto is_perspective = ((contempt_mode_ == ContemptMode::BLACK) ==
+                               played_history_.IsBlackToMove())
+                                  ? 1.0f
+                                  : -1.0f;
+        WDLRescale(
+            wl, d, params_.GetWDLRescaleRatio(),
+            contempt_mode_ == ContemptMode::NONE
+                ? 0
+                : params_.GetWDLRescaleDiff() * params_.GetWDLEvalObjectivity(),
+            is_perspective, true, params_.GetWDLMaxS());
+      }
       print(oss, "(WL: ", wl, ") ", 8, 5);
       print(oss, "(D: ", d, ") ", 5, 3);
       print(oss, "(M: ", n->GetM(), ") ", 4, 1);
@@ -635,7 +678,8 @@ std::vector<std::string> Search::GetVerboseStats(
   return infos;
 }
 
-void Search::SendMovesStats() const REQUIRES(counters_mutex_) {
+void Search::SendMovesStats() const REQUIRES_SHARED(nodes_mutex_)
+    REQUIRES(counters_mutex_) {
   auto move_stats = GetVerboseStats(root_node_, std::nullopt);
 
   if (params_.GetVerboseStats()) {
@@ -2131,6 +2175,16 @@ void SearchWorker::FetchSingleNodeResult(NodeToProcess* node_to_process) {
       auto sign = (root_stm ^ node_to_process->history.IsBlackToMove())
                       ? 1.0f
                       : -1.0f;
+      if (search_->TrackObjectiveEval()) {
+        node_to_process->obj_v = node_to_process->eval->q;
+        node_to_process->obj_d = node_to_process->eval->d;
+        const float obj_ratio = params_.GetWDLObjRescaleRatio();
+        const float obj_diff = params_.GetWDLObjRescaleDiff();
+        if (obj_ratio != 1.0f || obj_diff != 0.0f) {
+          WDLRescale(node_to_process->obj_v, node_to_process->obj_d, obj_ratio,
+                     obj_diff, sign, false, params_.GetWDLMaxS());
+        }
+      }
       WDLRescale(node_to_process->eval->q, node_to_process->eval->d,
                  params_.GetWDLRescaleRatio(),
                  search_->contempt_mode_ == ContemptMode::NONE
@@ -2292,10 +2346,47 @@ void SearchWorker::DoBackupUpdateSingleNode(
     m = nl->GetM() + 1;
   }
 
+  // Leaf value as searched (leaf_*) and objectivity-rescaled (obj_*), in the
+  // same perspective as v. Carried up apart from v, which transpositions
+  // replace by a low node average. An exact value replaces both from there
+  // on; a visit ending on a non-terminal transposition is not tracked.
+  const bool track_obj = search_->TrackObjectiveEval();
+  const bool v_exact = nr >= 2 || n->IsTerminal() || (nl && nl->IsTerminal());
+  bool has_obj = v_exact || node_to_process.nn_queried;
+  float leaf_v = v;
+  float leaf_d = d;
+  float obj_v = v;
+  float obj_d = d;
+  if (!v_exact && node_to_process.nn_queried) {
+    leaf_v = -node_to_process.eval->q;
+    leaf_d = node_to_process.eval->d;
+    obj_v = -node_to_process.obj_v;
+    obj_d = node_to_process.obj_d;
+  }
+  const auto set_exact = [&]() {
+    leaf_v = obj_v = v;
+    leaf_d = obj_d = d;
+    has_obj = true;
+  };
+
   // Backup V value up to a root. After 1 visit, V = Q.
   for (auto it = path.crbegin(); it != path.crend();
        /* ++it in the body */) {
     n->FinalizeScoreUpdate(v, d, m, node_to_process.multivisit);
+    if (track_obj && has_obj) {
+      if (n == search_->root_node_) {
+        search_->objective_eval_.root.Add(obj_v, obj_d, leaf_v, leaf_d,
+                                          node_to_process.multivisit);
+      } else {
+        auto next_it = std::next(it);
+        if (next_it != path.crend() &&
+            std::get<0>(*next_it) == search_->root_node_) {
+          search_->objective_eval_
+              .Edge(n->Index(), search_->root_node_->GetNumEdges())
+              .Add(obj_v, obj_d, leaf_v, leaf_d, node_to_process.multivisit);
+        }
+      }
+    }
     if (n_to_fix > 0 && !n->IsTerminal()) {
       n->AdjustForTerminal(v_delta, d_delta, m_delta, n_to_fix);
     }
@@ -2308,6 +2399,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
       v = 0.0f;
       d = 1.0f;
       m = nm + 1;
+      set_exact();
     }
     if (n->IsRepetition()) n_to_fix = 0;
 
@@ -2326,6 +2418,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
       d = pl->GetD();
       m = pl->GetM();
       n_to_fix = 0;
+      set_exact();
     }
     pl->FinalizeScoreUpdate(v, d, m, node_to_process.multivisit);
     if (n_to_fix > 0) {
@@ -2340,12 +2433,15 @@ void SearchWorker::DoBackupUpdateSingleNode(
 
     // Q will be flipped for opponent.
     v = -v;
+    leaf_v = -leaf_v;
+    obj_v = -obj_v;
     v_delta = -v_delta;
     m++;
 
     MaybeAdjustForTerminalOrTransposition(p, pl, v, d, m, n_to_fix, v_delta,
                                           d_delta, m_delta,
                                           update_parent_bounds);
+    if (p->IsTerminal()) set_exact();
 
     // Update the stats.
     // Best move.

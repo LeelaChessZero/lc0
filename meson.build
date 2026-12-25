@@ -176,6 +176,9 @@ files += [
   'src/neural/xla/onnx2hlo.cc',
   'src/neural/xla/print_hlo.cc',
   'src/neural/xla/xla_tensor.cc',
+]
+
+classic_search_files = [
   'src/search/classic/params.cc',
   'src/search/classic/search.cc',
   'src/search/classic/stoppers/alphazero.cc',
@@ -188,6 +191,10 @@ files += [
   'src/search/classic/stoppers/timemgr.cc',
   'src/search/classic/wrapper.cc',
   'src/search/register.cc',
+]
+files += classic_search_files
+
+files += [
   'src/selfplay/game.cc',
   'src/selfplay/loop.cc',
   'src/selfplay/multigame.cc',
@@ -228,11 +235,13 @@ endif
 ## DAG CLASSIC SEARCH
 #############################################################################
 if get_option('dag_classic')
-  files += [
+  dag_search_files = [
     'src/search/dag_classic/node.cc',
     'src/search/dag_classic/search.cc',
     'src/search/dag_classic/wrapper.cc',
   ]
+  files += dag_search_files
+  classic_search_files += dag_search_files
 endif
 
 #############################################################################
@@ -1194,6 +1203,12 @@ if get_option('gtest')
                'src/neural/memcache.cc', pb_files,
     include_directories: includes, link_with: lc0_lib, dependencies: [gtest, gmock]),
     args: '--gtest_output=xml:engine_test.xml', timeout: 90)
+
+  test('SearchTest',
+    executable('search_test', 'src/search/classic/search_test.cc',
+               classic_search_files, pb_files,
+    include_directories: includes, link_with: lc0_lib, dependencies: [gtest, deps]),
+    args: '--gtest_output=xml:search_test.xml', timeout: 90)
 endif
 
 
