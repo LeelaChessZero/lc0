@@ -456,19 +456,35 @@ __device__ void OutputTransform_kernel(int N, int C, int se_K, T* output,
 #endif
 }
 
-// Shuffle participation mask. HIP requires a 64-bit mask (ROCm static_asserts
-// sizeof(mask)==8) AND asserts at runtime that the mask exactly equals the set
-// of active lanes (mask == __ballot(true)). A literal full mask therefore faults
-// whenever a block is not a whole multiple of the 64-lane wavefront (e.g.
-// layer_norm launches (32,1,z) blocks whose last wavefront is half-populated),
-// so use __activemask() -- it is exactly the active set on any wave size and in
-// any divergence state. CUDA keeps the 32-bit full-warp literal it has always
-// used (its warp is always 32 wide and fully active at these call sites).
+// Warp shuffles. The NVIDIA build keeps the *_sync forms with the 32-bit
+// full-warp mask it has always used (its warp is always 32 wide and fully
+// active at these call sites).
+//
+// On AMD the *_sync forms are thin wrappers around the plain shuffles that, on
+// every call, also check at run time that the mask equals the set of active
+// lanes; they also only exist from ROCm 6.2 on (opt-in until ROCm 7). A
+// wavefront executes its active lanes in lock step, so the plain shuffles are
+// exact here, work with every ROCm release (including the ROCm 5.7 still used
+// with gfx906 / MI50) and skip the per-call mask check inside the reductions.
+// The call sites below only exchange data inside a 32-lane subgroup (xor masks
+// < 32, width-32 broadcast) or, for the down-shuffle, only consume the result
+// in lane 0 of each subgroup, so lanes of a partially populated wavefront are
+// never read.
+__device__ __forceinline__ float lc0ShflXor(float x, int lane_mask) {
 #if defined(USE_HIP)
-#define LC0_FULL_WARP_MASK (__activemask())
+  return __shfl_xor(x, lane_mask);
 #else
-#define LC0_FULL_WARP_MASK 0xFFFFFFFFu
+  return __shfl_xor_sync(0xFFFFFFFFu, x, lane_mask);
 #endif
+}
+
+__device__ __forceinline__ float lc0ShflDown(float x, unsigned int delta) {
+#if defined(USE_HIP)
+  return __shfl_down(x, delta);
+#else
+  return __shfl_down_sync(0xFFFFFFFFu, x, delta);
+#endif
+}
 
 // All warp reductions below combine exactly 32 lanes (the butterfly runs masks
 // 16..1, touching only bits 0-4), matching a 32-lane NVIDIA warp. On a 64-lane
@@ -480,8 +496,7 @@ __device__ void OutputTransform_kernel(int N, int C, int se_K, T* output,
 // fast reduction for the warp
 __device__ __forceinline__ float warpReduce(float x) {
 #pragma unroll
-  for (int mask = 16; mask > 0; mask >>= 1)
-    x += __shfl_xor_sync(LC0_FULL_WARP_MASK, x, mask);
+  for (int mask = 16; mask > 0; mask >>= 1) x += lc0ShflXor(x, mask);
 
   return x;
 }
@@ -489,8 +504,7 @@ __device__ __forceinline__ float warpReduce(float x) {
 // fast max reduction for the warp
 __device__ __forceinline__ float warpMax(float x) {
 #pragma unroll
-  for (int mask = 16; mask > 0; mask >>= 1)
-    x = max(x, __shfl_xor_sync(LC0_FULL_WARP_MASK, x, mask));
+  for (int mask = 16; mask > 0; mask >>= 1) x = max(x, lc0ShflXor(x, mask));
 
   return x;
 }
@@ -501,7 +515,11 @@ __device__ __forceinline__ float warpMax(float x) {
 // upper half (a different data row) is not clobbered with the lower half's value
 // -- the wave64 softmax-broadcast correctness fix.
 __device__ __forceinline__ float subgroupBroadcast0(float x) {
-  return __shfl_sync(LC0_FULL_WARP_MASK, x, 0, 32);
+#if defined(USE_HIP)
+  return __shfl(x, 0, 32);
+#else
+  return __shfl_sync(0xFFFFFFFFu, x, 0, 32);
+#endif
 }
 
 // atomic max implementation for floats
@@ -743,13 +761,29 @@ __global__ __launch_bounds__(
 }
 
 constexpr int kOpInpTransformBlockSize = 64;
+
+// The second __launch_bounds__ argument means "minimum resident blocks per SM"
+// to nvcc, but HIP maps it to amdgpu_waves_per_eu, i.e. a minimum number of
+// waves per SIMD. A 64-thread block is a single wave, so "4" there forces four
+// waves per SIMD and caps the kernel at 256 / 4 = 64 VGPRs on GCN/CDNA. This
+// kernel keeps a whole 8x8 board plus a 6x6 tile per thread in registers, so
+// with that cap it spilled 200-500 bytes per lane to scratch memory on gfx906
+// (and every residual block of a CNN net runs it). On AMD only the block size
+// is given, which lets the compiler allocate the registers it needs.
+#if defined(USE_HIP)
+#define LC0_OP_INP_TRANSFORM_LAUNCH_BOUNDS \
+  __launch_bounds__(kOpInpTransformBlockSize)
+#else
+#define LC0_OP_INP_TRANSFORM_LAUNCH_BOUNDS \
+  __launch_bounds__(kOpInpTransformBlockSize, 4)
+#endif
+
 template <typename T, ActivationFunction activation, bool use_bias,
           bool use_skip>
-__global__ __launch_bounds__(
-    kOpInpTransformBlockSize,
-    4) void OutputTransform_relu_InputTransform_kernel(int N, int C, T* output,
-                                                       const T* input, T* skip,
-                                                       const T* bias) {
+__global__ LC0_OP_INP_TRANSFORM_LAUNCH_BOUNDS void
+OutputTransform_relu_InputTransform_kernel(int N, int C, T* output,
+                                           const T* input, T* skip,
+                                           const T* bias) {
 #ifdef HAS_FP16_SUPPORT
   const bool fp16 = std::is_same<half, T>::value;
 

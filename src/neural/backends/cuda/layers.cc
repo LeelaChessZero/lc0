@@ -1718,6 +1718,20 @@ EncoderBlock<DataType>::EncoderBlock(
     smol_dense_2_size_ = cpu_weights.mha.smolgen.dense2_b.size();
     smol_global_size_ = smolgen_global_size;
 
+#if defined(USE_HIP)
+    if constexpr (std::is_same<half, DataType>::value) {
+      // rocBLAS runs this narrow fp16 GEMM (smol_compress_size_ outputs)
+      // about twice as fast with the weights transposed, see Eval().
+      const auto& w = cpu_weights.mha.smolgen.compress;
+      std::vector<float> wt(w.size());
+      for (int o = 0; o < smol_compress_size_; o++) {
+        for (int i = 0; i < mha_q_size_; i++) {
+          wt[i * smol_compress_size_ + o] = w[o * mha_q_size_ + i];
+        }
+      }
+      allocAndUpload<DataType>(&smol_compress, wt, scratch);
+    } else
+#endif
     allocAndUpload<DataType>(&smol_compress, cpu_weights.mha.smolgen.compress,
                              scratch);
     allocAndUpload<DataType>(&smol_dense1_w, cpu_weights.mha.smolgen.dense1_w,
@@ -1857,6 +1871,14 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
       const int num_inputs = d_model;
       const int num_outputs = smol_compress_size_;
       const int batch = N * 64;
+#if defined(USE_HIP)
+      if constexpr (std::is_same<half, DataType>::value) {
+        cublasXgemm<DataType>(
+            cublas, CUBLAS_OP_N, CUBLAS_OP_N, num_outputs, batch, num_inputs,
+            1.0f, (const DataType*)smol_compress, num_outputs, in_out_tensor,
+            num_inputs, 0.0f, scratch, num_outputs);
+      } else
+#endif
       cublasXgemm<DataType>(
           cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch, num_inputs,
           1.0f, (const DataType*)smol_compress, num_inputs, in_out_tensor,
@@ -1918,6 +1940,13 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   DataType* mha_k;
   DataType* mha_v;
 
+  bool fused_attention = false;
+#if defined(USE_HIP)
+  if constexpr (std::is_same<half, DataType>::value) {
+    fused_attention = use_fused_mha_ && fusedAttentionHipSupported(depth);
+  }
+#endif
+
   {
     const int num_inputs = embedding_op_size_;
     const int num_outputs = d_model;
@@ -1933,8 +1962,11 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
         mha_qkv_w, num_inputs, num_inputs * num_outputs, in_out_tensor,
         num_inputs, 0, 0.0f, mha_q, num_outputs, num_outputs * max_batch, 3,
         use_gemm_ex_);
-    addBiasBatched<DataType>(mha_q, mha_q, mha_qkv_b, 3, batch, num_outputs,
-                             max_batch, ACTIVATION_NONE, stream);
+    // The fused attention adds the biases itself.
+    if (!fused_attention) {
+      addBiasBatched<DataType>(mha_q, mha_q, mha_qkv_b, 3, batch, num_outputs,
+                               max_batch, ACTIVATION_NONE, stream);
+    }
   }
 
   // Apply split_heads() to q, k and v
@@ -1957,6 +1989,18 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   float factor = 1.0f / sqrt((float)depth);
 
   DataType* attn_out = buffer2;
+#if defined(USE_HIP)
+  if constexpr (std::is_same<half, DataType>::value) {
+    if (fused_attention) {
+      // buffer1, as buffer2 holds the smolgen weights the kernel reads.
+      attn_out = buffer1;
+      fusedAttentionHip(attn_out, mha_q, mha_k, mha_v, mha_qkv_b,
+                        has_smolgen_ ? buffer2 : nullptr, N, encoder_heads_,
+                        depth, d_model, stream);
+    }
+  }
+  if (!fused_attention)
+#endif
 #ifdef USE_CUTLASS
   if (use_fused_mha_) {
     // Write attention output to buffer1 so it never aliases the smolgen
