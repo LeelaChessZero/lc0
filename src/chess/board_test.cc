@@ -2228,6 +2228,20 @@ TEST(ChessBoard, InvalidFEN) {
   TestInvalid("rnbqkbnr/ppp2ppp/4p3/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq A6 0 3");
 }
 
+// The fields after the en passant square are optional.
+TEST(ChessBoard, FenEndingAtEnPassantSquare) {
+  ChessBoard full;
+  full.SetFromFen(
+      "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 2");
+  ChessBoard board;
+  board.SetFromFen("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6");
+  EXPECT_EQ(board, full);
+  EXPECT_FALSE(board.en_passant().empty());
+  board.SetFromFen("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 ");
+  EXPECT_EQ(board, full);
+  TestInvalid("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d");
+}
+
 // Default promotion to knight was leaving an en-passant flag set.
 TEST(ChessBoard, InvalidEnPassantFromKnightPromotion) {
   ChessBoard board;

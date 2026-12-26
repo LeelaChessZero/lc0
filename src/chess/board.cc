@@ -1074,7 +1074,7 @@ void ChessBoard::SetFromFen(std::string_view fen, int* rule50_ply, int* moves) {
   if (fen[pos] == '-') {
     ++pos;
   } else {
-    if (pos + 2 >= fen.size()) complain("en passant square expected");
+    if (pos + 2 > fen.size()) complain("en passant square expected");
     const File file = File::Parse(fen[pos]);
     const Rank rank = Rank::Parse(fen[pos + 1]);
     if (!file.IsValid() || !rank.IsValid()) complain("bad en passant square");
