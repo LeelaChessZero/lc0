@@ -45,11 +45,6 @@ namespace lc0ex {
 // until that Executable is destroyed. An Execution and its buffers must not
 // outlive their Executable. Distinct Executions may be used concurrently; an
 // individual Execution must only be accessed by one host thread at a time.
-struct TargetInfo {
-  pblczero::Target::Vendor vendor = pblczero::Target::VENDOR_UNKNOWN;
-  std::string architecture;
-};
-
 struct BufferInfo {
   std::string name;
   pblczero::Buffer::DataType data_type = pblczero::Buffer::DATA_TYPE_UNKNOWN;
@@ -57,11 +52,6 @@ struct BufferInfo {
   std::vector<std::int64_t> strides;
   std::uint64_t size_bytes = 0;
   std::uint64_t offset_bytes = 0;
-};
-
-struct ParameterInfo {
-  std::string name;
-  pblczero::ParameterType type = pblczero::ParameterType_PARAMETER_TYPE_UNKNOWN;
 };
 
 struct ProgramInfo {
@@ -73,7 +63,6 @@ class Buffer {
  public:
   virtual ~Buffer() = default;
 
-  virtual const BufferInfo& GetInfo() const = 0;
   // Host copies complete before returning, and therefore accept ordinary
   // pageable host memory. If size_bytes is specified, only that prefix is
   // copied.
@@ -85,25 +74,12 @@ class Buffer {
       std::optional<std::size_t> size_bytes = std::nullopt) const = 0;
 };
 
-class Parameter {
- public:
-  virtual ~Parameter() = default;
-
-  virtual const ParameterInfo& GetInfo() const = 0;
-  virtual bool IsSet() const = 0;
-  virtual void Set(std::uint32_t value) = 0;
-  virtual void Set(const Buffer& buffer) = 0;
-  virtual void Reset() = 0;
-};
-
 class Program {
  public:
   virtual ~Program() = default;
 
   virtual const ProgramInfo& GetInfo() const = 0;
-  virtual std::span<const BufferInfo> GetBuffers() const = 0;
   virtual const BufferInfo* FindBuffer(std::string_view name) const = 0;
-  virtual std::span<const ParameterInfo> GetParameters() const = 0;
 };
 
 // A reusable instance of one Program. It exclusively leases a stream and an
@@ -117,8 +93,6 @@ class Execution {
 
   // Only buffers belonging to this Execution's Program are available.
   virtual Buffer& GetBuffer(const BufferInfo& info) = 0;
-  virtual Parameter& GetParameter(std::string_view name) = 0;
-  virtual void ResetParameters() = 0;
   virtual void Run() = 0;
   virtual void Synchronize() = 0;
 };
@@ -127,25 +101,20 @@ class Executable {
  public:
   virtual ~Executable() = default;
 
-  virtual const TargetInfo& GetTarget() const = 0;
   virtual std::string_view GetMetadata() const = 0;
   // Only persistent buffers are available through an Executable.
   virtual std::span<const BufferInfo> GetBuffers() const = 0;
-  virtual std::span<const ParameterInfo> GetParameters() const = 0;
   virtual std::span<const ProgramInfo> GetPrograms() const = 0;
 
   virtual const BufferInfo* FindBuffer(std::string_view name) const = 0;
-  virtual const ParameterInfo* FindParameter(std::string_view name) const = 0;
   virtual const Program* FindProgram(std::string_view name) const = 0;
 
   virtual std::size_t GetPersistentAllocationSize() const = 0;
+  // Persistent storage is shared by all Executions; callers must not modify it
+  // while an Execution that may access it is in flight.
   virtual void CopyPersistentFromHost(
       std::span<const std::byte> source,
       std::optional<std::size_t> size_bytes = std::nullopt) = 0;
-
-  // Persistent storage is shared by all Executions; callers must not modify it
-  // while an Execution that may access it is in flight.
-  virtual Buffer& GetBuffer(const BufferInfo& info) = 0;
 
   virtual std::unique_ptr<Execution> CreateExecution(
       const Program& program) = 0;

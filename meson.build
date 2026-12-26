@@ -134,7 +134,7 @@ if get_option('lc0ex-runtime')
   deps += cu_driver
 
   foreach d : get_option('cudnn_include')
-    if run_command('scripts/checkdir.py', d, check : false).returncode() == 0
+    if fs.is_dir(d)
       includes += include_directories(d, is_system: true)
     endif
   endforeach

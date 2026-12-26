@@ -154,10 +154,9 @@ struct Lc0exCudaKernel {
 };
 
 struct Lc0exCudaArgument {
-  enum class Kind { kAllocation, kSymbol, kParameter, kNullPointer };
+  enum class Kind { kAllocation, kSymbol, kNullPointer };
 
   Kind kind_ = Kind::kAllocation;
-  std::size_t index_ = 0;
   pblczero::Node::Argument::AllocationLocation::AllocationKind
       allocation_kind_ =
           pblczero::Node::Argument::AllocationLocation::ALLOCATION_UNKNOWN;
@@ -167,8 +166,6 @@ struct Lc0exCudaArgument {
 
 struct Lc0exCudaNode {
   CUfunction function_ = nullptr;
-  // Whether any argument is a runtime Parameter.
-  bool has_parameters_ = false;
   std::array<unsigned int, 3> grid_ = {1, 1, 1};
   std::array<unsigned int, 3> block_ = {1, 1, 1};
   unsigned int dynamic_shared_memory_bytes_ = 0;
@@ -180,33 +177,20 @@ class Lc0exCudaExecutable;
 class Lc0exCudaExecution;
 class Lc0exCudaProgram;
 
-// An instantiated CUDA graph of one Program bound to one slot's allocation.
-// The source graph is kept alive so that its node handles can be used to
-// update kernel parameters of the instantiated graph.
-struct Lc0exCudaSlotGraph {
-  CUgraph graph_ = nullptr;
-  CUgraphExec graph_exec_ = nullptr;
-  std::vector<CUgraphNode> nodes_;
-};
-
-void DestroySlotGraph(Lc0exCudaSlotGraph& graph) {
-  if (graph.graph_exec_) IgnoreCuda(cuGraphExecDestroy(graph.graph_exec_));
-  if (graph.graph_) IgnoreCuda(cuGraphDestroy(graph.graph_));
-  graph = {};
-}
-
 struct Lc0exCudaExecutionSlot {
   Lc0exCudaAllocation allocation_;
   CUstream stream_ = nullptr;
-  // Graphs are cached per Program, so that alternating between programs (e.g.
-  // batch sizes) does not re-instantiate them.
-  std::unordered_map<const Lc0exCudaProgram*, Lc0exCudaSlotGraph> graphs_;
+  // Instantiated graphs are cached per Program, so that alternating between
+  // programs (e.g. batch sizes) does not re-instantiate them.
+  std::unordered_map<const Lc0exCudaProgram*, CUgraphExec> graphs_;
   bool in_use_ = false;
 };
 
 void DestroyExecutionSlot(Lc0exCudaExecutionSlot& slot) {
   if (slot.stream_) IgnoreCuda(cuStreamSynchronize(slot.stream_));
-  for (auto& [program, graph] : slot.graphs_) DestroySlotGraph(graph);
+  for (auto& [program, graph_exec] : slot.graphs_) {
+    if (graph_exec) IgnoreCuda(cuGraphExecDestroy(graph_exec));
+  }
   slot.graphs_.clear();
   if (slot.allocation_.base_) IgnoreCuda(cuMemFree(slot.allocation_.base_));
   if (slot.stream_) IgnoreCuda(cuStreamDestroy(slot.stream_));
@@ -216,24 +200,13 @@ class Lc0exCudaProgram final : public Program {
  public:
   const ProgramInfo& GetInfo() const override { return info_; }
 
-  std::span<const BufferInfo> GetBuffers() const override {
-    return {buffer_infos_.data(), buffer_infos_.size()};
-  }
-
   const BufferInfo* FindBuffer(std::string_view name) const override {
     const auto iter = buffer_indices_.find(std::string(name));
     return iter == buffer_indices_.end() ? nullptr
                                          : &buffer_infos_[iter->second];
   }
 
-  std::span<const ParameterInfo> GetParameters() const override {
-    return {parameters_.data(), parameters_.size()};
-  }
-
   ProgramInfo info_;
-  std::vector<ParameterInfo> parameters_;
-  std::unordered_map<std::string, std::size_t> parameter_indices_;
-  Lc0exCudaAllocation execution_allocation_;
   std::vector<BufferInfo> buffer_infos_;
   std::unordered_map<std::string, std::size_t> buffer_indices_;
   std::vector<Lc0exCudaNode> nodes_;
@@ -245,7 +218,6 @@ class Lc0exCudaBuffer final : public Buffer {
                   CUdeviceptr address)
       : executable_(executable), info_(info), address_(address) {}
 
-  const BufferInfo& GetInfo() const override { return *info_; }
   void CopyFromHost(std::span<const std::byte> source,
                     std::optional<std::size_t> size_bytes) override;
   void CopyToHost(std::span<std::byte> destination,
@@ -256,52 +228,14 @@ class Lc0exCudaBuffer final : public Buffer {
   CUdeviceptr address_;
 };
 
-class Lc0exCudaParameter final : public Parameter {
- public:
-  Lc0exCudaParameter(Lc0exCudaExecution* execution, std::size_t slot,
-                     pblczero::ParameterType type)
-      : execution_(execution), slot_(slot), type_(type) {}
-
-  const ParameterInfo& GetInfo() const override;
-  bool IsSet() const override { return is_set_; }
-  void Set(std::uint32_t value) override;
-  void Set(const Buffer& buffer) override;
-  void Reset() override;
-
-  void* ArgumentAddress() {
-    switch (type_) {
-      case pblczero::ParameterType_PARAMETER_TYPE_U32:
-        return &u32_;
-      case pblczero::ParameterType_PARAMETER_TYPE_POINTER:
-        return &pointer_;
-      case pblczero::ParameterType_PARAMETER_TYPE_NULL_POINTER:
-        throw Exception("Null pointer is not a runtime parameter.");
-      case pblczero::ParameterType_PARAMETER_TYPE_UNKNOWN:
-        break;
-    }
-    throw Exception("Unknown parameter type.");
-  }
-
-  Lc0exCudaExecution* execution_;
-  std::size_t slot_;
-  pblczero::ParameterType type_;
-  bool is_set_ = false;
-  std::uint32_t u32_ = 0;
-  CUdeviceptr pointer_ = 0;
-};
-
 class Lc0exCudaExecutable final : public Executable {
  public:
   explicit Lc0exCudaExecutable(CUdevice device) : device_(device) {}
   ~Lc0exCudaExecutable() override;
 
-  const TargetInfo& GetTarget() const override { return target_; }
   std::string_view GetMetadata() const override { return metadata_; }
   std::span<const BufferInfo> GetBuffers() const override {
     return {buffer_infos_.data(), buffer_infos_.size()};
-  }
-  std::span<const ParameterInfo> GetParameters() const override {
-    return {parameters_.data(), parameters_.size()};
   }
   std::span<const ProgramInfo> GetPrograms() const override {
     return {program_infos_.data(), program_infos_.size()};
@@ -311,12 +245,6 @@ class Lc0exCudaExecutable final : public Executable {
     const auto iter = buffer_indices_.find(std::string(name));
     return iter == buffer_indices_.end() ? nullptr
                                          : &buffer_infos_[iter->second];
-  }
-
-  const ParameterInfo* FindParameter(std::string_view name) const override {
-    const auto iter = parameter_indices_.find(std::string(name));
-    return iter == parameter_indices_.end() ? nullptr
-                                            : &parameters_[iter->second];
   }
 
   const Program* FindProgram(std::string_view name) const override {
@@ -344,8 +272,6 @@ class Lc0exCudaExecutable final : public Executable {
                                   source.data(), copy_size));
   }
 
-  Buffer& GetBuffer(const BufferInfo& info) override;
-
   std::unique_ptr<Execution> CreateExecution(const Program& program) override;
 
   Lc0exCudaExecutionSlot* AcquireExecutionSlot();
@@ -363,29 +289,23 @@ class Lc0exCudaExecutable final : public Executable {
   CUcontext context_ = nullptr;
   bool context_retained_ = false;
 
-  TargetInfo target_;
   std::string metadata_;
 
   std::vector<CUmodule> modules_;
 
   Lc0exCudaAllocation persistent_allocation_;
 
-  std::vector<ParameterInfo> parameters_;
-  std::unordered_map<std::string, std::size_t> parameter_indices_;
-
   std::vector<BufferInfo> buffer_infos_;
-  std::vector<std::unique_ptr<Lc0exCudaBuffer>> persistent_buffers_;
   std::unordered_map<std::string, std::size_t> buffer_indices_;
-
-  std::vector<Lc0exCudaKernel> kernels_;
 
   std::vector<Lc0exCudaProgram> programs_;
   std::vector<ProgramInfo> program_infos_;
   std::unordered_map<std::string, std::size_t> program_indices_;
 
-  // This is the maximum execution allocation required by any program. Slots
-  // use it so that sequential executions can reuse device memory.
-  Lc0exCudaAllocation execution_pool_allocation_{0, 1, 0, 0};
+  // Maximum execution allocation required by any program. Slots use this so
+  // that sequential executions can reuse device memory.
+  std::uint64_t execution_pool_size_bytes_ = 0;
+  std::uint64_t execution_pool_alignment_bytes_ = 1;
   std::mutex execution_slots_mutex_;
   std::vector<std::unique_ptr<Lc0exCudaExecutionSlot>> execution_slots_;
 };
@@ -406,19 +326,6 @@ class Lc0exCudaExecution final : public Execution {
     return *buffers_[iter->second];
   }
 
-  Parameter& GetParameter(std::string_view name) override {
-    const auto iter = program_->parameter_indices_.find(std::string(name));
-    if (iter == program_->parameter_indices_.end()) {
-      throw Exception("The lc0ex program '" + program_->info_.name +
-                      "' has no parameter '" + std::string(name) + "'.");
-    }
-    return parameters_[iter->second];
-  }
-
-  void ResetParameters() override {
-    for (auto& parameter : parameters_) parameter.Reset();
-  }
-
   void Initialize() {
     executable_->SetCurrent();
     slot_ = executable_->AcquireExecutionSlot();
@@ -429,50 +336,6 @@ class Lc0exCudaExecution final : public Execution {
       address += program_->buffer_infos_[i].offset_bytes;
       buffers_[i] = std::make_unique<Lc0exCudaBuffer>(
           executable_, &program_->buffer_infos_[i], address);
-    }
-
-    parameters_.reserve(program_->parameters_.size());
-    for (std::size_t i = 0; i < program_->parameters_.size(); ++i) {
-      parameters_.emplace_back(this, i, program_->parameters_[i].type);
-    }
-
-    launch_arguments_.resize(program_->nodes_.size());
-    allocation_argument_values_.resize(program_->nodes_.size());
-    for (std::size_t node_index = 0; node_index < program_->nodes_.size();
-         ++node_index) {
-      const auto& node = program_->nodes_[node_index];
-      auto& arguments = launch_arguments_[node_index];
-      auto& allocation_values = allocation_argument_values_[node_index];
-      arguments.resize(node.arguments_.size());
-      allocation_values.resize(node.arguments_.size());
-      for (std::size_t argument_index = 0;
-           argument_index < node.arguments_.size(); ++argument_index) {
-        const auto& argument = node.arguments_[argument_index];
-        auto& value = allocation_values[argument_index];
-        switch (argument.kind_) {
-          case Lc0exCudaArgument::Kind::kNullPointer:
-            value = 0;
-            arguments[argument_index] = &value;
-            break;
-          case Lc0exCudaArgument::Kind::kParameter:
-            arguments[argument_index] =
-                parameters_[argument.index_].ArgumentAddress();
-            break;
-          case Lc0exCudaArgument::Kind::kSymbol:
-            value = argument.symbol_;
-            arguments[argument_index] = &value;
-            break;
-          case Lc0exCudaArgument::Kind::kAllocation:
-            value = argument.allocation_kind_ ==
-                            pblczero::Node::Argument::AllocationLocation::
-                                ALLOCATION_PERSISTENT
-                        ? executable_->persistent_allocation_.address_
-                        : slot_->allocation_.address_;
-            value += argument.offset_;
-            arguments[argument_index] = &value;
-            break;
-        }
-      }
     }
   }
 
@@ -490,51 +353,73 @@ class Lc0exCudaExecution final : public Execution {
   Lc0exCudaExecutionSlot* slot_ = nullptr;
   bool in_flight_ = false;
   std::vector<std::unique_ptr<Lc0exCudaBuffer>> buffers_;
-  std::vector<Lc0exCudaParameter> parameters_;
-  std::vector<std::vector<void*>> launch_arguments_;
-  std::vector<std::vector<CUdeviceptr>> allocation_argument_values_;
 
  private:
-  CUDA_KERNEL_NODE_PARAMS MakeKernelNodeParams(std::size_t node_index);
-  void BuildGraph(Lc0exCudaSlotGraph& graph);
+  CUgraphExec BuildGraph();
 };
 
-CUDA_KERNEL_NODE_PARAMS Lc0exCudaExecution::MakeKernelNodeParams(
-    std::size_t node_index) {
-  const auto& node = program_->nodes_[node_index];
-  CUDA_KERNEL_NODE_PARAMS params{};
-  params.func = node.function_;
-  params.gridDimX = node.grid_[0];
-  params.gridDimY = node.grid_[1];
-  params.gridDimZ = node.grid_[2];
-  params.blockDimX = node.block_[0];
-  params.blockDimY = node.block_[1];
-  params.blockDimZ = node.block_[2];
-  params.sharedMemBytes = node.dynamic_shared_memory_bytes_;
-  params.kernelParams = launch_arguments_[node_index].data();
-  params.extra = nullptr;
-  return params;
-}
-
-void Lc0exCudaExecution::BuildGraph(Lc0exCudaSlotGraph& graph) {
+CUgraphExec Lc0exCudaExecution::BuildGraph() {
+  CUgraph graph = nullptr;
+  CUgraphExec graph_exec = nullptr;
   try {
-    LC0EX_CUDA_CHECK(cuGraphCreate(&graph.graph_, 0));
-    graph.nodes_.assign(program_->nodes_.size(), nullptr);
+    LC0EX_CUDA_CHECK(cuGraphCreate(&graph, 0));
+    std::vector<CUgraphNode> graph_nodes(program_->nodes_.size(), nullptr);
     std::vector<CUgraphNode> dependencies;
+    std::vector<CUdeviceptr> argument_values;
+    std::vector<void*> kernel_params;
     for (std::size_t i = 0; i < program_->nodes_.size(); ++i) {
+      const auto& node = program_->nodes_[i];
       // Dependencies refer to earlier nodes; this is checked at load time.
       dependencies.clear();
-      for (const auto dependency : program_->nodes_[i].dependencies_) {
-        dependencies.push_back(graph.nodes_[dependency]);
+      for (const auto dependency : node.dependencies_) {
+        dependencies.push_back(graph_nodes[dependency]);
       }
-      const auto params = MakeKernelNodeParams(i);
-      LC0EX_CUDA_CHECK(cuGraphAddKernelNode(&graph.nodes_[i], graph.graph_,
+
+      argument_values.resize(node.arguments_.size());
+      kernel_params.resize(node.arguments_.size());
+      for (std::size_t j = 0; j < node.arguments_.size(); ++j) {
+        const auto& argument = node.arguments_[j];
+        auto& value = argument_values[j];
+        switch (argument.kind_) {
+          case Lc0exCudaArgument::Kind::kNullPointer:
+            value = 0;
+            break;
+          case Lc0exCudaArgument::Kind::kSymbol:
+            value = argument.symbol_;
+            break;
+          case Lc0exCudaArgument::Kind::kAllocation:
+            value = argument.allocation_kind_ ==
+                            pblczero::Node::Argument::AllocationLocation::
+                                ALLOCATION_PERSISTENT
+                        ? executable_->persistent_allocation_.address_
+                        : slot_->allocation_.address_;
+            value += argument.offset_;
+            break;
+        }
+        kernel_params[j] = &value;
+      }
+
+      CUDA_KERNEL_NODE_PARAMS params{};
+      params.func = node.function_;
+      params.gridDimX = node.grid_[0];
+      params.gridDimY = node.grid_[1];
+      params.gridDimZ = node.grid_[2];
+      params.blockDimX = node.block_[0];
+      params.blockDimY = node.block_[1];
+      params.blockDimZ = node.block_[2];
+      params.sharedMemBytes = node.dynamic_shared_memory_bytes_;
+      params.kernelParams = kernel_params.data();
+      params.extra = nullptr;
+      LC0EX_CUDA_CHECK(cuGraphAddKernelNode(&graph_nodes[i], graph,
                                             dependencies.data(),
                                             dependencies.size(), &params));
     }
-    LC0EX_CUDA_CHECK(cuGraphInstantiate(&graph.graph_exec_, graph.graph_, 0));
+    LC0EX_CUDA_CHECK(cuGraphInstantiate(&graph_exec, graph, 0));
+    IgnoreCuda(cuGraphDestroy(graph));
+    return graph_exec;
   } catch (...) {
-    DestroySlotGraph(graph);
+    if (graph_exec) IgnoreCuda(cuGraphExecDestroy(graph_exec));
+    if (graph) IgnoreCuda(cuGraphDestroy(graph));
     throw;
   }
 }
@@ -543,57 +428,12 @@ void Lc0exCudaExecution::Run() {
   if (in_flight_) {
     throw Exception("An lc0ex execution must be synchronized before rerun.");
   }
-  for (const auto& parameter : parameters_) {
-    if (!parameter.IsSet()) {
-      throw Exception("The lc0ex parameter '" + parameter.GetInfo().name +
-                      "' is not set.");
-    }
-  }
 
   executable_->SetCurrent();
-  auto& graph = slot_->graphs_[program_];
-  if (graph.graph_exec_ == nullptr) {
-    BuildGraph(graph);
-  } else {
-    // Kernel node arguments are copied into the graph when it is built, so
-    // runtime parameter values must be refreshed on every launch.
-    for (std::size_t i = 0; i < program_->nodes_.size(); ++i) {
-      if (!program_->nodes_[i].has_parameters_) continue;
-      const auto params = MakeKernelNodeParams(i);
-      LC0EX_CUDA_CHECK(cuGraphExecKernelNodeSetParams(
-          graph.graph_exec_, graph.nodes_[i], &params));
-    }
-  }
-  LC0EX_CUDA_CHECK(cuGraphLaunch(graph.graph_exec_, slot_->stream_));
+  auto& graph_exec = slot_->graphs_[program_];
+  if (graph_exec == nullptr) graph_exec = BuildGraph();
+  LC0EX_CUDA_CHECK(cuGraphLaunch(graph_exec, slot_->stream_));
   in_flight_ = true;
-}
-
-const ParameterInfo& Lc0exCudaParameter::GetInfo() const {
-  return execution_->program_->parameters_[slot_];
-}
-
-void Lc0exCudaParameter::Set(std::uint32_t value) {
-  if (type_ != pblczero::ParameterType_PARAMETER_TYPE_U32) {
-    throw Exception("The lc0ex parameter '" + GetInfo().name +
-                    "' is not a uint32 parameter.");
-  }
-  u32_ = value;
-  is_set_ = true;
-}
-
-void Lc0exCudaParameter::Set(const Buffer& buffer) {
-  if (type_ != pblczero::ParameterType_PARAMETER_TYPE_POINTER) {
-    throw Exception("The lc0ex parameter '" + GetInfo().name +
-                    "' is not a pointer parameter.");
-  }
-  pointer_ = static_cast<const Lc0exCudaBuffer&>(buffer).address_;
-  is_set_ = true;
-}
-
-void Lc0exCudaParameter::Reset() {
-  is_set_ = false;
-  u32_ = 0;
-  pointer_ = 0;
 }
 
 // A host copy transfers a logical row-major prefix of the buffer.
@@ -677,15 +517,6 @@ Lc0exCudaExecution::~Lc0exCudaExecution() {
   slot_ = nullptr;
 }
 
-Buffer& Lc0exCudaExecutable::GetBuffer(const BufferInfo& info) {
-  const auto iter = buffer_indices_.find(info.name);
-  if (iter == buffer_indices_.end()) {
-    throw Exception("The lc0ex executable has no persistent buffer '" +
-                    info.name + "'.");
-  }
-  return *persistent_buffers_[iter->second];
-}
-
 Lc0exCudaExecutionSlot* Lc0exCudaExecutable::AcquireExecutionSlot() {
   std::lock_guard<std::mutex> lock(execution_slots_mutex_);
   const auto free_slot = absl::c_find_if(
@@ -699,9 +530,8 @@ Lc0exCudaExecutionSlot* Lc0exCudaExecutable::AcquireExecutionSlot() {
   // released on failure (here) or on executable destruction.
   execution_slots_.push_back(std::make_unique<Lc0exCudaExecutionSlot>());
   auto& slot = *execution_slots_.back();
-  slot.allocation_.size_bytes_ = execution_pool_allocation_.size_bytes_;
-  slot.allocation_.alignment_bytes_ =
-      execution_pool_allocation_.alignment_bytes_;
+  slot.allocation_.size_bytes_ = execution_pool_size_bytes_;
+  slot.allocation_.alignment_bytes_ = execution_pool_alignment_bytes_;
   try {
     SetCurrent();
     LC0EX_CUDA_CHECK(cuStreamCreate(&slot.stream_, CU_STREAM_DEFAULT));
@@ -733,6 +563,58 @@ std::unique_ptr<Execution> Lc0exCudaExecutable::CreateExecution(
   return execution;
 }
 
+void ValidateTarget(CUdevice device, const pblczero::Target& target) {
+  if (target.vendor() != pblczero::Target::VENDOR_NVIDIA) {
+    throw Exception("Invalid lc0ex executable: unsupported target vendor.");
+  }
+  const std::string_view arch = target.architecture();
+  if (!arch.starts_with("sm_") || arch.size() < 5) {
+    throw Exception(
+        "Invalid lc0ex executable: unsupported CUDA architecture '" +
+        std::string(arch) + "'.");
+  }
+  std::string_view digits = arch.substr(3);
+  bool exact_match = false;
+  if (digits.back() == 'a' || digits.back() == 'f') {
+    exact_match = (digits.back() == 'a');
+    digits.remove_suffix(1);
+  }
+  if (digits.size() < 2) {
+    throw Exception(
+        "Invalid lc0ex executable: unsupported CUDA architecture '" +
+        std::string(arch) + "'.");
+  }
+  int target_cc = 0;
+  for (const char ch : digits) {
+    if (ch < '0' || ch > '9' || target_cc > 100000) {
+      throw Exception(
+          "Invalid lc0ex executable: unsupported CUDA architecture '" +
+          std::string(arch) + "'.");
+    }
+    target_cc = target_cc * 10 + (ch - '0');
+  }
+  const int target_major = target_cc / 10;
+  const int target_minor = target_cc % 10;
+
+  int device_major = 0;
+  int device_minor = 0;
+  LC0EX_CUDA_CHECK(cuDeviceGetAttribute(
+      &device_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device));
+  LC0EX_CUDA_CHECK(cuDeviceGetAttribute(
+      &device_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device));
+
+  const bool compatible =
+      exact_match
+          ? (device_major == target_major && device_minor == target_minor)
+          : (device_major == target_major && device_minor >= target_minor);
+  if (!compatible) {
+    throw Exception("lc0ex executable targets " + std::string(arch) +
+                    ", which is incompatible with CUDA device sm_" +
+                    std::to_string(device_major) +
+                    std::to_string(device_minor) + ".");
+  }
+}
+
 // Checks the references and invariants of an executable that the builders
 // below rely on, so that malformed files produce an error instead of
 // out-of-bounds accesses.
@@ -742,8 +624,6 @@ class ExecutableValidator {
       : source_(source) {}
 
   void Validate() {
-    Check(source_.target().vendor() == pblczero::Target::VENDOR_NVIDIA,
-          "unsupported target vendor");
     for (const auto& binary : source_.binaries()) {
       Check(binary.format() == pblczero::Binary::FORMAT_CUBIN,
             "unsupported binary format");
@@ -752,17 +632,6 @@ class ExecutableValidator {
     if (source_.has_persistent_allocation()) {
       ValidateAllocation(source_.persistent_allocation());
       persistent_size = source_.persistent_allocation().size_bytes();
-    }
-    for (const auto& parameter : source_.parameters()) {
-      Check(
-          parameter.type() == pblczero::ParameterType_PARAMETER_TYPE_U32 ||
-              parameter.type() ==
-                  pblczero::ParameterType_PARAMETER_TYPE_POINTER,
-          "invalid type of parameter '" + std::string(parameter.name()) + "'");
-      Check(parameter_types_
-                .emplace(std::string(parameter.name()), parameter.type())
-                .second,
-            "duplicate parameter '" + std::string(parameter.name()) + "'");
     }
     std::unordered_set<std::string> persistent_buffer_names;
     for (const auto& buffer : source_.buffers()) {
@@ -775,9 +644,10 @@ class ExecutableValidator {
             "kernel '" + std::string(kernel.function()) +
                 "' refers to a missing binary");
       for (const auto type : kernel.parameters()) {
-        Check(type != pblczero::ParameterType_PARAMETER_TYPE_UNKNOWN,
+        Check(type == pblczero::ParameterType_PARAMETER_TYPE_POINTER ||
+                  type == pblczero::ParameterType_PARAMETER_TYPE_NULL_POINTER,
               "kernel '" + std::string(kernel.function()) +
-                  "' has an unknown parameter type");
+                  "' has an unsupported parameter type");
       }
     }
     std::unordered_set<std::string> program_names;
@@ -867,18 +737,8 @@ class ExecutableValidator {
   void ValidateArgument(const pblczero::Node::Argument& argument,
                         pblczero::ParameterType type,
                         const std::string& where) const {
-    Check(argument.has_parameter_name() + argument.has_allocation() +
-                  argument.has_symbol() ==
-              1,
+    Check(argument.has_allocation() + argument.has_symbol() == 1,
           where + " has an argument without exactly one source");
-    if (argument.has_parameter_name()) {
-      const auto iter =
-          parameter_types_.find(std::string(argument.parameter_name()));
-      Check(iter != parameter_types_.end(),
-            where + " refers to a missing parameter");
-      Check(iter->second == type, where + " has a mistyped parameter");
-      return;
-    }
     Check(type == pblczero::ParameterType_PARAMETER_TYPE_POINTER,
           where + " passes a pointer to a non-pointer parameter");
     if (argument.has_symbol()) {
@@ -894,7 +754,6 @@ class ExecutableValidator {
   }
 
   const pblczero::NeuralExecutable& source_;
-  std::unordered_map<std::string, pblczero::ParameterType> parameter_types_;
 };
 
 void BuildModules(Lc0exCudaExecutable& executable,
@@ -907,17 +766,13 @@ void BuildModules(Lc0exCudaExecutable& executable,
   }
 }
 
-void BuildAllocation(Lc0exCudaAllocation& destination,
-                     const pblczero::Allocation& source) {
-  destination.size_bytes_ = source.size_bytes();
-  destination.alignment_bytes_ = source.alignment_bytes();
-}
-
 void BuildPersistentAllocation(Lc0exCudaExecutable& executable,
                                const pblczero::NeuralExecutable& source) {
   if (source.has_persistent_allocation()) {
-    BuildAllocation(executable.persistent_allocation_,
-                    source.persistent_allocation());
+    executable.persistent_allocation_.size_bytes_ =
+        source.persistent_allocation().size_bytes();
+    executable.persistent_allocation_.alignment_bytes_ =
+        source.persistent_allocation().alignment_bytes();
     if (executable.persistent_allocation_.size_bytes_ != 0) {
       const auto memory = AllocateDeviceMemory(
           executable.persistent_allocation_.size_bytes_,
@@ -925,18 +780,6 @@ void BuildPersistentAllocation(Lc0exCudaExecutable& executable,
       executable.persistent_allocation_.base_ = memory.first;
       executable.persistent_allocation_.address_ = memory.second;
     }
-  }
-}
-
-void BuildParameters(Lc0exCudaExecutable& executable,
-                     const pblczero::NeuralExecutable& source) {
-  executable.parameters_.reserve(source.parameters_size());
-  executable.parameter_indices_.reserve(source.parameters_size());
-  for (const auto& parameter : source.parameters()) {
-    const auto name = std::string(parameter.name());
-    executable.parameters_.push_back({name, parameter.type()});
-    executable.parameter_indices_.emplace(executable.parameters_.back().name,
-                                          executable.parameters_.size() - 1);
   }
 }
 
@@ -948,14 +791,6 @@ void BuildPersistentBuffers(Lc0exCudaExecutable& executable,
     executable.buffer_infos_.push_back(MakeBufferInfo(buffer));
     executable.buffer_indices_.emplace(executable.buffer_infos_.back().name,
                                        executable.buffer_infos_.size() - 1);
-  }
-
-  executable.persistent_buffers_.resize(executable.buffer_infos_.size());
-  for (std::size_t i = 0; i < executable.buffer_infos_.size(); ++i) {
-    auto address = executable.persistent_allocation_.address_;
-    address += executable.buffer_infos_[i].offset_bytes;
-    executable.persistent_buffers_[i] = std::make_unique<Lc0exCudaBuffer>(
-        &executable, &executable.buffer_infos_[i], address);
   }
 }
 
@@ -970,9 +805,11 @@ void BuildProgramBuffers(Lc0exCudaProgram& program,
   }
 }
 
-void BuildKernels(Lc0exCudaExecutable& executable,
-                  const pblczero::NeuralExecutable& source) {
-  executable.kernels_.reserve(source.kernels_size());
+std::vector<Lc0exCudaKernel> BuildKernels(
+    const Lc0exCudaExecutable& executable,
+    const pblczero::NeuralExecutable& source) {
+  std::vector<Lc0exCudaKernel> kernels;
+  kernels.reserve(source.kernels_size());
   for (const auto& kernel : source.kernels()) {
     CUfunction function = nullptr;
     LC0EX_CUDA_CHECK(
@@ -983,25 +820,9 @@ void BuildKernels(Lc0exCudaExecutable& executable,
     plan.function_ = function;
     plan.parameters_.assign(kernel.parameters().begin(),
                             kernel.parameters().end());
-
-    executable.kernels_.push_back(std::move(plan));
+    kernels.push_back(std::move(plan));
   }
-}
-
-Lc0exCudaArgument BuildParameterArgument(
-    Lc0exCudaExecutable& executable, Lc0exCudaProgram& program,
-    const pblczero::Node::Argument& source) {
-  const auto& global_parameter =
-      executable.parameters_[executable.parameter_indices_.at(
-          std::string(source.parameter_name()))];
-  const auto [local_iter, inserted] = program.parameter_indices_.try_emplace(
-      global_parameter.name, program.parameters_.size());
-  if (inserted) program.parameters_.push_back(global_parameter);
-
-  Lc0exCudaArgument argument;
-  argument.kind_ = Lc0exCudaArgument::Kind::kParameter;
-  argument.index_ = local_iter->second;
-  return argument;
+  return kernels;
 }
 
 Lc0exCudaArgument BuildAllocationArgument(
@@ -1014,7 +835,7 @@ Lc0exCudaArgument BuildAllocationArgument(
   return argument;
 }
 
-Lc0exCudaArgument BuildSymbolArgument(Lc0exCudaExecutable& executable,
+Lc0exCudaArgument BuildSymbolArgument(const Lc0exCudaExecutable& executable,
                                       const pblczero::Node::Argument& source) {
   const auto& symbol = source.symbol();
   Lc0exCudaArgument argument;
@@ -1027,19 +848,15 @@ Lc0exCudaArgument BuildSymbolArgument(Lc0exCudaExecutable& executable,
   return argument;
 }
 
-Lc0exCudaArgument BuildArgument(Lc0exCudaExecutable& executable,
-                                Lc0exCudaProgram& program,
+Lc0exCudaArgument BuildArgument(const Lc0exCudaExecutable& executable,
                                 const pblczero::Node::Argument& source) {
   if (source.has_allocation()) {
     return BuildAllocationArgument(source);
   }
-  if (source.has_symbol()) {
-    return BuildSymbolArgument(executable, source);
-  }
-  return BuildParameterArgument(executable, program, source);
+  return BuildSymbolArgument(executable, source);
 }
 
-void BuildArguments(Lc0exCudaExecutable& executable, Lc0exCudaProgram& program,
+void BuildArguments(const Lc0exCudaExecutable& executable,
                     const pblczero::Node& source, const Lc0exCudaKernel& kernel,
                     Lc0exCudaNode* destination) {
   auto source_argument = source.arguments().begin();
@@ -1052,10 +869,9 @@ void BuildArguments(Lc0exCudaExecutable& executable, Lc0exCudaProgram& program,
         destination->arguments_.push_back(argument);
         break;
       }
-      case pblczero::ParameterType_PARAMETER_TYPE_U32:
       case pblczero::ParameterType_PARAMETER_TYPE_POINTER:
         destination->arguments_.push_back(
-            BuildArgument(executable, program, *source_argument++));
+            BuildArgument(executable, *source_argument++));
         break;
       case pblczero::ParameterType_PARAMETER_TYPE_UNKNOWN:
         throw Exception("The lc0ex kernel has an unknown parameter type.");
@@ -1063,33 +879,26 @@ void BuildArguments(Lc0exCudaExecutable& executable, Lc0exCudaProgram& program,
   }
 }
 
-void BuildProgram(Lc0exCudaExecutable& executable,
+void BuildProgram(const Lc0exCudaExecutable& executable,
+                  const std::vector<Lc0exCudaKernel>& kernels,
                   const pblczero::Program& source,
                   Lc0exCudaProgram* destination) {
   destination->info_.name = std::string(source.name());
   destination->info_.metadata = source.metadata();
-  if (source.has_execution_allocation()) {
-    BuildAllocation(destination->execution_allocation_,
-                    source.execution_allocation());
-  }
   BuildProgramBuffers(*destination, source);
 
   destination->nodes_.reserve(source.nodes_size());
   for (std::size_t node_index = 0; node_index < source.nodes_size();
        ++node_index) {
     const auto& node = source.nodes(node_index);
-    const auto& kernel = executable.kernels_[node.kernel_idx()];
+    const auto& kernel = kernels[node.kernel_idx()];
 
     Lc0exCudaNode plan;
     plan.function_ = kernel.function_;
     plan.grid_ = LaunchDimensions(node.grid());
     plan.block_ = LaunchDimensions(node.block());
     plan.dynamic_shared_memory_bytes_ = node.dynamic_shared_memory_bytes();
-    BuildArguments(executable, *destination, node, kernel, &plan);
-    plan.has_parameters_ =
-        absl::c_any_of(plan.arguments_, [](const auto& argument) {
-          return argument.kind_ == Lc0exCudaArgument::Kind::kParameter;
-        });
+    BuildArguments(executable, node, kernel, &plan);
     plan.dependencies_.assign(node.dependencies().begin(),
                               node.dependencies().end());
 
@@ -1098,6 +907,7 @@ void BuildProgram(Lc0exCudaExecutable& executable,
 }
 
 void BuildPrograms(Lc0exCudaExecutable& executable,
+                   const std::vector<Lc0exCudaKernel>& kernels,
                    const pblczero::NeuralExecutable& source) {
   executable.programs_.reserve(source.programs_size());
   executable.program_infos_.reserve(source.programs_size());
@@ -1106,13 +916,15 @@ void BuildPrograms(Lc0exCudaExecutable& executable,
     const auto name = std::string(program.name());
 
     Lc0exCudaProgram plan;
-    BuildProgram(executable, program, &plan);
-    executable.execution_pool_allocation_.size_bytes_ =
-        std::max(executable.execution_pool_allocation_.size_bytes_,
-                 plan.execution_allocation_.size_bytes_);
-    executable.execution_pool_allocation_.alignment_bytes_ =
-        std::max(executable.execution_pool_allocation_.alignment_bytes_,
-                 plan.execution_allocation_.alignment_bytes_);
+    BuildProgram(executable, kernels, program, &plan);
+    if (program.has_execution_allocation()) {
+      executable.execution_pool_size_bytes_ =
+          std::max(executable.execution_pool_size_bytes_,
+                   program.execution_allocation().size_bytes());
+      executable.execution_pool_alignment_bytes_ =
+          std::max(executable.execution_pool_alignment_bytes_,
+                   program.execution_allocation().alignment_bytes());
+    }
     executable.program_infos_.push_back(plan.info_);
     executable.programs_.push_back(std::move(plan));
     executable.program_indices_.emplace(name, executable.programs_.size() - 1);
@@ -1149,21 +961,18 @@ class Lc0exCudaRuntime final : public Runtime {
     if (source.format() != kFormat) {
       throw Exception("Unsupported lc0ex format generation.");
     }
+    ValidateTarget(device_, source.target());
     ExecutableValidator(source).Validate();
 
     auto executable = std::make_unique<Lc0exCudaExecutable>(device_);
     executable->Initialize();
-    executable->target_.vendor = pblczero::Target::VENDOR_NVIDIA;
-    executable->target_.architecture =
-        std::string(source.target().architecture());
     executable->metadata_ = source.metadata();
 
     BuildModules(*executable, source);
     BuildPersistentAllocation(*executable, source);
-    BuildParameters(*executable, source);
     BuildPersistentBuffers(*executable, source);
-    BuildKernels(*executable, source);
-    BuildPrograms(*executable, source);
+    const auto kernels = BuildKernels(*executable, source);
+    BuildPrograms(*executable, kernels, source);
     SetSharedMemoryLimits(*executable);
     return executable;
   }
