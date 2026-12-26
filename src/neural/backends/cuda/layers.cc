@@ -2094,11 +2094,13 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   // shape(k)[-1] = depth
   float factor = 1.0f / sqrt((float)depth);
 
+  DataType* attn_out = buffer2;
 #ifdef USE_CUTLASS
   if (use_fused_mha_) {
-    // TODO: check if we need skip in a different tensor than same tensor as
-    // output!
-    fusedMHA<DataType>(buffer2, mha_q, mha_k, mha_v,
+    // Write attention output to buffer1 so it never aliases the logits' bias
+    // (skip) held in buffer2.
+    attn_out = buffer1;
+    fusedMHA<DataType>(attn_out, mha_q, mha_k, mha_v,
                        has_logit_bias ? buffer2 : nullptr, N, encoder_heads_,
                        depth, stream);
   } else
@@ -2179,33 +2181,34 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
         N * encoder_heads_);
   }
 
-  // Attention output gate: buffer2 *= scale * sigmoid(mha_og).
+  // Attention output gate: attn_out *= scale * sigmoid(mha_og).
   if (has_output_gate_) {
-    applySigmoidGate<DataType>(buffer2, mha_og, output_gate_scale_,
+    applySigmoidGate<DataType>(attn_out, mha_og, output_gate_scale_,
                                N * 64 * d_model, stream);
   }
-  if (collect) collect(kBt6MhaOut, buffer2, N * 64, stream);
+  if (collect) collect(kBt6MhaOut, attn_out, N * 64, stream);
 
-  // #final dense layer (mha_dense), buffer2 -> buffer1
+  // #final dense layer (mha_dense), attn_out -> dense_out
+  DataType* dense_out = (attn_out == buffer2) ? buffer1 : buffer2;
   {
     const int num_inputs = d_model;
     const int num_outputs = embedding_op_size_;
     const int batch = N * 64;
     cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
                 num_inputs, 1.0f, (const DataType*)mha_dense_w, num_inputs,
-                buffer2, num_inputs, 0.0f, buffer1, num_outputs);
+                attn_out, num_inputs, 0.0f, dense_out, num_outputs);
   }
 
   if (prenorm_) {
-    // residual += alpha * (buffer1 + mha_dense_b); scratch = ln2(residual).
+    // residual += alpha * (dense_out + mha_dense_b); scratch = ln2(residual).
     layerNormRows<DataType, float, DataType, DataType>(
-        scratch, residual, buffer1, mha_dense_b, residual, ln2_gammas,
+        scratch, residual, dense_out, mha_dense_b, residual, ln2_gammas,
         ln2_betas, N * 64, embedding_op_size_, default_eps_, alpha_, stream);
     if (collect) collect(kBt6FfnIn, scratch, N * 64, stream);
   } else {
     // LN1: skip connection and layer normalization (also bias add of prev
-    // gemm) buffer1/in_out_tensor -> scratch
-    LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, buffer1,
+    // gemm) dense_out/in_out_tensor -> scratch
+    LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, dense_out,
                         mha_dense_b, in_out_tensor, ln1_gammas, ln1_betas,
                         default_eps_, alpha_, ACTIVATION_NONE, stream);
   }
