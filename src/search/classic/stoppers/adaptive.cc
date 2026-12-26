@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <vector>
 
 #include "search/classic/stoppers/legacy.h"
@@ -43,7 +44,6 @@ namespace {
 // time allocation. All primary weights, pacing rates, and budget caps are
 // configurable via AdaptiveTimeParams.
 constexpr double kMinFairMoveMs = 10.0;
-constexpr int64_t kMinHardCapMs = 15;
 constexpr int64_t kEmaNpsMinTimeMs = 40;
 constexpr double kLiveNpsNodeOffset = 300.0;
 constexpr int kMaxBookBonusPlies = 12;
@@ -215,12 +215,15 @@ class AdaptiveTimeStopper : public SearchStopper {
 
     bool q_overturn = false;
     const double diff_mult = ComputeDifficultyMultiplier(stats, &q_overturn);
-    const double target_ms =
-        std::min<double>(hard_cap_ms_, nom_target_base_ms_ * diff_mult);
-
-    const int64_t rem_ms = std::max<int64_t>(
-        0, static_cast<int64_t>(target_ms) - stats.time_since_movestart);
-    hints->UpdateEstimatedRemainingTimeMs(rem_ms);
+    const int64_t target_ms = static_cast<int64_t>(
+        std::min<double>(hard_cap_ms_, nom_target_base_ms_ * diff_mult));
+    const int64_t rem_ms = target_ms - stats.time_since_movestart;
+    hints->UpdateEstimatedRemainingTimeMs(std::max<int64_t>(0, rem_ms));
+    if (rem_ms <= 0) {
+      LOGFILE << "Stopping search: Reached adaptive target time (" << target_ms
+              << "ms).";
+      return true;
+    }
     hints->UpdateSmartPruningToleranceMs(eff_tol_ms_);
     hints->UpdateSmartPruningMinNodes(params_.sp_min_nodes);
     if (q_overturn) {
@@ -246,41 +249,47 @@ class AdaptiveTimeStopper : public SearchStopper {
   }
 
  private:
+  struct EdgeState {
+    uint32_t prev_n = 0;
+    float prev_wl = 0.0f;
+    float ema_h3 = 0.0f;
+    float q_init = 0.0f;
+    bool ema_init = false;
+    bool q_init_set = false;
+  };
+
   void UpdateBatchEma(const IterationStats& stats) REQUIRES(mutex_) {
     const size_t num_edges = stats.edge_n.size();
-    if (prev_n_.size() != num_edges) {
-      prev_n_.assign(num_edges, 0);
-      prev_wl_.assign(num_edges, 0.0f);
-      ema_h3_.assign(num_edges, 0.0f);
-      ema_init_.assign(num_edges, 0);
-      q_init_.assign(num_edges, 0.0f);
-      q_init_set_.assign(num_edges, 0);
+    if (edge_state_.size() != num_edges) {
+      edge_state_.assign(num_edges, EdgeState{});
     }
     for (size_t i = 0; i < num_edges; ++i) {
       const uint32_t n_cur = stats.edge_n[i];
       const float q_cur = stats.edge_wl[i];
       if (n_cur == 0) continue;
-      if (!q_init_set_[i]) {
-        q_init_[i] = q_cur;
-        q_init_set_[i] = 1;
+      EdgeState& st = edge_state_[i];
+      if (!st.q_init_set) {
+        st.q_init = q_cur;
+        st.q_init_set = true;
       }
-      if (!ema_init_[i]) {
-        ema_h3_[i] = q_cur;
-        ema_init_[i] = 1;
-      } else if (n_cur > prev_n_[i]) {
-        const double dn = static_cast<double>(n_cur - prev_n_[i]);
+      if (!st.ema_init) {
+        st.ema_h3 = q_cur;
+        st.ema_init = true;
+      } else if (n_cur > st.prev_n) {
+        const double dn = static_cast<double>(n_cur - st.prev_n);
         const double v_batch = std::clamp(
             (static_cast<double>(n_cur) * q_cur -
-             static_cast<double>(prev_n_[i]) * prev_wl_[i]) /
+             static_cast<double>(st.prev_n) * st.prev_wl) /
                 dn,
             -1.0, 1.0);
         const double alpha = std::min(
-            1.0, kBatchEmaHarmonicOrder * dn / (static_cast<double>(n_cur) + 2.0));
-        ema_h3_[i] = static_cast<float>(
-            ema_h3_[i] + alpha * (v_batch - ema_h3_[i]));
+            1.0,
+            kBatchEmaHarmonicOrder * dn / (static_cast<double>(n_cur) + 2.0));
+        st.ema_h3 =
+            static_cast<float>(st.ema_h3 + alpha * (v_batch - st.ema_h3));
       }
-      prev_n_[i] = n_cur;
-      prev_wl_[i] = q_cur;
+      st.prev_n = n_cur;
+      st.prev_wl = q_cur;
     }
   }
 
@@ -320,21 +329,23 @@ class AdaptiveTimeStopper : public SearchStopper {
 
     const float q1 = stats.edge_wl[idx0];
     const float d1 = stats.edge_d[idx0];
-    float best_other_q = stats.edge_wl[idx1];
+    std::optional<float> best_other_q;
     for (size_t i = 0; i < num_edges; ++i) {
       if (i != idx0 && stats.edge_n[i] >= kRivalMinVisits &&
-          stats.edge_wl[i] > best_other_q) {
+          (!best_other_q || stats.edge_wl[i] > *best_other_q)) {
         best_other_q = stats.edge_wl[i];
       }
     }
 
     const float n_ratio =
         static_cast<float>(n2) / std::max(1.0f, static_cast<float>(n1));
-    const float q_gap = q1 - best_other_q;
+    const bool q_gap_overturn =
+        best_other_q && (q1 - *best_other_q) < kOverturnQGap;
     *q_overturn =
-        (q_gap < kOverturnQGap) ||
-        (ema_init_[idx0] && ema_init_[idx1] &&
-         ema_h3_[idx1] > ema_h3_[idx0] + kOverturnEmaMargin &&
+        q_gap_overturn ||
+        (edge_state_[idx0].ema_init && edge_state_[idx1].ema_init &&
+         edge_state_[idx1].ema_h3 >
+             edge_state_[idx0].ema_h3 + kOverturnEmaMargin &&
          n2 >= kOverturnMinVisits && n_ratio > kOverturnMinVisitRatio);
 
     float log_m = 0.0f;
@@ -342,8 +353,12 @@ class AdaptiveTimeStopper : public SearchStopper {
     log_m += params_.visit_ratio_weight *
              std::clamp((n_ratio - kVisitRatioCenter) * kVisitRatioSlope,
                         kVisitRatioMin, kVisitRatioMax);
-    log_m += params_.q_gap_weight *
-             std::clamp((kQGapCenter - q_gap) / kQGapScale, kQGapMin, kQGapMax);
+    const float q_gap_term =
+        best_other_q
+            ? std::clamp((kQGapCenter - (q1 - *best_other_q)) / kQGapScale,
+                         kQGapMin, kQGapMax)
+            : kQGapMin;
+    log_m += params_.q_gap_weight * q_gap_term;
     if (leader_flipped_ && n_ratio > kLeaderFlipMinVisitRatio) {
       log_m += params_.leader_flip_weight;
     }
@@ -382,11 +397,13 @@ class AdaptiveTimeStopper : public SearchStopper {
     }
 
     // 4. Move-session leader Q shift.
-    if (q_init_set_[idx0] && stats.nodes_since_movestart >= kQShiftMinNodes) {
+    if (edge_state_[idx0].q_init_set &&
+        stats.nodes_since_movestart >= kQShiftMinNodes) {
       log_m += params_.q_shift_weight *
-               std::clamp(
-                   (std::fabs(q1 - q_init_[idx0]) - kQShiftCenter) / kQShiftScale,
-                   kQShiftMin, kQShiftMax);
+               std::clamp((std::fabs(q1 - edge_state_[idx0].q_init) -
+                           kQShiftCenter) /
+                              kQShiftScale,
+                          kQShiftMin, kQShiftMax);
     }
 
     return std::clamp(std::exp(log_m), params_.min_diff_mult,
@@ -414,17 +431,12 @@ class AdaptiveTimeStopper : public SearchStopper {
   const double fair_move_ms_;
   const double nom_target_base_ms_;
   const int64_t eff_tol_ms_;
-  const AdaptiveTimeParams params_;
+  const AdaptiveTimeParams& params_;
   double* const log_pace_;
   double* const ema_nps_;
 
   Mutex mutex_;
-  std::vector<uint32_t> prev_n_ GUARDED_BY(mutex_);
-  std::vector<float> prev_wl_ GUARDED_BY(mutex_);
-  std::vector<float> ema_h3_ GUARDED_BY(mutex_);
-  std::vector<uint8_t> ema_init_ GUARDED_BY(mutex_);
-  std::vector<float> q_init_ GUARDED_BY(mutex_);
-  std::vector<uint8_t> q_init_set_ GUARDED_BY(mutex_);
+  std::vector<EdgeState> edge_state_ GUARDED_BY(mutex_);
   int init_best_idx_ GUARDED_BY(mutex_) = -1;
   bool leader_flipped_ GUARDED_BY(mutex_) = false;
 };
@@ -491,8 +503,7 @@ std::unique_ptr<SearchStopper> AdaptiveTimeManager::GetStopper(
 
   const double fair_move = std::max<double>(
       kMinFairMoveMs, total_moves_time / std::max(1.0f, movestogo));
-  const int64_t max_safe_budget =
-      std::max<int64_t>(kMinHardCapMs, *time - move_overhead_);
+  const int64_t max_safe_budget = *time - move_overhead_;
   if (first_move_of_game_) {
     first_move_of_game_ = false;
     const double first_move_time =
@@ -514,7 +525,8 @@ std::unique_ptr<SearchStopper> AdaptiveTimeManager::GetStopper(
       *params.movestogo <= adaptive_params_.repeating_tc_guard_moves;
   const double single_move_cap =
       near_tc ? static_cast<double>(max_safe_budget)
-              : (adaptive_params_.max_single_move_fraction * max_safe_budget +
+              : (adaptive_params_.max_single_move_fraction *
+                     std::max<int64_t>(0, max_safe_budget) +
                  increment);
   const double hard_cap_f = std::min<double>(
       max_safe_budget,
@@ -522,8 +534,7 @@ std::unique_ptr<SearchStopper> AdaptiveTimeManager::GetStopper(
           single_move_cap,
           std::max(fair_move,
                    nom_target_base * adaptive_params_.max_diff_mult)));
-  const int64_t hard_cap =
-      std::max<int64_t>(kMinHardCapMs, static_cast<int64_t>(hard_cap_f));
+  const int64_t hard_cap = static_cast<int64_t>(hard_cap_f);
   LOGFILE << "Adaptive time budget: fair_move=" << fair_move
           << "ms nom_target=" << nom_target_base << "ms hard_cap=" << hard_cap
           << "ms log_pace=" << log_pace_;
