@@ -49,8 +49,9 @@ const char* kDefaultConfigFileParam = "<default>";
 
 std::vector<std::string> ConfigFile::arguments_;
 
-void ConfigFile::PopulateOptions(OptionsParser* options) {
-  options->Add<StringOption>(kConfigFileId) = kDefaultConfigFile;
+void ConfigFile::PopulateOptions(OptionsParser* options, bool use_default) {
+  options->Add<StringOption>(kConfigFileId) =
+      use_default ? kDefaultConfigFile : "";
 }
 
 // This is needed to get the config file from the parameters without calling
@@ -80,11 +81,12 @@ std::string ConfigFile::ProcessConfigFlag(
   return filename;
 }
 
-bool ConfigFile::Init() {
+bool ConfigFile::Init(bool use_default) {
   arguments_.clear();
 
   // Get the path from the config file parameter.
   std::string filename = ProcessConfigFlag(CommandLine::Arguments());
+  if (!use_default && filename == kDefaultConfigFileParam) return true;
 
   // If filename is an empty string then return true. This is to override
   // loading the default configuration file.
