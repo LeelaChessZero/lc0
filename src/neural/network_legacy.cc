@@ -28,6 +28,36 @@
 namespace lczero {
 namespace {
 static constexpr float kEpsilon = 1e-5f;
+
+std::vector<float> DecodeWeights(const pblczero::Weights::Layer& layer,
+                                 const pblczero::Weights::Layer& bias_layer,
+                                 const char* name) {
+  if (layer.encoding() != pblczero::Weights::Layer::INT8) {
+    return LayerAdapter(layer).as_vector();
+  }
+  const auto& scales = layer.scales();
+  const auto biases = LayerAdapter(bias_layer).as_vector();
+  const auto data = layer.params();
+  if (scales.empty() || data.empty() || data.size() % scales.size() != 0 ||
+      (!biases.empty() && biases.size() != scales.size())) {
+    throw Exception(std::string("Invalid INT8 weight/scale dimensions for ") +
+                    name);
+  }
+  std::vector<float> result(data.size());
+  const size_t row_size = data.size() / scales.size();
+  for (size_t row = 0; row < scales.size(); ++row) {
+    if (!std::isfinite(scales[row]) || scales[row] <= 0.0f) {
+      throw Exception(std::string("Invalid INT8 weight scale for ") + name);
+    }
+    for (size_t col = 0; col < row_size; ++col) {
+      const size_t i = row * row_size + col;
+      const auto byte = static_cast<unsigned char>(data[i]);
+      const int value = byte < 128 ? byte : static_cast<int>(byte) - 256;
+      result[i] = value * scales[row];
+    }
+  }
+  return result;
+}
 }  // namespace
 
 BaseWeights::BaseWeights(const pblczero::Weights& weights)
@@ -76,12 +106,17 @@ BaseWeights::Residual::Residual(const pblczero::Weights::Residual& residual)
       has_se(residual.has_se()) {}
 
 BaseWeights::ConvBlock::ConvBlock(const pblczero::Weights::ConvBlock& block)
-    : weights(LayerAdapter(block.weights()).as_vector()),
+    : weights(DecodeWeights(block.weights(), block.biases(), "conv.weights")),
       biases(LayerAdapter(block.biases()).as_vector()),
       bn_gammas(LayerAdapter(block.bn_gammas()).as_vector()),
       bn_betas(LayerAdapter(block.bn_betas()).as_vector()),
       bn_means(LayerAdapter(block.bn_means()).as_vector()),
       bn_stddivs(LayerAdapter(block.bn_stddivs()).as_vector()) {
+  if (block.weights().encoding() == pblczero::Weights::Layer::INT8 &&
+      (!bn_means.empty() || !bn_stddivs.empty() || !bn_gammas.empty() ||
+       !bn_betas.empty())) {
+    throw Exception("INT8 ConvBlock weights must have BatchNorm pre-folded.");
+  }
   if (weights.size() == 0) {
     // Empty ConvBlock.
     return;
@@ -133,13 +168,13 @@ BaseWeights::ConvBlock::ConvBlock(const pblczero::Weights::ConvBlock& block)
 }
 
 BaseWeights::MHA::MHA(const pblczero::Weights::MHA& mha)
-    : q_w(LayerAdapter(mha.q_w()).as_vector()),
+    : q_w(DecodeWeights(mha.q_w(), mha.q_b(), "mha.q_w")),
       q_b(LayerAdapter(mha.q_b()).as_vector()),
-      k_w(LayerAdapter(mha.k_w()).as_vector()),
+      k_w(DecodeWeights(mha.k_w(), mha.k_b(), "mha.k_w")),
       k_b(LayerAdapter(mha.k_b()).as_vector()),
-      v_w(LayerAdapter(mha.v_w()).as_vector()),
+      v_w(DecodeWeights(mha.v_w(), mha.v_b(), "mha.v_w")),
       v_b(LayerAdapter(mha.v_b()).as_vector()),
-      dense_w(LayerAdapter(mha.dense_w()).as_vector()),
+      dense_w(DecodeWeights(mha.dense_w(), mha.dense_b(), "mha.dense_w")),
       dense_b(LayerAdapter(mha.dense_b()).as_vector()),
       smolgen(Smolgen(mha.smolgen())),
       has_smolgen(mha.has_smolgen()) {
@@ -149,9 +184,9 @@ BaseWeights::MHA::MHA(const pblczero::Weights::MHA& mha)
 }
 
 BaseWeights::FFN::FFN(const pblczero::Weights::FFN& ffn)
-    : dense1_w(LayerAdapter(ffn.dense1_w()).as_vector()),
+    : dense1_w(DecodeWeights(ffn.dense1_w(), ffn.dense1_b(), "ffn.dense1_w")),
       dense1_b(LayerAdapter(ffn.dense1_b()).as_vector()),
-      dense2_w(LayerAdapter(ffn.dense2_w()).as_vector()),
+      dense2_w(DecodeWeights(ffn.dense2_w(), ffn.dense2_b(), "ffn.dense2_w")),
       dense2_b(LayerAdapter(ffn.dense2_b()).as_vector()) {}
 
 BaseWeights::EncoderLayer::EncoderLayer(
