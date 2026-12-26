@@ -43,6 +43,7 @@
 #include "neural/batchsplit.h"
 #include "search/register.h"
 #include "search/search.h"
+#include "syzygy/syzygy.h"
 #include "utils/logging.h"
 #include "utils/optionsparser.h"
 
@@ -248,6 +249,7 @@ class ValueHeadSearch : public InstamoveSearch {
         go_params.depth.value_or(options_->Get<int>(kValueHeadDepthId)), 1,
         kMaximumValueHeadDepth);
     max_nodes_ = options_->Get<int>(kValueHeadMaxNodesId);
+    tablebase_ = syzygy_tb_;
   }
 
   Move GetBestMove(const GameState& game_state, const GoParams&,
@@ -257,6 +259,8 @@ class ValueHeadSearch : public InstamoveSearch {
     const int64_t max_nodes = max_nodes_;
 
     const PositionHistory root_history = MakeHistory(game_state);
+    TablebaseContext tablebase{.tablebase = tablebase_};
+    const MoveList root_moves = MakeRootMoves(root_history, &tablebase);
 
     std::unique_ptr<SearchTree> tree;
     // Build candidate trees without queuing NN inputs. A rejected tree must
@@ -266,21 +270,23 @@ class ValueHeadSearch : public InstamoveSearch {
       auto candidate = std::make_unique<SearchTree>();
       candidate->depth = depth;
       PositionHistory history = root_history;
+      tablebase.hits = tablebase.root_hits;
       const BuildResult result = BuildTree(
-          &history, &candidate->root, depth, 1, max_nodes, &candidate->nodes,
-          &candidate->seldepth, cancellation_requested);
+          &history, &candidate->root, root_moves, depth, 1, max_nodes,
+          &candidate->nodes, &candidate->seldepth, &tablebase,
+          cancellation_requested);
       if (result == BuildResult::kCancelled) return Move{};
       if (result == BuildResult::kNodeLimit) break;
+      candidate->tb_hits = tablebase.hits;
       tree = std::move(candidate);
     }
 
     if (!tree) {
       if (IsCancellationRequested(cancellation_requested)) return Move{};
-      const MoveList legal_moves =
-          game_state.CurrentPosition().GetBoard().GenerateLegalMoves();
       std::vector<ThinkingInfo> infos = {
           {.depth = 1, .seldepth = 0, .nodes = 0}};
-      const Move bestmove = legal_moves.empty() ? Move{} : legal_moves.front();
+      if (tablebase_) infos.front().tb_hits = tablebase.root_hits;
+      const Move bestmove = root_moves.empty() ? Move{} : root_moves.front();
       PublishBestMoveAndOutputThinkingInfoIfActive(bestmove, &infos);
       return bestmove;
     }
@@ -336,6 +342,7 @@ class ValueHeadSearch : public InstamoveSearch {
                            .l = to_int(500 * (1 - best_score.q - best_score.d)),
                        }),
          .pv = std::move(pv)}};
+    if (tablebase_) infos.front().tb_hits = tree->tb_hits;
     PublishBestMoveAndOutputThinkingInfoIfActive(best_child->move, &infos);
     return best_child->move;
   }
@@ -366,6 +373,16 @@ class ValueHeadSearch : public InstamoveSearch {
     int depth = 0;
     int seldepth = 0;
     int64_t nodes = 0;
+    int tb_hits = 0;
+  };
+
+  struct TablebaseContext {
+    SyzygyTablebase* tablebase = nullptr;
+    // The root moves were filtered with the DTZ tables. As in classic search,
+    // positions below the root are not probed then.
+    bool root_is_in_dtz = false;
+    int root_hits = 0;
+    int hits = 0;
   };
 
   enum class BuildResult { kComplete, kNodeLimit, kCancelled };
@@ -378,6 +395,59 @@ class ValueHeadSearch : public InstamoveSearch {
     history.Reset(game_state.startpos);
     for (const Move& move : game_state.moves) history.Append(move);
     return history;
+  }
+
+  static bool IsTablebasePosition(const Position& position,
+                                  SyzygyTablebase* tablebase) {
+    const ChessBoard& board = position.GetBoard();
+    return board.castlings().no_legal_castle() &&
+           (board.ours() | board.theirs()).count() <=
+               tablebase->max_cardinality();
+  }
+
+  // Returns the moves to search at the root. If the root position is in the
+  // tablebases, these are only the moves that keep the tablebase result.
+  static MoveList MakeRootMoves(const PositionHistory& history,
+                                TablebaseContext* tablebase) {
+    const Position& position = history.Last();
+    if (tablebase->tablebase &&
+        IsTablebasePosition(position, tablebase->tablebase)) {
+      MoveList safe_moves;
+      if (tablebase->tablebase->root_probe(
+              position, history.DidRepeatSinceLastZeroingMove(), false,
+              &safe_moves)) {
+        tablebase->root_is_in_dtz = true;
+        tablebase->root_hits = 1;
+      } else if (tablebase->tablebase->root_probe_wdl(position, &safe_moves)) {
+        tablebase->root_hits = 1;
+      }
+      if (!safe_moves.empty()) return safe_moves;
+    }
+    return position.GetBoard().GenerateLegalMoves();
+  }
+
+  // Sets the score from the WDL tables. Returns false if the position is not
+  // in the tablebases or should not be probed.
+  static bool ProbeTablebase(const Position& position,
+                             TablebaseContext* tablebase, Score* score) {
+    if (!tablebase->tablebase || tablebase->root_is_in_dtz ||
+        position.GetRule50Ply() != 0 ||
+        !IsTablebasePosition(position, tablebase->tablebase)) {
+      return false;
+    }
+    ProbeState state;
+    const WDLScore wdl = tablebase->tablebase->probe_wdl(position, &state);
+    // Only FAIL means that the result is not usable.
+    if (state == FAIL) return false;
+    ++tablebase->hits;
+    if (wdl == WDL_WIN) {
+      *score = {.q = 1.0f, .d = 0.0f};
+    } else if (wdl == WDL_LOSS) {
+      *score = {.q = -1.0f, .d = 0.0f};
+    } else {  // Cursed wins and blessed losses count as draws.
+      *score = {.q = 0.0f, .d = 1.0f};
+    }
+    return true;
   }
 
   static bool IsBetter(const Score& score, const Score& other) {
@@ -426,14 +496,13 @@ class ValueHeadSearch : public InstamoveSearch {
   }
 
   static BuildResult BuildTree(
-      PositionHistory* history, SearchNode* node, int remaining_depth, int ply,
-      int64_t max_nodes, int64_t* nodes, int* seldepth,
+      PositionHistory* history, SearchNode* node, const MoveList& legal_moves,
+      int remaining_depth, int ply, int64_t max_nodes, int64_t* nodes,
+      int* seldepth, TablebaseContext* tablebase,
       const std::atomic<bool>& cancellation_requested) {
     if (IsCancellationRequested(cancellation_requested)) {
       return BuildResult::kCancelled;
     }
-    const std::vector<Move> legal_moves =
-        history->Last().GetBoard().GenerateLegalMoves();
     node->children.reserve(legal_moves.size());
     for (const Move& move : legal_moves) {
       if (IsCancellationRequested(cancellation_requested)) {
@@ -447,12 +516,17 @@ class ValueHeadSearch : public InstamoveSearch {
       *seldepth = std::max(*seldepth, ply);
       switch (history->ComputeGameResult()) {
         case GameResult::UNDECIDED:
+          if (ProbeTablebase(history->Last(), tablebase, &child.score)) {
+            break;
+          }
           if (remaining_depth == 1) {
             child.needs_evaluation = true;
           } else {
-            const BuildResult result =
-                BuildTree(history, &child, remaining_depth - 1, ply + 1,
-                          max_nodes, nodes, seldepth, cancellation_requested);
+            const BuildResult result = BuildTree(
+                history, &child,
+                history->Last().GetBoard().GenerateLegalMoves(),
+                remaining_depth - 1, ply + 1, max_nodes, nodes, seldepth,
+                tablebase, cancellation_requested);
             if (result != BuildResult::kComplete) return result;
           }
           break;
@@ -499,6 +573,7 @@ class ValueHeadSearch : public InstamoveSearch {
   // Set by PrepareSearch().
   int requested_depth_ = kDefaultValueHeadDepth;
   int64_t max_nodes_ = kDefaultValueHeadMaxNodes;
+  SyzygyTablebase* tablebase_ = nullptr;
 };
 
 class PolicyHeadFactory : public SearchFactory {
