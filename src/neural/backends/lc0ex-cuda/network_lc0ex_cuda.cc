@@ -31,9 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <initializer_list>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -58,6 +56,7 @@
 #include "utils/atomic_vector.h"
 #include "utils/exception.h"
 #include "utils/fastmath.h"
+#include "utils/files.h"
 #include "utils/logging.h"
 
 namespace lczero {
@@ -129,17 +128,7 @@ struct ProgramSpec {
 };
 
 pblczero::NeuralExecutable LoadExecutableFile(const std::string& path) {
-  std::ifstream file(path, std::ios::in | std::ios::binary);
-  if (!file) {
-    throw Exception("Cannot read lc0ex executable from " + path + ".");
-  }
-
-  std::string serialized((std::istreambuf_iterator<char>(file)),
-                         std::istreambuf_iterator<char>());
-  if (file.bad()) {
-    throw Exception("Error while reading lc0ex executable from " + path + ".");
-  }
-
+  const std::string serialized = ReadFileToString(path);
   pblczero::NeuralExecutable executable;
   executable.ParseFromString(serialized);
   return executable;
@@ -375,6 +364,10 @@ class Lc0exCudaBackend final : public Backend {
         input_format_(weights.format().network_format().input()) {
     UpdateConfiguration(options);
 
+    if (!attributes_.has_wdl) {
+      throw Exception("The lc0ex-cuda backend requires a WDL network.");
+    }
+
     const std::string lc0ex_path = backend_options.Get<std::string>("lc0ex");
     if (lc0ex_path.empty()) {
       throw Exception("The lc0ex-cuda backend requires an lc0ex path.");
@@ -416,10 +409,10 @@ class Lc0exCudaBackend final : public Backend {
 
   const ProgramSpec& FindProgram(std::size_t batch_size) const {
     const auto iter =
-        std::lower_bound(programs_.begin(), programs_.end(), batch_size,
-                         [](const ProgramSpec& program, std::size_t size) {
-                           return program.batch_size < size;
-                         });
+        absl::c_lower_bound(programs_, batch_size,
+                            [](const ProgramSpec& program, std::size_t size) {
+                              return program.batch_size < size;
+                            });
     if (iter == programs_.end()) {
       throw Exception("NN input exceeds maximum lc0ex batch size of " +
                       std::to_string(attributes_.maximum_batch_size) + ".");
@@ -474,10 +467,9 @@ class Lc0exCudaBackend final : public Backend {
                            output_policy, output_wdl, output_mlh});
     }
 
-    std::sort(programs_.begin(), programs_.end(),
-              [](const ProgramSpec& lhs, const ProgramSpec& rhs) {
-                return lhs.batch_size < rhs.batch_size;
-              });
+    absl::c_sort(programs_, [](const ProgramSpec& lhs, const ProgramSpec& rhs) {
+      return lhs.batch_size < rhs.batch_size;
+    });
     attributes_.recommended_batch_size =
         static_cast<int>(programs_.back().batch_size);
     attributes_.maximum_batch_size =
@@ -554,10 +546,8 @@ void Lc0exCudaBackendComputation::ComputeBlocking() {
   std::vector<float> values(actual_batch * kInputPlanes);
   for (std::size_t sample = 0; sample < actual_batch; ++sample) {
     const std::size_t offset = sample * kInputPlanes;
-    std::copy(entries_[sample].masks.begin(), entries_[sample].masks.end(),
-              masks.begin() + offset);
-    std::copy(entries_[sample].values.begin(), entries_[sample].values.end(),
-              values.begin() + offset);
+    absl::c_copy(entries_[sample].masks, masks.begin() + offset);
+    absl::c_copy(entries_[sample].values, values.begin() + offset);
   }
 
   const auto mask_bytes = std::as_bytes(std::span<const std::uint64_t>(masks));

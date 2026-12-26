@@ -61,9 +61,15 @@ inline std::size_t ElementSize(pblczero::Buffer::DataType type) {
 // Row-major strides, in elements.
 inline std::vector<std::int64_t> DefaultStrides(
     const std::vector<std::uint64_t>& shape) {
+  constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
   std::vector<std::int64_t> strides(shape.size(), 1);
   for (std::size_t i = shape.size(); i > 1; --i) {
-    strides[i - 2] = strides[i - 1] * static_cast<std::int64_t>(shape[i - 1]);
+    const std::uint64_t dim = shape[i - 1];
+    if (dim > static_cast<std::uint64_t>(kMax) ||
+        (dim != 0 && strides[i - 1] > kMax / static_cast<std::int64_t>(dim))) {
+      throw Exception("lc0ex buffer stride overflow.");
+    }
+    strides[i - 2] = strides[i - 1] * static_cast<std::int64_t>(dim);
   }
   return strides;
 }

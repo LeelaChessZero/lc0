@@ -33,12 +33,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -122,11 +124,16 @@ std::array<unsigned int, 3> LaunchDimensions(
 
 std::pair<CUdeviceptr, CUdeviceptr> AllocateDeviceMemory(
     std::uint64_t size_bytes, std::uint64_t alignment_bytes) {
-  const auto allocation_size = size_bytes + alignment_bytes - 1;
+  constexpr auto kMaxSize = std::numeric_limits<std::size_t>::max();
+  if (alignment_bytes == 0 || alignment_bytes - 1 > kMaxSize ||
+      size_bytes > kMaxSize - (alignment_bytes - 1)) {
+    throw Exception("lc0ex device allocation size overflow.");
+  }
+  const auto allocation_size =
+      static_cast<std::size_t>(size_bytes + alignment_bytes - 1);
 
   CUdeviceptr base = 0;
-  LC0EX_CUDA_CHECK(
-      cuMemAlloc(&base, static_cast<std::size_t>(allocation_size)));
+  LC0EX_CUDA_CHECK(cuMemAlloc(&base, allocation_size));
 
   const auto base_address = static_cast<std::uint64_t>(base);
   const auto aligned_address =
@@ -139,10 +146,6 @@ struct Lc0exCudaAllocation {
   std::uint64_t alignment_bytes_ = 0;
   CUdeviceptr base_ = 0;
   CUdeviceptr address_ = 0;
-};
-
-struct Lc0exCudaBufferPlan {
-  std::uint64_t offset_bytes_ = 0;
 };
 
 struct Lc0exCudaKernel {
@@ -232,7 +235,6 @@ class Lc0exCudaProgram final : public Program {
   std::unordered_map<std::string, std::size_t> parameter_indices_;
   Lc0exCudaAllocation execution_allocation_;
   std::vector<BufferInfo> buffer_infos_;
-  std::vector<Lc0exCudaBufferPlan> buffer_plans_;
   std::unordered_map<std::string, std::size_t> buffer_indices_;
   std::vector<Lc0exCudaNode> nodes_;
 };
@@ -372,7 +374,6 @@ class Lc0exCudaExecutable final : public Executable {
   std::unordered_map<std::string, std::size_t> parameter_indices_;
 
   std::vector<BufferInfo> buffer_infos_;
-  std::vector<Lc0exCudaBufferPlan> buffer_plans_;
   std::vector<std::unique_ptr<Lc0exCudaBuffer>> persistent_buffers_;
   std::unordered_map<std::string, std::size_t> buffer_indices_;
 
@@ -422,11 +423,10 @@ class Lc0exCudaExecution final : public Execution {
     executable_->SetCurrent();
     slot_ = executable_->AcquireExecutionSlot();
 
-    buffers_.resize(program_->buffer_plans_.size());
-    for (std::size_t i = 0; i < program_->buffer_plans_.size(); ++i) {
-      const auto& plan = program_->buffer_plans_[i];
+    buffers_.resize(program_->buffer_infos_.size());
+    for (std::size_t i = 0; i < program_->buffer_infos_.size(); ++i) {
       auto address = slot_->allocation_.address_;
-      address += plan.offset_bytes_;
+      address += program_->buffer_infos_[i].offset_bytes;
       buffers_[i] = std::make_unique<Lc0exCudaBuffer>(
           executable_, &program_->buffer_infos_[i], address);
     }
@@ -573,11 +573,19 @@ const ParameterInfo& Lc0exCudaParameter::GetInfo() const {
 }
 
 void Lc0exCudaParameter::Set(std::uint32_t value) {
+  if (type_ != pblczero::ParameterType_PARAMETER_TYPE_U32) {
+    throw Exception("The lc0ex parameter '" + GetInfo().name +
+                    "' is not a uint32 parameter.");
+  }
   u32_ = value;
   is_set_ = true;
 }
 
 void Lc0exCudaParameter::Set(const Buffer& buffer) {
+  if (type_ != pblczero::ParameterType_PARAMETER_TYPE_POINTER) {
+    throw Exception("The lc0ex parameter '" + GetInfo().name +
+                    "' is not a pointer parameter.");
+  }
   pointer_ = static_cast<const Lc0exCudaBuffer&>(buffer).address_;
   is_set_ = true;
 }
@@ -660,16 +668,22 @@ Lc0exCudaExecutable::~Lc0exCudaExecutable() {
 }
 
 Lc0exCudaExecution::~Lc0exCudaExecution() {
-  if (!executable_ || !slot_ || !executable_->context_retained_) return;
-  if (cuCtxSetCurrent(executable_->context_) == CUDA_SUCCESS) {
+  if (!executable_ || !slot_) return;
+  if (executable_->context_retained_ &&
+      cuCtxSetCurrent(executable_->context_) == CUDA_SUCCESS) {
     IgnoreCuda(cuStreamSynchronize(slot_->stream_));
-    executable_->ReleaseExecutionSlot(slot_);
-    slot_ = nullptr;
   }
+  executable_->ReleaseExecutionSlot(slot_);
+  slot_ = nullptr;
 }
 
 Buffer& Lc0exCudaExecutable::GetBuffer(const BufferInfo& info) {
-  return *persistent_buffers_[buffer_indices_.find(info.name)->second];
+  const auto iter = buffer_indices_.find(info.name);
+  if (iter == buffer_indices_.end()) {
+    throw Exception("The lc0ex executable has no persistent buffer '" +
+                    info.name + "'.");
+  }
+  return *persistent_buffers_[iter->second];
 }
 
 Lc0exCudaExecutionSlot* Lc0exCudaExecutable::AcquireExecutionSlot() {
@@ -728,6 +742,8 @@ class ExecutableValidator {
       : source_(source) {}
 
   void Validate() {
+    Check(source_.target().vendor() == pblczero::Target::VENDOR_NVIDIA,
+          "unsupported target vendor");
     for (const auto& binary : source_.binaries()) {
       Check(binary.format() == pblczero::Binary::FORMAT_CUBIN,
             "unsupported binary format");
@@ -748,7 +764,10 @@ class ExecutableValidator {
                 .second,
             "duplicate parameter '" + std::string(parameter.name()) + "'");
     }
+    std::unordered_set<std::string> persistent_buffer_names;
     for (const auto& buffer : source_.buffers()) {
+      Check(persistent_buffer_names.emplace(buffer.name()).second,
+            "duplicate persistent buffer '" + std::string(buffer.name()) + "'");
       ValidateBuffer(buffer, persistent_size);
     }
     for (const auto& kernel : source_.kernels()) {
@@ -761,7 +780,12 @@ class ExecutableValidator {
                   "' has an unknown parameter type");
       }
     }
-    for (const auto& program : source_.programs()) ValidateProgram(program);
+    std::unordered_set<std::string> program_names;
+    for (const auto& program : source_.programs()) {
+      Check(program_names.emplace(program.name()).second,
+            "duplicate program '" + std::string(program.name()) + "'");
+      ValidateProgram(program);
+    }
   }
 
  private:
@@ -774,6 +798,10 @@ class ExecutableValidator {
     const auto alignment = allocation.alignment_bytes();
     Check(alignment != 0 && (alignment & (alignment - 1)) == 0,
           "allocation alignment must be a nonzero power of two");
+    constexpr auto kMaxSize = std::numeric_limits<std::size_t>::max();
+    Check(alignment - 1 <= kMaxSize &&
+              allocation.size_bytes() <= kMaxSize - (alignment - 1),
+          "allocation size overflows after alignment padding");
   }
 
   void ValidateBuffer(const pblczero::Buffer& buffer,
@@ -781,10 +809,12 @@ class ExecutableValidator {
     const std::string name(buffer.name());
     const std::vector<std::uint64_t> shape(buffer.shape().begin(),
                                            buffer.shape().end());
-    std::vector<std::int64_t> strides = DefaultStrides(shape);
+    std::vector<std::int64_t> strides;
     if (buffer.has_layout() && buffer.layout().strides_size() > 0) {
       strides.assign(buffer.layout().strides().begin(),
                      buffer.layout().strides().end());
+    } else {
+      strides = DefaultStrides(shape);
     }
     const auto extent =
         StridedExtentBytes(shape, strides, ElementSize(buffer.data_type()));
@@ -801,7 +831,11 @@ class ExecutableValidator {
       ValidateAllocation(program.execution_allocation());
       execution_size = program.execution_allocation().size_bytes();
     }
+    std::unordered_set<std::string> buffer_names;
     for (const auto& buffer : program.buffers()) {
+      Check(buffer_names.emplace(buffer.name()).second,
+            "duplicate buffer '" + std::string(buffer.name()) +
+                "' in program '" + program_name + "'");
       ValidateBuffer(buffer, execution_size);
     }
     for (std::size_t i = 0; i < program.nodes_size(); ++i) {
@@ -884,11 +918,13 @@ void BuildPersistentAllocation(Lc0exCudaExecutable& executable,
   if (source.has_persistent_allocation()) {
     BuildAllocation(executable.persistent_allocation_,
                     source.persistent_allocation());
-    const auto memory = AllocateDeviceMemory(
-        executable.persistent_allocation_.size_bytes_,
-        executable.persistent_allocation_.alignment_bytes_);
-    executable.persistent_allocation_.base_ = memory.first;
-    executable.persistent_allocation_.address_ = memory.second;
+    if (executable.persistent_allocation_.size_bytes_ != 0) {
+      const auto memory = AllocateDeviceMemory(
+          executable.persistent_allocation_.size_bytes_,
+          executable.persistent_allocation_.alignment_bytes_);
+      executable.persistent_allocation_.base_ = memory.first;
+      executable.persistent_allocation_.address_ = memory.second;
+    }
   }
 }
 
@@ -897,10 +933,6 @@ void BuildParameters(Lc0exCudaExecutable& executable,
   executable.parameters_.reserve(source.parameters_size());
   executable.parameter_indices_.reserve(source.parameters_size());
   for (const auto& parameter : source.parameters()) {
-    if (parameter.type() ==
-        pblczero::ParameterType_PARAMETER_TYPE_NULL_POINTER) {
-      throw Exception("Null pointer is not a runtime parameter.");
-    }
     const auto name = std::string(parameter.name());
     executable.parameters_.push_back({name, parameter.type()});
     executable.parameter_indices_.emplace(executable.parameters_.back().name,
@@ -911,23 +943,17 @@ void BuildParameters(Lc0exCudaExecutable& executable,
 void BuildPersistentBuffers(Lc0exCudaExecutable& executable,
                             const pblczero::NeuralExecutable& source) {
   executable.buffer_infos_.reserve(source.buffers_size());
-  executable.buffer_plans_.reserve(source.buffers_size());
   executable.buffer_indices_.reserve(source.buffers_size());
   for (const auto& buffer : source.buffers()) {
-    auto info = MakeBufferInfo(buffer);
-    Lc0exCudaBufferPlan plan{buffer.offset()};
-
-    executable.buffer_infos_.push_back(std::move(info));
-    executable.buffer_plans_.push_back(std::move(plan));
+    executable.buffer_infos_.push_back(MakeBufferInfo(buffer));
     executable.buffer_indices_.emplace(executable.buffer_infos_.back().name,
                                        executable.buffer_infos_.size() - 1);
   }
 
-  executable.persistent_buffers_.resize(executable.buffer_plans_.size());
-  for (std::size_t i = 0; i < executable.buffer_plans_.size(); ++i) {
-    const auto& plan = executable.buffer_plans_[i];
+  executable.persistent_buffers_.resize(executable.buffer_infos_.size());
+  for (std::size_t i = 0; i < executable.buffer_infos_.size(); ++i) {
     auto address = executable.persistent_allocation_.address_;
-    address += plan.offset_bytes_;
+    address += executable.buffer_infos_[i].offset_bytes;
     executable.persistent_buffers_[i] = std::make_unique<Lc0exCudaBuffer>(
         &executable, &executable.buffer_infos_[i], address);
   }
@@ -936,13 +962,9 @@ void BuildPersistentBuffers(Lc0exCudaExecutable& executable,
 void BuildProgramBuffers(Lc0exCudaProgram& program,
                          const pblczero::Program& source) {
   program.buffer_infos_.reserve(source.buffers_size());
-  program.buffer_plans_.reserve(source.buffers_size());
   program.buffer_indices_.reserve(source.buffers_size());
   for (const auto& buffer : source.buffers()) {
-    auto info = MakeBufferInfo(buffer);
-
-    program.buffer_infos_.push_back(std::move(info));
-    program.buffer_plans_.push_back({buffer.offset()});
+    program.buffer_infos_.push_back(MakeBufferInfo(buffer));
     program.buffer_indices_.emplace(program.buffer_infos_.back().name,
                                     program.buffer_infos_.size() - 1);
   }
