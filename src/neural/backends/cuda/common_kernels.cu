@@ -924,14 +924,8 @@ __device__ __forceinline__ void shared_sumsq_for_layer_norm(float x,
   // shuffle latency. Full butterfly leaves identical sums in all lanes.
 #pragma unroll
   for (int mask = 16; mask > 0; mask >>= 1) {
-#if defined(USE_HIP) && defined(__AMDGCN_WAVEFRONT_SIZE) && \
-    (__AMDGCN_WAVEFRONT_SIZE == 32)
-    x += __shfl_xor(x, mask, 32);
-    x2 += __shfl_xor(x2, mask, 32);
-#else
-    x += __shfl_xor_sync(LC0_FULL_WARP_MASK, x, mask);
-    x2 += __shfl_xor_sync(LC0_FULL_WARP_MASK, x2, mask);
-#endif
+    x += warpShflXor(x, mask);
+    x2 += warpShflXor(x2, mask);
   }
   if (blockDim.y == 1) {
     *sum_out = x;
@@ -1133,8 +1127,8 @@ void LayerNorm(int N, int C, T* output, const T* input, const T* bias,
   dim3 blockDim, gridDim;
   blockDim.x = 32;
   blockDim.y = DivUp(C / 16, 32);
-  unsigned maxZ = std::max(512 / (blockDim.x * blockDim.y), 1u);
-  blockDim.z = std::min(maxZ, (unsigned int)N);
+  blockDim.z =
+      std::min(std::max(512 / (blockDim.x * blockDim.y), 1u), (unsigned int)N);
   gridDim.x = DivUp(N, blockDim.z);
   gridDim.y = 1;
   gridDim.z = 1;
