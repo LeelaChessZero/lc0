@@ -219,26 +219,41 @@ bool SmartPruningStopper::ShouldStop(const IterationStats& stats,
   }
   if (!first_eval_time_) return false;
   if (stats.edge_n.size() == 0) return false;
-  if (stats.time_since_movestart <
-      *first_eval_time_ + kSmartPruningToleranceMs) {
+  const int64_t tol_ms =
+      hints->GetSmartPruningToleranceMs().value_or(kSmartPruningToleranceMs);
+  if (stats.time_since_movestart < *first_eval_time_ + tol_ms) {
+    return false;
+  }
+  if (auto min_nodes = hints->GetSmartPruningMinNodes();
+      min_nodes && stats.nodes_since_movestart < *min_nodes) {
     return false;
   }
 
   const auto nodes = stats.nodes_since_movestart + kSmartPruningToleranceNodes;
-  const auto time = stats.time_since_movestart - *first_eval_time_;
+  const auto time =
+      std::max<int64_t>(1, stats.time_since_movestart - *first_eval_time_);
   // If nps is populated by someone who knows better, use it. Otherwise use the
   // value calculated here.
   const auto nps = hints->GetEstimatedNps().value_or(1000LL * nodes / time + 1);
+  double spf = smart_pruning_factor_;
+  if (auto spf_override = hints->GetSmartPruningFactorOverride();
+      spf_override && *spf_override > 0.0f) {
+    spf = std::min<double>(spf, *spf_override);
+  }
 
   const double remaining_time_s = hints->GetEstimatedRemainingTimeMs() / 1000.0;
   const auto remaining_playouts =
-      std::min(remaining_time_s * nps / smart_pruning_factor_,
-               hints->GetEstimatedRemainingPlayouts() / smart_pruning_factor_);
+      std::min(remaining_time_s * nps / spf,
+               hints->GetEstimatedRemainingPlayouts() / spf);
 
   // May overflow if (nps/smart_pruning_factor) > 180 000 000, but that's not
   // very realistic.
   hints->UpdateEstimatedRemainingPlayouts(remaining_playouts);
-  if (stats.batches_since_movestart < minimum_batches_) return false;
+  const int64_t eff_min_batches =
+      (tol_ms < kSmartPruningToleranceMs)
+          ? std::max<int64_t>(2, minimum_batches_)
+          : minimum_batches_;
+  if (stats.batches_since_movestart < eff_min_batches) return false;
 
   uint32_t largest_n = 0;
   uint32_t second_largest_n = 0;
