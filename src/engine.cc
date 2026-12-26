@@ -230,6 +230,7 @@ void Engine::NewGame() {
 }
 
 void Engine::Go(const GoParams& params) {
+  EnsureSearchStopped();
   if ((strict_uci_timing_ && isready_seen_) ||
       !(params.wtime || params.btime)) {
     search_->StartClock();
