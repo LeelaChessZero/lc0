@@ -607,6 +607,40 @@ if get_option('build_backends')
       depend_files: 'src/neural/backends/cuda/winograd_helper.inc',
       command : [nvcc, nvcc_extra_args, nvcc_arguments, nvcc_io_arguments]
     )
+
+    # The kernels of int8=true need sm_75 and CUDA 12, the first with sm_90a. A
+    # build for several targets has a list of its own for them: the major targets
+    # can lack sm_75, and an RTX 4090 is 10% faster with sm_89 than sm_80 code.
+    if max_cuda >= 750 and nvcc_stdversion >= 17 and nvcc_help.contains('sm_90a')
+      message('Building with CUDA INT8 support')
+      cuda_cxxargs += '-DUSE_CUDA_INT8'
+      nvcc_int8_args = nvcc_extra_args
+      if cuda_cc == '' and not nvcc_extra_args.contains('-arch=native')
+        nvcc_int8_args = ['-Wno-deprecated-gpu-targets', '-gencode=arch=compute_80,code=compute_80']
+        foreach x : ['75', '80', '86', '89', '90', '100', '120']
+          if nvcc_help.contains('sm_' + x)
+            nvcc_int8_args += '-gencode=arch=compute_' + x + ',code=sm_' + x
+          endif
+        endforeach
+      endif
+      cuda_files += ['src/neural/backends/cuda/int8_layers.cc', 'src/neural/backends/cuda/int8_bt6_layers.cc']
+      int8_depend_files = []
+      foreach f : ['int8.h', 'int8_attention.cuh', 'int8_gemm.cuh', 'int8_launch.cuh', 'int8_bt6.h', 'int8_bt6.cuh', 'int8_bt6_edge.cuh', 'int8_bt6_gemm.cuh', 'int8_bt6_math.cuh', 'winograd_helper.inc']
+        int8_depend_files += 'src/neural/backends/cuda/' + f
+      endforeach
+      cuda_files += custom_target('cuda int8 bt6 code',
+        input : 'src/neural/backends/cuda/int8_bt6_kernels.cu',
+        output : outputname,
+        depend_files: int8_depend_files,
+        command : [nvcc, nvcc_int8_args, nvcc_arguments, nvcc_io_arguments]
+      )
+      cuda_files += custom_target('cuda int8 code',
+        input : 'src/neural/backends/cuda/int8_kernels.cu',
+        output : outputname,
+        depend_files: int8_depend_files,
+        command : [nvcc, nvcc_int8_args, nvcc_arguments, nvcc_io_arguments]
+      )
+    endif
     has_backends = true
   endif
 

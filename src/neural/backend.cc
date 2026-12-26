@@ -60,6 +60,10 @@ uint64_t Backend::ConfigurationHash(const OptionsDict& options) const {
                            SharedBackendParams::kWeightsId)));
   hash = HashCat(hash, std::hash<float>{}(options.Get<float>(
                            SharedBackendParams::kPolicySoftmaxTemp)));
+  hash = HashCat(hash, std::hash<float>{}(options.GetOrDefault<float>(
+                           SharedBackendParams::kPolicyBlendOptimistic, 0.0f)));
+  hash = HashCat(hash, std::hash<float>{}(options.GetOrDefault<float>(
+                           SharedBackendParams::kPolicyBlendSoft, 0.0f)));
   hash = HashCat(hash, std::hash<std::string>{}(options.Get<std::string>(
                            SharedBackendParams::kHistoryFill)));
   return hash;
