@@ -2246,11 +2246,9 @@ TEST(ChessBoard, FenCastlingRightsNeedKingAndRook) {
   ChessBoard board;
   // Rook files instead of KQkq, with both sides to move.
   board.SetFromFen("r3k2r/8/8/8/8/8/8/R3K2R w HAha - 0 1");
-  EXPECT_EQ(board,
-            ChessBoard("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"));
+  EXPECT_EQ(board, ChessBoard("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"));
   board.SetFromFen("r3k2r/8/8/8/8/8/8/R3K2R b HAha - 0 1");
-  EXPECT_EQ(board,
-            ChessBoard("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1"));
+  EXPECT_EQ(board, ChessBoard("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1"));
   board.SetFromFen("1r2k1r1/8/8/8/8/8/8/1R2K1R1 w GBgb - 0 1");
   EXPECT_TRUE(board.castlings().we_can_00());
   EXPECT_TRUE(board.castlings().they_can_000());
