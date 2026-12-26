@@ -916,8 +916,7 @@ void Softmax(int N, int C, T* output, const T* input, const T* input2,
 // single barrier. The y-dimension fold is done locally by every thread
 // (blockDim.y <= 16) instead of a write-then-reduce round, removing the
 // second barrier entirely.
-__device__ __forceinline__ void shared_sumsq_for_layer_norm(float x,
-                                                            float x2,
+__device__ __forceinline__ void shared_sumsq_for_layer_norm(float x, float x2,
                                                             float* sum_out,
                                                             float* sumsq_out) {
   // Warp-wide butterfly for both values; interleaving the two chains hides
@@ -964,14 +963,15 @@ __global__ void layer_norm_kernel(int N, int C, T* output, const T* input,
                                   ActivationFunction act) {
   int n = blockIdx.x * blockDim.z + threadIdx.z;
   int c = (threadIdx.y * 32 + threadIdx.x) * 16;
-  // An out-of-range row (n >= N) must NOT early-return: shared_sumsq_for_layer_norm
-  // calls lc0SyncThreads(), and on a 64-lane wavefront two threadIdx.z rows share
-  // one wavefront, so returning the padding row while its partner survives is a
-  // partial-wavefront barrier -> GPU fault on AMD (it is benign on NVIDIA only
-  // because whole 32-lane warps exit). Instead fold it into oobThread so the
-  // padding row skips every load/store (each guarded by !oobThread) yet still
-  // reaches both barriers. Padding rows own their own sum[threadIdx.z] slot, so
-  // valid rows are never corrupted. Arch-unified: identical results on NVIDIA.
+  // An out-of-range row (n >= N) must NOT early-return:
+  // shared_sumsq_for_layer_norm calls lc0SyncThreads(), and on a 64-lane
+  // wavefront two threadIdx.z rows share one wavefront, so returning the
+  // padding row while its partner survives is a partial-wavefront barrier ->
+  // GPU fault on AMD (it is benign on NVIDIA only because whole 32-lane warps
+  // exit). Instead fold it into oobThread so the padding row skips every
+  // load/store (each guarded by !oobThread) yet still reaches both barriers.
+  // Padding rows own their own sum[threadIdx.z] slot, so valid rows are never
+  // corrupted. Arch-unified: identical results on NVIDIA.
   bool oobThread = (c >= C) || (n >= N);
   if (n >= N) n = N - 1;  // keep index arithmetic in-bounds; loads are guarded
 

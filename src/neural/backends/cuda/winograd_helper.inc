@@ -500,8 +500,7 @@ __device__ __forceinline__ float warpReduce(float x) {
 // fast max reduction for the warp
 __device__ __forceinline__ float warpMax(float x) {
 #pragma unroll
-  for (int mask = 16; mask > 0; mask >>= 1)
-    x = max(x, warpShflXor(x, mask));
+  for (int mask = 16; mask > 0; mask >>= 1) x = max(x, warpShflXor(x, mask));
 
   return x;
 }
