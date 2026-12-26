@@ -2440,8 +2440,8 @@ void AttentionBody<DataType>::Eval(int N, DataType* output,
 
       convertNCHWtoNHWC((DataType*)scratch, input, N, inputC, N, 12, 8, 8,
                         stream);
-      // cublasXgemmBiasAct fuses the bias into the GEMM epilogue (hipBLASLt on
-      // HIP) and has no channel limit, unlike addBiasBatched.
+      // cublasXgemmBiasAct handles the bias generically and has no channel
+      // limit, unlike addBiasBatched.
       cublasXgemmBiasAct<DataType>(
           cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch, num_inputs,
           1.0f, (const DataType*)ip_emb_pre_w_, num_inputs,
