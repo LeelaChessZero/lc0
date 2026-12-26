@@ -2228,6 +2228,47 @@ TEST(ChessBoard, InvalidFEN) {
   TestInvalid("rnbqkbnr/ppp2ppp/4p3/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq A6 0 3");
 }
 
+// The fields after the en passant square are optional.
+TEST(ChessBoard, FenEndingAtEnPassantSquare) {
+  ChessBoard full;
+  full.SetFromFen(
+      "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 2");
+  ChessBoard board;
+  board.SetFromFen("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6");
+  EXPECT_EQ(board, full);
+  EXPECT_FALSE(board.en_passant().empty());
+  board.SetFromFen("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 ");
+  EXPECT_EQ(board, full);
+  TestInvalid("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d");
+}
+
+TEST(ChessBoard, FenCastlingRightsNeedKingAndRook) {
+  ChessBoard board;
+  // Rook files instead of KQkq, with both sides to move.
+  board.SetFromFen("r3k2r/8/8/8/8/8/8/R3K2R w HAha - 0 1");
+  EXPECT_EQ(board, ChessBoard("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"));
+  board.SetFromFen("r3k2r/8/8/8/8/8/8/R3K2R b HAha - 0 1");
+  EXPECT_EQ(board, ChessBoard("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1"));
+  board.SetFromFen("1r2k1r1/8/8/8/8/8/8/1R2K1R1 w GBgb - 0 1");
+  EXPECT_TRUE(board.castlings().we_can_00());
+  EXPECT_TRUE(board.castlings().they_can_000());
+  // No rook on the given file.
+  TestInvalid("4k3/8/8/8/8/8/8/4K3 w H - 0 1");
+  TestInvalid("4k3/8/8/8/8/8/8/4K3 b h - 0 1");
+  TestInvalid("4k3/8/8/8/8/8/8/R3K3 w H - 0 1");
+  // The rook belongs to the other side.
+  TestInvalid("4k3/8/8/8/8/8/8/4K2r w H - 0 1");
+  // Another piece on the given file.
+  TestInvalid("4k3/8/8/8/8/8/8/4K2Q w H - 0 1");
+  // The king's own file.
+  TestInvalid("4k3/8/8/8/8/8/8/R3K2R w E - 0 1");
+  // King not on the back rank.
+  TestInvalid("4k3/8/8/8/8/8/4K3/7R w K - 0 1");
+  TestInvalid("4k3/8/8/8/8/8/4K3/7R w H - 0 1");
+  TestInvalid("7r/4k3/8/8/8/8/8/4K3 b k - 0 1");
+  TestInvalid("7r/4k3/8/8/8/8/8/4K3 w k - 0 1");
+}
+
 // Default promotion to knight was leaving an en-passant flag set.
 TEST(ChessBoard, InvalidEnPassantFromKnightPromotion) {
   ChessBoard board;

@@ -101,6 +101,9 @@ MetalNetwork::MetalNetwork(const WeightsFile& file, const OptionsDict& options)
   }
 
   max_batch_size_ = options.GetOrDefault<int>("max_batch", 1024);
+  if (max_batch_size_ < 1) {
+    throw Exception("Metal backend: max_batch must be at least 1.");
+  }
   batch_size_ = options.GetOrDefault<int>("batch", 64);
 
   conv_policy_ = file.format().network_format().policy() ==
@@ -162,28 +165,33 @@ MetalNetwork::MetalNetwork(const WeightsFile& file, const OptionsDict& options)
 
   auto embedding = static_cast<InputEmbedding>(
       file.format().network_format().input_embedding());
+  const std::string precision =
+      options.GetOrDefault<std::string>("precision", "fp16");
+  if (precision != "fp16" && precision != "fp32") {
+    throw Exception("Unknown precision '" + precision +
+                    "' for the Metal backend; use fp16 or fp32.");
+  }
   builder_->build(kInputPlanes, weights, embedding, attn_body, attn_policy_,
                   conv_policy_, wdl_, moves_left_, activations, policy_head,
-                  value_head);
+                  value_head, precision == "fp16", max_batch_size_);
 }
 
 void MetalNetwork::forwardEval(InputsOutputs* io, int batchSize) {
-  // Metal is not thread-safe, so lock is needed.
-  lock_.lock();
+  // An MPSGraphExecutable must not run on two threads at once.
+  std::lock_guard<std::mutex> lock(lock_);
 
-  if (moves_left_) {
-    builder_->forwardEval(&io->input_val_mem_[0], &io->input_masks_mem_[0],
-                          batchSize,
-                          {&io->op_policy_mem_[0], &io->op_value_mem_[0],
-                           &io->op_moves_left_mem_[0]});
-  } else {
-    builder_->forwardEval(&io->input_val_mem_[0], &io->input_masks_mem_[0],
-                          batchSize,
-                          {&io->op_policy_mem_[0], &io->op_value_mem_[0]});
+  // The graph has executables for at most max_batch positions.
+  const int valueSize = wdl_ ? 3 : 1;
+  for (int start = 0; start < batchSize; start += max_batch_size_) {
+    const int size = std::min(max_batch_size_, batchSize - start);
+    std::vector<float*> outputs = {
+        &io->op_policy_mem_[start * kNumOutputPolicy],
+        &io->op_value_mem_[start * valueSize]};
+    if (moves_left_) outputs.push_back(&io->op_moves_left_mem_[start]);
+    builder_->forwardEval(&io->input_val_mem_[start * kInputPlanes],
+                          &io->input_masks_mem_[start * kInputPlanes], size,
+                          outputs);
   }
-
-  // The next thread can start using the GPU now.
-  lock_.unlock();
 }
 
 std::unique_ptr<Network> MakeMetalNetwork(const std::optional<WeightsFile>& w,

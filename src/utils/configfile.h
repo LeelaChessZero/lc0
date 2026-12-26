@@ -38,14 +38,16 @@ class ConfigFile {
  public:
   ConfigFile() = delete;
 
-  // This function must be called after PopulateOptions.
-  static bool Init();
+  // This function must be called after PopulateOptions. If use_default is
+  // false, a config file is only read when given on the command line.
+  static bool Init(bool use_default = true);
 
   // Returns the command line arguments from the config file.
   static const std::vector<std::string>& Arguments() { return arguments_; }
 
-  // Add the config file parameter to the options dictionary.
-  static void PopulateOptions(OptionsParser* options);
+  // Add the config file parameter to the options dictionary. Pass the same
+  // use_default as to Init.
+  static void PopulateOptions(OptionsParser* options, bool use_default = true);
 
  private:
   // Parses the config file into the arguments_ vector.
