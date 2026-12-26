@@ -516,27 +516,28 @@ TEST(ValueHeadSearch, SearchesOnlyRootMovesThatKeepTablebaseResult) {
     // This position requires 4 piece tablebase.
     GTEST_SKIP();
   }
-  // Taking the rook is the only move that wins.
-  const std::string fen = "4k3/8/8/8/8/8/r7/R3K3 w - - 0 1";
-  const std::string winning_fen = FenAfterMoves(fen, {"a1a2"});
+  // White wins unless the queen is left where the rook can take it.
+  const std::string fen = "3r3k/8/8/8/8/8/8/K2Q4 w - - 0 1";
+  const std::string losing_fen = FenAfterMoves(fen, {"d1d2"});
   const auto evaluator = [=](std::span<const Position> positions) {
-    const bool is_winning = PositionToFen(positions.back()) == winning_fen;
-    const float q = is_winning ? 0.9f : 0.0f;
-    return EvalResult{.q = q, .d = 0.0f, .m = 0.0f};
+    const bool is_losing = PositionToFen(positions.back()) == losing_fen;
+    return EvalResult{.q = is_losing ? -0.9f : 0.0f, .d = 0.0f, .m = 0.0f};
   };
 
   const SearchResult without_tablebase = RunValueHeadSearch(fen, evaluator);
-  EXPECT_NE(without_tablebase.bestmove, "a1a2");
+  EXPECT_EQ(without_tablebase.bestmove, "d1d2");
   ASSERT_EQ(without_tablebase.infos.size(), 1u);
+  EXPECT_EQ(without_tablebase.infos.front().nodes, 23);
   EXPECT_EQ(without_tablebase.infos.front().tb_hits, -1);
 
   const SearchResult result = RunValueHeadSearch(
       fen, evaluator, std::nullopt, std::nullopt, 10000, {}, &tablebase);
-  EXPECT_EQ(result.bestmove, "a1a2");
+  EXPECT_NE(result.bestmove, "d1d2");
   ASSERT_EQ(result.infos.size(), 1u);
-  EXPECT_EQ(result.infos.front().nodes, 1);
+  // The capture of the rook, and the queen moves away from the d-file except
+  // Qb1, which loses the queen to a skewer.
+  EXPECT_EQ(result.infos.front().nodes, 13);
   EXPECT_EQ(result.infos.front().tb_hits, 1);
-  EXPECT_EQ(result.evaluations, 1u);
 }
 
 TEST(ValueHeadSearch, ScoresTablebasePositionsWithoutNeuralEvaluation) {
