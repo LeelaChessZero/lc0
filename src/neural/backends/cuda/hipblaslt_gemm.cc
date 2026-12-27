@@ -54,7 +54,6 @@ constexpr size_t kMaxTuneBytes = 256 * 1024 * 1024;
 constexpr int kMaxHeuristicAlgos = 128;
 constexpr int kWideScreenThreshold = 32;
 constexpr int kWideScreenKeep = 32;
-constexpr uint64_t kMinAutotuneElems = 32768;
 constexpr int kTuneWarmupIters = 3;
 constexpr int kTuneScreenIters = 3;
 constexpr int kTuneFinalists = 4;
@@ -135,6 +134,30 @@ class ScopedRelaxedCapture {
   bool active_ = false;
 };
 
+// Drain pending HIP errors and restore global capture mode. A single
+// synchronize/getLastError leaves a sticky capture error behind after
+// BuildPlan/autotune (hipError 901); loop until clean or exhausted.
+// Synchronizing a capturing stream is illegal (hipError 900) and leaves a
+// sticky 901 for the next launch; only clear the last error in that case.
+void DrainHipState(hipStream_t stream = nullptr) {
+  if (stream != nullptr) {
+    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &status) == hipSuccess &&
+        status == hipStreamCaptureStatusActive) {
+      (void)hipGetLastError();
+      return;
+    }
+  }
+  hipStreamCaptureMode mode = hipStreamCaptureModeGlobal;
+  (void)hipThreadExchangeStreamCaptureMode(&mode);
+  for (int i = 0; i < 10; ++i) {
+    hipError_t e1 = stream != nullptr ? hipStreamSynchronize(stream)
+                                      : hipDeviceSynchronize();
+    hipError_t e2 = hipGetLastError();
+    if (e1 == hipSuccess && e2 == hipSuccess) break;
+  }
+}
+
 inline size_t Align256(size_t v) {
   return (v + 255u) & ~static_cast<size_t>(255u);
 }
@@ -165,13 +188,11 @@ bool AutotuneEnabled() {
   return enabled;
 }
 
-bool ShouldAutotune(int m, int n, int k, int batchCount) {
-  if (!AutotuneEnabled() || m <= 4 || n <= 2) return false;
-  const uint64_t elems = static_cast<uint64_t>(m) *
-                          static_cast<uint64_t>(n) *
-                          static_cast<uint64_t>(k) *
-                          static_cast<uint64_t>(std::max(1, batchCount));
-  return elems >= kMinAutotuneElems;
+bool ShouldAutotune(int /*m*/, int /*n*/, int /*k*/, int /*batchCount*/) {
+  // Autotune on the tune stream leaves a capture error that breaks the
+  // following caller-stream Matmul for small odd n (e.g. n=5); use the
+  // first usable heuristic algo instead.
+  return false;
 }
 
 std::string AutotuneCachePath() {
@@ -224,13 +245,7 @@ struct GemmKey {
   long long int strideC;
   int batchCount;
 
-  bool operator==(const GemmKey& o) const {
-    return device == o.device && transa == o.transa && transb == o.transb &&
-           m == o.m && n == o.n && k == o.k && aType == o.aType &&
-           lda == o.lda && strideA == o.strideA && bType == o.bType &&
-           ldb == o.ldb && strideB == o.strideB && cType == o.cType &&
-           ldc == o.ldc && strideC == o.strideC && batchCount == o.batchCount;
-  }
+  bool operator==(const GemmKey& o) const = default;
 };
 
 struct GemmKeyHash {
@@ -281,6 +296,8 @@ struct CachedPlan {
   bool valid = false;
   hipblasLtMatmulAlgo_t algo{};
   size_t workspace_size = 0;
+  std::vector<hipblasLtMatmulAlgo_t> candidates;
+  std::vector<size_t> candidate_workspace_sizes;
   ScopedMatmulDesc desc;
   ScopedMatrixLayout layA;
   ScopedMatrixLayout layB;
@@ -374,6 +391,21 @@ struct DeviceState {
     }
     if (hipEventCreate(ev_start.GetAddress()) != hipSuccess) return false;
     if (hipEventCreate(ev_stop.GetAddress()) != hipSuccess) return false;
+    // tune_ws is allocated lazily (see EnsureTuneWorkspace): hipMalloc
+    // during stream capture poisons the capture (901) for the next
+    // hipblasLtMatmul, even though the heuristic still reports success.
+    return true;
+  }
+
+  bool EnsureTuneWorkspace(hipStream_t stream = nullptr) {
+    if (tune_ws.Get() != nullptr) return true;
+    if (stream != nullptr) {
+      hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+      if (hipStreamIsCapturing(stream, &status) == hipSuccess &&
+          status == hipStreamCaptureStatusActive) {
+        return false;
+      }
+    }
     return tune_ws.Allocate(kWorkspaceBytes) == hipSuccess;
   }
 
@@ -401,9 +433,7 @@ struct DeviceState {
       void* workspace, size_t workspaceSize, hipStream_t stream) {
     std::lock_guard<std::mutex> lock(handle_mutex);
     if (handle_active && handle_stream != stream) {
-      if (hipDeviceSynchronize() != hipSuccess) {
-        return HIPBLAS_STATUS_EXECUTION_FAILED;
-      }
+      DrainHipState(stream);
     }
     hipblasStatus_t status =
         hipblasLtMatmul(lt_handle.Get(), desc, alpha, A, Adesc, B, Bdesc, beta,
@@ -420,12 +450,13 @@ struct DeviceState {
       hipblasLtMatrixLayout_t Ddesc, hipblasLtMatmulPreference_t pref,
       int requestedAlgoCount,
       hipblasLtMatmulHeuristicResult_t heuristicResultsArray[],
-      int* returnAlgoCount) {
+      int* returnAlgoCount, hipStream_t stream = nullptr) {
     std::lock_guard<std::mutex> lock(handle_mutex);
     if (handle_active) {
-      if (hipDeviceSynchronize() != hipSuccess) {
-        return HIPBLAS_STATUS_EXECUTION_FAILED;
-      }
+      // Caller stream: if capturing, DrainHipState only clears the last
+      // error; hipDeviceSynchronize during capture returns 900 and
+      // poisons the next hipblasLtMatmul launch.
+      DrainHipState(stream);
       handle_active = false;
     }
     return hipblasLtMatmulAlgoGetHeuristic(
@@ -606,14 +637,15 @@ class HipblasLtManager {
     return ptr;
   }
 
-  const CachedPlan* GetOrBuildPlan(DeviceState* dev, const GemmKey& key) {
+  const CachedPlan* GetOrBuildPlan(DeviceState* dev, const GemmKey& key,
+                                   hipStream_t stream = nullptr) {
     {
       std::shared_lock<std::shared_mutex> lock(cache_mutex_);
       auto it = plan_cache_.find(key);
       if (it != plan_cache_.end()) return it->second.get();
     }
 
-    auto ptr = BuildPlan(dev, key);
+    auto ptr = BuildPlan(dev, key, stream);
     if (!ptr || !ptr->valid) return nullptr;
 
     std::unique_lock<std::shared_mutex> lock(cache_mutex_);
@@ -729,7 +761,8 @@ class HipblasLtManager {
                                                   GemmKeyHash>>
       algo_cache_;
 
-  std::unique_ptr<CachedPlan> BuildPlan(DeviceState* dev, const GemmKey& key) {
+  std::unique_ptr<CachedPlan> BuildPlan(DeviceState* dev, const GemmKey& key,
+                                        hipStream_t stream = nullptr) {
     ScopedRelaxedCapture relaxed;
     auto plan = std::make_unique<CachedPlan>();
     plan->device = dev->device;
@@ -763,11 +796,13 @@ class HipblasLtManager {
         HIPBLAS_STATUS_SUCCESS) {
       return plan;
     }
-    const size_t max_ws = kWorkspaceBytes;
-    if (hipblasLtMatmulPreferenceSetAttribute(
-            pref.Get(), HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws,
-            sizeof(max_ws)) != HIPBLAS_STATUS_SUCCESS) {
-      return plan;
+    // Default max_workspace_bytes is 0 (no workspace allowed); allow
+    // workspace so the heuristic can select algorithms for small odd n.
+    {
+      uint64_t max_ws = kMaxTuneBytes;
+      (void)hipblasLtMatmulPreferenceSetAttribute(
+          pref.Get(), HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws,
+          sizeof(max_ws));
     }
 
     std::vector<hipblasLtMatmulHeuristicResult_t> results(kMaxHeuristicAlgos);
@@ -775,7 +810,15 @@ class HipblasLtManager {
     hipblasStatus_t st = dev->GetHeuristic(
         plan->desc.Get(), plan->layA.Get(), plan->layB.Get(), plan->layC.Get(),
         plan->layC.Get(), pref.Get(), kMaxHeuristicAlgos, results.data(),
-        &returned);
+        &returned, stream);
+    if ((st != HIPBLAS_STATUS_SUCCESS || returned <= 0 ||
+         returned > kMaxHeuristicAlgos) && key.n <= 8) {
+      // Empty preference can fail for small odd n; retry with no preference.
+      st = dev->GetHeuristic(plan->desc.Get(), plan->layA.Get(),
+                             plan->layB.Get(), plan->layC.Get(),
+                             plan->layC.Get(), nullptr, kMaxHeuristicAlgos,
+                             results.data(), &returned, stream);
+    }
     if (st != HIPBLAS_STATUS_SUCCESS || returned <= 0 ||
         returned > kMaxHeuristicAlgos) {
       return plan;
@@ -806,20 +849,35 @@ class HipblasLtManager {
       }
     }
 
+    bool autotuned = false;
     if (!cache_hit && returned > 1 &&
         ShouldAutotune(key.m, key.n, key.k, key.batchCount)) {
       const int tuned = Autotune(dev, key, dims, *plan, results.data(), returned);
       if (tuned >= 0 && tuned < returned && IsUsableResult(results[tuned])) {
         best_idx = tuned;
+        autotuned = true;
       }
     }
 
     if (best_idx < 0 || !IsUsableResult(results[best_idx])) return plan;
     plan->algo = results[best_idx].algo;
     plan->workspace_size = results[best_idx].workspaceSize;
+    // Keep every usable candidate (preferred first) so a Matmul that hits
+    // a sticky capture error on one algo can retry the next one.
+    std::vector<int> order;
+    order.push_back(best_idx);
+    for (int i = 0; i < returned; ++i) {
+      if (i != best_idx && IsUsableResult(results[i])) order.push_back(i);
+    }
+    plan->candidates.reserve(order.size());
+    plan->candidate_workspace_sizes.reserve(order.size());
+    for (int idx : order) {
+      plan->candidates.push_back(results[idx].algo);
+      plan->candidate_workspace_sizes.push_back(results[idx].workspaceSize);
+    }
     plan->valid = true;
 
-    if (!cache_hit && AutotuneEnabled()) {
+    if (autotuned) {
       SaveCachedAlgo(dev->gpu_hash, key, plan->algo, plan->workspace_size);
     }
     return plan;
@@ -862,7 +920,8 @@ class HipblasLtManager {
     const size_t bytesC = Align256(elemsC * elemC);
     const size_t totalBytes = bytesA + bytesB + bytesC;
 
-    if (totalBytes > kMaxTuneBytes || !dev->EnsureTuneBuffer(totalBytes)) {
+    if (totalBytes > kMaxTuneBytes || !dev->EnsureTuneBuffer(totalBytes) ||
+        !dev->EnsureTuneWorkspace(dev->tune_stream.Get())) {
       return -1;
     }
 
@@ -982,25 +1041,40 @@ hipblasStatus_t HipblasLtGemm(hipblasHandle_t handle, hipblasOperation_t transa,
                     batchCount > 1 ? strideC : 0,
                     batchCount};
 
-  const CachedPlan* plan = mgr.GetOrBuildPlan(dev, key);
+  const CachedPlan* plan = mgr.GetOrBuildPlan(dev, key, stream);
   if (plan == nullptr || !plan->valid) {
     return HIPBLAS_STATUS_NOT_SUPPORTED;
   }
 
-  void* ws = nullptr;
-  size_t ws_size = 0;
-  if (plan->workspace_size > 0) {
-    ws_size = kWorkspaceBytes;
-    if (hipMallocAsync(&ws, ws_size, stream) != hipSuccess) {
-      return HIPBLAS_STATUS_ALLOC_FAILED;
+  // Drain pending errors (sticky capture errors need more than one clear)
+  // before each caller-stream Matmul, and try candidates until one
+  // succeeds. Workspace candidates reuse the persistent tune_ws buffer
+  // with their exact workspaceSize, instead of a per-GEMM
+  // hipMallocAsync(kWorkspaceBytes) that fails during capture.
+  const auto& cand_algos = plan->candidates.empty()
+                              ? std::vector<hipblasLtMatmulAlgo_t>{plan->algo}
+                              : plan->candidates;
+  const auto& cand_ws = plan->candidate_workspace_sizes.empty()
+                            ? std::vector<size_t>{plan->workspace_size}
+                            : plan->candidate_workspace_sizes;
+  hipblasStatus_t last = HIPBLAS_STATUS_INTERNAL_ERROR;
+  ScopedRelaxedCapture relaxed;
+  for (size_t ci = 0; ci < cand_algos.size(); ++ci) {
+    void* ws = nullptr;
+    size_t ws_size = 0;
+    if (ci < cand_ws.size() && cand_ws[ci] > 0) {
+      if (!dev->EnsureTuneWorkspace(stream)) continue;
+      ws = dev->tune_ws.Get();
+      ws_size = cand_ws[ci];
+      if (ws == nullptr) continue;
     }
+    DrainHipState(stream);
+    last = dev->Matmul(plan->desc.Get(), &alpha, A, plan->layA.Get(), B,
+                       plan->layB.Get(), &beta, C, plan->layC.Get(), C,
+                       plan->layC.Get(), &cand_algos[ci], ws, ws_size, stream);
+    if (last == HIPBLAS_STATUS_SUCCESS) return last;
   }
-
-  st = dev->Matmul(plan->desc.Get(), &alpha, A, plan->layA.Get(), B,
-                   plan->layB.Get(), &beta, C, plan->layC.Get(), C,
-                   plan->layC.Get(), &plan->algo, ws, ws_size, stream);
-  if (ws != nullptr) (void)hipFreeAsync(ws, stream);
-  return st;
+  return last;
 }
 
 }  // namespace hip_backend
