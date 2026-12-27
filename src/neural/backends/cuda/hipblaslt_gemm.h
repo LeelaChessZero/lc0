@@ -28,8 +28,27 @@
 namespace lczero {
 namespace hip_backend {
 
+inline void DrainHipState(hipStream_t stream = nullptr) {
+  if (stream != nullptr) {
+    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &status) == hipSuccess &&
+        status == hipStreamCaptureStatusActive) {
+      (void)hipGetLastError();
+      return;
+    }
+  }
+  hipStreamCaptureMode mode = hipStreamCaptureModeGlobal;
+  (void)hipThreadExchangeStreamCaptureMode(&mode);
+  for (int i = 0; i < 10; ++i) {
+    hipError_t e1 = stream != nullptr ? hipStreamSynchronize(stream)
+                                      : hipDeviceSynchronize();
+    hipError_t e2 = hipGetLastError();
+    if (e1 == hipSuccess && e2 == hipSuccess) break;
+  }
+}
+
 // Dispatches GEMM and strided-batched GEMM calls directly through hipBLASLt
-// with per-shape algorithm autotuning and caching.
+// with per-shape heuristic selection and plan caching.
 //
 // On newer AMD architectures (e.g. RDNA 4 / gfx1200), rocBLAS ships only
 // fallback Tensile kernels while tuned WMMA kernels live in hipBLASLt.
