@@ -191,9 +191,7 @@ namespace hip_backend {
 
 #if defined(USE_HIPBLASLT)
 inline float lc0HalfToFloat(const void* ptr) {
-  uint16_t h = 0;
-  std::memcpy(&h, ptr, sizeof(h));
-  return ::lczero::FP16toFP32(h);
+  return ::lczero::FP16toFP32(*reinterpret_cast<const uint16_t*>(ptr));
 }
 #endif
 
@@ -217,25 +215,10 @@ inline hipblasStatus_t lc0HipHgemm(hipblasHandle_t handle,
   }
   // A failed heuristic can leave a pending HIP error that makes
   // hipblasHgemm report INTERNAL_ERROR (e.g. m=32768, n=5, k=768);
-  // drain it (loop: sticky capture errors need more than one clear)
-  // before falling back to plain hipBLAS.
+  // drain it before falling back to plain hipBLAS.
   hipStream_t stream = nullptr;
-  hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
-  bool capturing = false;
-  if (hipblasGetStream(handle, &stream) == HIPBLAS_STATUS_SUCCESS &&
-      hipStreamIsCapturing(stream, &status) == hipSuccess &&
-      status == hipStreamCaptureStatusActive) {
-    capturing = true;
-  }
-  if (capturing) {
-    (void)hipGetLastError();
-  } else {
-    for (int i = 0; i < 10; ++i) {
-      hipError_t e1 = hipDeviceSynchronize();
-      hipError_t e2 = hipGetLastError();
-      if (e1 == hipSuccess && e2 == hipSuccess) break;
-    }
-  }
+  (void)hipblasGetStream(handle, &stream);
+  DrainHipState(stream);
 #endif
   return hipblasHgemm(handle, transa, transb, m, n, k,
                       reinterpret_cast<const hipblasHalf*>(alpha),
