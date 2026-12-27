@@ -420,7 +420,7 @@ void SelfPlayTournament::PlayOneGame(int game_number) {
     game_info.initial_fen = opening.start_fen;
     game_info.moves = game.GetMoves();
     game_info.play_start_ply = game.GetStartPly();
-    if (!enable_resign) {
+    if (!enable_resign && game_result != GameResult::UNDECIDED) {
       game_info.min_false_positive_threshold =
           game.GetWorstEvalForWinnerOrDraw();
     }
