@@ -660,8 +660,7 @@ void ApplySyzygyRescoring(FileData<FrameType>& data, SyzygyTablebase* tablebase)
         // if score is not already right, and the score to apply isn't 0,
         // dtz can let us know its definitely correct.
         if (ResultForData(data.fileContents[i + 1]) != score_to_apply &&
-            (score_to_apply != 0 ||
-             ResultForData(data.fileContents[i + 1]) == 2)) {
+            score_to_apply != 0) {
           // Any repetitions in the history since last 50 ply makes it risky
           // to assume dtz is still correct.
           int steps = history.Last().GetRule50Ply();
