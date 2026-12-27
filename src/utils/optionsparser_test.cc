@@ -197,6 +197,39 @@ TEST(OptionsDict, SerializeRoundTripsScalarsAndSubdict) {
   EXPECT_EQ(parsed.Get<float>("offset"), -1.0f);
   EXPECT_EQ(parsed.GetSubdict("child").Get<int>("device"), 0);
 }
+
+TEST(OptionsDict, CheckAllOptionsReadAcceptsReadOptions) {
+  OptionsDict dict;
+  dict.AddSubdictFromString("legacy(steepness=4.0)");
+  const OptionsDict& legacy = dict.GetSubdict("legacy");
+  EXPECT_FLOAT_EQ(legacy.GetOrDefault<float>("steepness", 7.0f), 4.0f);
+  EXPECT_NO_THROW(dict.CheckAllOptionsRead(""));
+}
+
+TEST(OptionsDict, CheckAllOptionsReadRejectsUnreadOption) {
+  OptionsDict dict;
+  dict.AddSubdictFromString("legacy(steepnes=4.0)");
+  const OptionsDict& legacy = dict.GetSubdict("legacy");
+  legacy.GetOrDefault<float>("steepness", 7.0f);
+  EXPECT_THROW(dict.CheckAllOptionsRead(""), Exception);
+}
+
+TEST(OptionsDict, CheckAllOptionsReadRejectsUnreadSubdict) {
+  // A missing "=" makes "steepness4.0" a subdictionary instead of an option.
+  OptionsDict dict;
+  dict.AddSubdictFromString("legacy(steepness4.0)");
+  const OptionsDict& legacy = dict.GetSubdict("legacy");
+  legacy.GetOrDefault<float>("steepness", 7.0f);
+  EXPECT_THROW(dict.CheckAllOptionsRead(""), Exception);
+}
+
+TEST(OptionsDict, CheckAllOptionsReadAcceptsSubdictsWithoutParentheses) {
+  OptionsDict dict;
+  dict.AddSubdictFromString("one,two");
+  dict.GetSubdict("one");
+  dict.GetSubdict("two");
+  EXPECT_NO_THROW(dict.CheckAllOptionsRead(""));
+}
 }  // namespace lczero
 
 int main(int argc, char** argv) {

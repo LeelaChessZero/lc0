@@ -199,6 +199,7 @@ files += [
   'src/neural/xla/xla_tensor.cc',
   'src/search/classic/params.cc',
   'src/search/classic/search.cc',
+  'src/search/classic/stoppers/adaptive.cc',
   'src/search/classic/stoppers/alphazero.cc',
   'src/search/classic/stoppers/common.cc',
   'src/search/classic/stoppers/factory.cc',
@@ -1082,7 +1083,8 @@ if not get_option('f16c')
   add_project_arguments('-DNO_F16C', language : 'cpp')
 endif
 
-if cc.has_type('_Float16')
+# icx on Windows can emit unresolved __truncdfhf2 calls for _Float16.
+if cc.get_id() != 'intel-llvm-cl' and cc.has_type('_Float16')
   add_project_arguments('-DHAS_FLOAT16', language : 'cpp')
 endif
 
