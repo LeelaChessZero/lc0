@@ -931,6 +931,8 @@ void Search::PopulateCommonIterationStats(IterationStats* stats) {
   stats->batches_since_movestart = total_batches_;
   stats->average_depth = cum_depth_ / (total_playouts_ ? total_playouts_ : 1);
   stats->edge_n.clear();
+  stats->edge_wl.clear();
+  stats->edge_d.clear();
   stats->win_found = false;
   stats->may_resign = true;
   stats->num_losing_edges = 0;
@@ -954,6 +956,8 @@ void Search::PopulateCommonIterationStats(IterationStats* stats) {
       const auto m = m_evaluator.GetMUtility(edge, q);
       const auto q_plus_m = q + m;
       stats->edge_n.push_back(n);
+      stats->edge_wl.push_back(edge.GetWL(fpu));
+      stats->edge_d.push_back(edge.GetD(0.0f));
       if (n > 0 && edge.IsTerminal() && edge.GetWL(0.0f) > 0.0f) {
         stats->win_found = true;
       }

@@ -49,6 +49,8 @@ struct IterationStats {
   int average_depth = 0;
   int mate_depth = std::numeric_limits<int>::max();
   std::vector<uint32_t> edge_n;
+  std::vector<float> edge_wl;
+  std::vector<float> edge_d;
 
   // TODO: remove this in favor of time_usage_hint_=kImmediateMove when
   // smooth time manager is the default.
@@ -75,11 +77,20 @@ class StoppersHints {
   int64_t GetEstimatedRemainingPlayouts() const;
   void UpdateEstimatedNps(float v);
   std::optional<float> GetEstimatedNps() const;
+  void UpdateSmartPruningToleranceMs(int64_t v);
+  std::optional<int64_t> GetSmartPruningToleranceMs() const;
+  void UpdateSmartPruningMinNodes(int64_t v);
+  std::optional<int64_t> GetSmartPruningMinNodes() const;
+  void UpdateSmartPruningFactorOverride(float v);
+  std::optional<float> GetSmartPruningFactorOverride() const;
 
  private:
   int64_t remaining_time_ms_;
   int64_t remaining_playouts_;
   std::optional<float> estimated_nps_;
+  std::optional<int64_t> sp_tolerance_ms_;
+  std::optional<int64_t> sp_min_nodes_;
+  std::optional<float> sp_factor_override_;
 };
 
 // Interface for search stopper.
