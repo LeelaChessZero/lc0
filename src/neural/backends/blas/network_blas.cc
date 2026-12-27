@@ -304,8 +304,8 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
 
   const auto& smolgen = network_->GetSmolgen();
   const bool fuse_smolgen =
-      use_eigen && smolgen.available() && heads == PackedSmolgen::kHeads &&
-      gen_sz_outputs == PackedSmolgen::kHeads * PackedSmolgen::kCoefficients;
+      use_eigen && layer.mha.has_smolgen &&
+      smolgen.CanUse(batch_size, heads, gen_sz_outputs);
   // Smolgen.
   if (layer.mha.has_smolgen) {
     const float* input = &encoder_buffer[0];
@@ -343,9 +343,8 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
     // Global smolgen weights.
     if (fuse_smolgen) {
       // The Q projection reuses encoder_buffer2 before the bias is consumed.
-      const size_t count = batch_size * gen_sz_outputs;
       smolgen_coefficients_.assign(encoder_buffer2.data(),
-                                   encoder_buffer2.data() + count);
+                                  encoder_buffer2.data() + gen_sz_outputs);
     } else {
       FullyConnectedLayer<use_eigen>::Forward1D(
           batch_size * heads, gen_sz_outputs / heads, kSquares * kSquares,
@@ -415,12 +414,7 @@ void BlasComputation<use_eigen>::ForwardEncoderLayer(
   // Apply Softmax.
   float* QK = &encoder_buffer4[0];
   if (fuse_smolgen) {
-    // Both tensors store all heads of a board consecutively.
-    if (batch_size == 1) {
-      smolgen.AddAndSoftmax(smolgen_coefficients_.data(), QK);
-    } else {
-      smolgen.AddBatchAndSoftmax(batch_size, smolgen_coefficients_.data(), QK);
-    }
+    smolgen.AddAndSoftmax(heads, smolgen_coefficients_.data(), QK);
   } else {
     for (size_t h = 0; h < batch_size * heads * kSquares * kSquares;
          h += kSquares) {
@@ -1092,11 +1086,7 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   }
 
   if constexpr (use_eigen) {
-    if (weights_.encoder_head_count == PackedSmolgen::kHeads ||
-        weights_.policy_heads.at(policy_head_).pol_encoder_head_count ==
-            PackedSmolgen::kHeads) {
-      smolgen_.Pack(weights_.smolgen_w);
-    }
+    smolgen_.Pack(weights_.smolgen_w);
   }
 
   if (conv_policy_) {
