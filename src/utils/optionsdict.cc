@@ -46,6 +46,7 @@ const OptionsDict& OptionsDict::GetSubdict(const std::string& name) const {
   const auto iter = subdicts_.find(name);
   if (iter == subdicts_.end())
     throw Exception("Subdictionary not found: " + name);
+  iter->second.was_read_.Set(true);
   return iter->second;
 }
 
@@ -54,6 +55,7 @@ OptionsDict* OptionsDict::GetMutableSubdict(const std::string& name) {
   auto iter = subdicts_.find(name);
   if (iter == subdicts_.end())
     throw Exception("Subdictionary not found: " + name);
+  iter->second.was_read_.Set(true);
   return &iter->second;
 }
 
@@ -397,6 +399,7 @@ void OptionsDict::MergeFrom(const OptionsDict& source) {
 void OptionsDict::CopySubdictsFrom(const OptionsDict& source) {
   if (&source == this) return;
   for (const auto& [name, subdict] : source.subdicts_) {
+    subdict.was_read_.Set(true);
     subdicts_.erase(name);
     auto* child = AddSubdict(name);
     child->CopyScalarsFrom(subdict);
@@ -443,6 +446,7 @@ std::string OptionsDict::Serialize() const {
   }
 
   for (const auto& [k, subdict] : subdicts_) {
+    subdict.was_read_.Set(true);
     append_entry(QuoteString(k) + "(" + subdict.Serialize() + ")");
   }
 
@@ -457,6 +461,9 @@ void OptionsDict::CheckAllOptionsRead(
   TypeDict<float>::EnsureNoUnusedOptions("floating point", s);
   TypeDict<std::string>::EnsureNoUnusedOptions("string", s);
   for (auto const& dict : subdicts_) {
+    if (!dict.second.was_read_.Get()) {
+      throw Exception("Unknown option or subdictionary: " + s + dict.first);
+    }
     dict.second.CheckAllOptionsRead(s + dict.first);
   }
 }
