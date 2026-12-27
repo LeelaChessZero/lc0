@@ -369,10 +369,11 @@ static void BuildAttacksTable(MagicParams* magic_params,
   }
 }
 
+}  // namespace
+
 // Returns the rook attacks bitboard for the given rook board square and the
 // given occupied piece bitboard.
-static inline BitBoard GetRookAttacks(const Square rook_square,
-                                      const BitBoard pieces) {
+BitBoard GetRookAttacks(const Square rook_square, const BitBoard pieces) {
   // Calculate magic index.
   const uint8_t square = rook_square.as_idx();
 
@@ -390,8 +391,7 @@ static inline BitBoard GetRookAttacks(const Square rook_square,
 
 // Returns the bishop attacks bitboard for the given bishop board square and
 // the given occupied piece bitboard.
-static inline BitBoard GetBishopAttacks(const Square bishop_square,
-                                        const BitBoard pieces) {
+BitBoard GetBishopAttacks(const Square bishop_square, const BitBoard pieces) {
   // Calculate magic index.
   const uint8_t square = bishop_square.as_idx();
 
@@ -407,8 +407,6 @@ static inline BitBoard GetBishopAttacks(const Square bishop_square,
   // Return attacks bitboard.
   return bishop_magic_params[square].attacks_table_[index];
 }
-
-}  // namespace
 
 void InitializeMagicBitboards() {
 #if defined(NO_PEXT)
@@ -1045,6 +1043,10 @@ void ChessBoard::SetFromFen(std::string_view fen, int* rule50_ply, int* moves) {
       const char c = fen[pos];
       if (c == ' ') break;
       const bool theirs = bool(std::isupper(c)) == flipped();
+      const Rank rank = theirs ? kRank8 : kRank1;
+      if ((theirs ? their_king_ : our_king_).rank() != rank) {
+        complain("king not on the back rank for castling");
+      }
       bool kingside = false;
       File file;
       if (c == 'K' || c == 'Q' || c == 'k' || c == 'q') {
@@ -1053,6 +1055,11 @@ void ChessBoard::SetFromFen(std::string_view fen, int* rule50_ply, int* moves) {
       } else {
         file = File::Parse(c);
         if (!file.IsValid()) complain("invalid character in castling");
+        const Square sq(file, rank);
+        if (!rooks().get(sq) ||
+            !(theirs ? their_pieces_ : our_pieces_).get(sq)) {
+          complain("missing rook for castling");
+        }
         kingside = file > (theirs ? their_king_.file() : our_king_.file());
       }
       if (kingside && theirs) {
@@ -1076,7 +1083,7 @@ void ChessBoard::SetFromFen(std::string_view fen, int* rule50_ply, int* moves) {
   if (fen[pos] == '-') {
     ++pos;
   } else {
-    if (pos + 2 >= fen.size()) complain("en passant square expected");
+    if (pos + 2 > fen.size()) complain("en passant square expected");
     const File file = File::Parse(fen[pos]);
     const Rank rank = Rank::Parse(fen[pos + 1]);
     if (!file.IsValid() || !rank.IsValid()) complain("bad en passant square");

@@ -34,7 +34,14 @@ namespace lczero {
 namespace metal_backend {
 
 MetalNetworkBuilder::MetalNetworkBuilder(void){}
-MetalNetworkBuilder::~MetalNetworkBuilder(void){}
+
+MetalNetworkBuilder::~MetalNetworkBuilder(void)
+{
+    if (graph_ != nullptr) {
+        // Hands the reference back to ARC, which releases the graph.
+        (void)(__bridge_transfer Lc0NetworkGraph *)graph_;
+    }
+}
 
 std::string MetalNetworkBuilder::init(int gpu_id)
 {
@@ -47,20 +54,20 @@ std::string MetalNetworkBuilder::init(int gpu_id)
         return "";
     }
 
-    // Initialize the metal MPS Graph executor with the selected device.
-    [Lc0NetworkGraph graphWithDevice:devices[gpu_id]
-                               index:[NSNumber numberWithInt:gpu_id]];
-
-    this->gpu_id = gpu_id;
+    // Each network owns its graph: the graph caches compiled executables and
+    // weights that belong to this network only.
+    graph_ = (__bridge_retained void *)[[Lc0NetworkGraph alloc] initWithDevice:devices[gpu_id]];
 
     return std::string([devices[gpu_id].name UTF8String]);
 }
 
 void MetalNetworkBuilder::build(int kInputPlanes, MultiHeadWeights& weights, InputEmbedding embedding,
                                 bool attn_body, bool attn_policy, bool conv_policy, bool wdl, bool moves_left,
-                                Activations& activations, std::string& policy_head, std::string& value_head)
+                                Activations& activations, std::string& policy_head, std::string& value_head,
+                                bool fp16, int max_batch_size)
 {
-    Lc0NetworkGraph * graph = [Lc0NetworkGraph getGraphAt:[NSNumber numberWithInt:this->gpu_id]];
+    Lc0NetworkGraph * graph = (__bridge Lc0NetworkGraph *)graph_;
+    [graph setMaxBatchSize:max_batch_size];
     NSString * defaultActivation = [NSString stringWithUTF8String:activations.default_activation.c_str()];
     NSString * smolgenActivation = [NSString stringWithUTF8String:activations.smolgen_activation.c_str()];
     NSString * ffnActivation = [NSString stringWithUTF8String:activations.ffn_activation.c_str()];
@@ -77,6 +84,12 @@ void MetalNetworkBuilder::build(int kInputPlanes, MultiHeadWeights& weights, Inp
     layer = [graph expandInputTensorWithMask:maskTensor
                                        input:layer
                                        label:@"inputs/expand"];
+
+    // The body runs in FP16 when requested. Precision-sensitive parts (skip
+    // connections with normalization, mish, SE units) and the heads use FP32.
+    layer = [graph castTensor:layer
+                       toType:fp16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32
+                        label:@"inputs/cast"];
 
     const NSUInteger kernelSize = 3;
     const bool isPeDenseEmbedding = embedding == InputEmbedding::INPUT_EMBEDDING_PE_DENSE;
@@ -228,6 +241,9 @@ void MetalNetworkBuilder::build(int kInputPlanes, MultiHeadWeights& weights, Inp
         }
     }
 
+    // Heads run in FP32.
+    layer = [graph castTensor:layer toType:MPSDataTypeFloat32 label:@"body/cast"];
+
     // 3. Policy head.
     MPSGraphTensor * policy;
     if (attn_policy && !attn_body) {
@@ -308,7 +324,7 @@ void MetalNetworkBuilder::build(int kInputPlanes, MultiHeadWeights& weights, Inp
 void MetalNetworkBuilder::forwardEval(float * inputs, uint64_t * masks, int batchSize, std::vector<float *> output_mems)
 {
     @autoreleasepool {
-        Lc0NetworkGraph * graph = [Lc0NetworkGraph getGraphAt:[NSNumber numberWithInt:this->gpu_id]];
+        Lc0NetworkGraph * graph = (__bridge Lc0NetworkGraph *)graph_;
         [graph runInferenceWithBatchSize:batchSize inputs:inputs masks:masks outputs:&output_mems[0]];
     }
 }

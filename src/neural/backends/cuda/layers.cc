@@ -1956,11 +1956,13 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   // shape(k)[-1] = depth
   float factor = 1.0f / sqrt((float)depth);
 
+  DataType* attn_out = buffer2;
 #ifdef USE_CUTLASS
   if (use_fused_mha_) {
-    // TODO: check if we need skip in a different tensor than same tensor as
-    // output!
-    fusedMHA<DataType>(buffer2, mha_q, mha_k, mha_v,
+    // Write attention output to buffer1 so it never aliases the smolgen
+    // bias (skip) held in buffer2.
+    attn_out = buffer1;
+    fusedMHA<DataType>(attn_out, mha_q, mha_k, mha_v,
                        has_smolgen_ ? buffer2 : nullptr, N, encoder_heads_,
                        depth, stream);
   } else
@@ -2034,21 +2036,22 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
         N * encoder_heads_);
   }
 
-  // #final dense layer (mha_dense), buffer2 -> buffer1
+  // #final dense layer (mha_dense), attn_out -> dense_out
+  DataType* dense_out = (attn_out == buffer2) ? buffer1 : buffer2;
   {
     const int num_inputs = d_model;
     const int num_outputs = embedding_op_size_;
     const int batch = N * 64;
     cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
                 num_inputs, 1.0f, (const DataType*)mha_dense_w, num_inputs,
-                buffer2, num_inputs, 0.0f, buffer1, num_outputs);
+                attn_out, num_inputs, 0.0f, dense_out, num_outputs);
   }
 
   // LN1: skip connection and layer normalization (also bias add of prev gemm)
-  // buffer1/in_out_tensor -> scratch
-  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, buffer1, mha_dense_b,
-                      in_out_tensor, ln1_gammas, ln1_betas, default_eps_,
-                      alpha_, ACTIVATION_NONE, stream);
+  // dense_out/in_out_tensor -> scratch
+  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, dense_out,
+                      mha_dense_b, in_out_tensor, ln1_gammas, ln1_betas,
+                      default_eps_, alpha_, ACTIVATION_NONE, stream);
 
   // #FFN dense 1, scratch -> in_out_tensor
   {
@@ -2288,11 +2291,13 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
     embedding_ffn_size_ = weights.ip_emb_ffn.dense2_b.size();
     embedding_ffn_dff_ = weights.ip_emb_ffn.dense1_b.size();
   } else {
-    size_t size = 64 * kNumPosEncodingChannels * sizeof(float);
-    ReportCUDAErrors(cudaMalloc(&pos_encoding_, size));
+    constexpr int kNumElements = 64 * kNumPosEncodingChannels;
     ReportCUDAErrors(
-        cudaMemcpy(scratch, kPosEncoding, size, cudaMemcpyHostToDevice));
-    copyTypeConverted(pos_encoding_, (float*)scratch, size, 0);
+        cudaMalloc(&pos_encoding_, kNumElements * sizeof(DataType)));
+    ReportCUDAErrors(cudaMemcpy(scratch, kPosEncoding,
+                                kNumElements * sizeof(float),
+                                cudaMemcpyHostToDevice));
+    copyTypeConverted(pos_encoding_, (float*)scratch, kNumElements, 0);
   }
 
   if (has_gating_) {

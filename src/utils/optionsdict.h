@@ -39,40 +39,46 @@
 
 namespace lczero {
 
+// Copyable atomic flag for tracking whether an option or subdictionary has
+// been read.
+class ReadFlag {
+ public:
+  ReadFlag() = default;
+  ReadFlag(const ReadFlag& o) : value_{o.Get()} {}
+  ReadFlag& operator=(const ReadFlag& o) {
+    Set(o.Get());
+    return *this;
+  }
+  bool Get() const { return value_.load(std::memory_order::acquire); }
+  void Set(bool v) const { value_.store(v, std::memory_order::release); }
+
+ private:
+  mutable std::atomic<bool> value_ = false;
+};
+
 template <typename T>
 class TypeDict {
  protected:
   struct V {
     const T& Get() const {
-      was_read_since_last_set_.store(true, std::memory_order::release);
+      was_read_since_last_set_.Set(true);
       return value_;
     }
     T& Get() {
-      was_read_since_last_set_.store(true, std::memory_order::release);
+      was_read_since_last_set_.Set(true);
       return value_;
     }
     void Set(const T& v) {
       value_ = v;
-      was_read_since_last_set_.store(false, std::memory_order::release);
+      was_read_since_last_set_.Set(false);
     }
-    bool WasReadSinceLastSet() const {
-      return was_read_since_last_set_.load(std::memory_order::acquire);
-    }
+    bool WasReadSinceLastSet() const { return was_read_since_last_set_.Get(); }
 
     V() = default;
-    V(const V& o) :
-      was_read_since_last_set_{o.was_read_since_last_set_.load(std::memory_order::acquire)},
-      value_{o.value_} {
-    }
-    V& operator=(const V& o) {
-      value_ = o.value_;
-      was_read_since_last_set_.store(o.was_read_since_last_set_.load(std::memory_order::acquire),
-                                     std::memory_order::release);
-      return *this;
-    }
     V(const T& v) : value_{v} {}
+
    private:
-    mutable std::atomic<bool> was_read_since_last_set_ = false;
+    ReadFlag was_read_since_last_set_;
     T value_;
   };
   void EnsureNoUnusedOptions(const std::string& type_name,
@@ -249,6 +255,23 @@ class OptionsDict : TypeDict<bool>,
   // is still in scope, when the parent pointer is used
   void AddSubdictFromString(const std::string& str);
 
+  // Returns a detached copy of local bool, int, float and string values only,
+  // no subdicts, parent or aliases. Buttons are not copied.
+  std::unique_ptr<OptionsDict> CloneScalars() const;
+
+  // Copies local values from source, overwriting existing values.
+  // Subdicts are cloned as entire trees, not recursively merged.
+  void MergeFrom(const OptionsDict& source);
+
+  // Copies source subdicts, overwriting existing subdicts of the same name.
+  void CopySubdictsFrom(const OptionsDict& source);
+
+  // Removes a local value or subdict by name.
+  void Remove(const std::string& key);
+
+  // Serializes local scalar values and subdicts for AddSubdictFromString.
+  std::string Serialize() const;
+
   // Throws an exception for the first option or subdictionary in the dict that
   // has not been read to find syntax errors in options added using
   // AddSubdictFromString.
@@ -257,26 +280,12 @@ class OptionsDict : TypeDict<bool>,
   bool HasSubdict(const std::string& name) const;
 
  private:
+  void CopyScalarsFrom(const OptionsDict& source);
+  void RemoveScalars(const std::string& key);
+
   static std::string GetOptionId(const OptionId& option_id) {
     return std::to_string(reinterpret_cast<intptr_t>(&option_id));
   }
-
-  // Copyable atomic flag, set when the dict is fetched from its parent through
-  // GetSubdict() or GetMutableSubdict().
-  class ReadFlag {
-   public:
-    ReadFlag() = default;
-    ReadFlag(const ReadFlag& o) : value_{o.Get()} {}
-    ReadFlag& operator=(const ReadFlag& o) {
-      Set(o.Get());
-      return *this;
-    }
-    bool Get() const { return value_.load(std::memory_order::acquire); }
-    void Set(bool v) const { value_.store(v, std::memory_order::release); }
-
-   private:
-    mutable std::atomic<bool> value_ = false;
-  };
 
   const OptionsDict* parent_ = nullptr;
   std::map<std::string, OptionsDict> subdicts_;

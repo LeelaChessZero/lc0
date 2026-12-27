@@ -42,6 +42,8 @@ class MetalNetworkBuilder {
  public:
   MetalNetworkBuilder(void);
   ~MetalNetworkBuilder(void);
+  MetalNetworkBuilder(const MetalNetworkBuilder&) = delete;
+  MetalNetworkBuilder& operator=(const MetalNetworkBuilder&) = delete;
 
   std::string init(int gpu_id);
 
@@ -49,13 +51,15 @@ class MetalNetworkBuilder {
              InputEmbedding embedding, bool attn_body, bool attn_policy,
              bool conv_policy, bool wdl, bool moves_left,
              Activations& activations, std::string& policy_head,
-             std::string& value_head);
+             std::string& value_head, bool fp16, int max_batch_size);
 
   void forwardEval(float* values, uint64_t* masks, int batchSize,
                    std::vector<float*> output_mems);
 
  private:
-  int gpu_id;
+  // The Lc0NetworkGraph this network owns, as a retained pointer so this
+  // header stays plain C++.
+  void* graph_ = nullptr;
 };
 
 }  // namespace metal_backend
