@@ -191,9 +191,7 @@ namespace hip_backend {
 
 #if defined(USE_HIPBLASLT)
 inline float lc0HalfToFloat(const void* ptr) {
-  uint16_t h = 0;
-  std::memcpy(&h, ptr, sizeof(h));
-  return ::lczero::FP16toFP32(h);
+  return ::lczero::FP16toFP32(*reinterpret_cast<const uint16_t*>(ptr));
 }
 #endif
 

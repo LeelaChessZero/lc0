@@ -36,29 +36,21 @@ constexpr int kThreadsPerBlock = kWarpsPerBlock * 32;  // 128 threads = 4 Wave32
 constexpr float kTwiceHalfMax = 131008.0f;
 
 template <typename T>
-__device__ __forceinline__ float ToFloat(T v);
-
-template <>
-__device__ __forceinline__ float ToFloat<half>(half v) {
-  return __half2float(v);
-}
-
-template <>
-__device__ __forceinline__ float ToFloat<__nv_bfloat16>(__nv_bfloat16 v) {
-  return __bfloat162float(v);
+__device__ __forceinline__ float ToFloat(T v) {
+  if constexpr (std::is_same_v<T, half>) {
+    return __half2float(v);
+  } else {
+    return __bfloat162float(v);
+  }
 }
 
 template <typename T>
-__device__ __forceinline__ T FromFloat(float v);
-
-template <>
-__device__ __forceinline__ half FromFloat<half>(float v) {
-  return __float2half(v);
-}
-
-template <>
-__device__ __forceinline__ __nv_bfloat16 FromFloat<__nv_bfloat16>(float v) {
-  return __float2bfloat16(v);
+__device__ __forceinline__ T FromFloat(float v) {
+  if constexpr (std::is_same_v<T, half>) {
+    return __float2half(v);
+  } else {
+    return __float2bfloat16(v);
+  }
 }
 
 #if defined(__GFX12__)
@@ -170,9 +162,9 @@ __global__ __launch_bounds__(kThreadsPerBlock) void HipFusedMhaGfx12Kernel(
       static_cast<size_t>(b) * kSeqLen * d_model + static_cast<size_t>(h) * kDepth;
   const int bias_head_off = h * kDepth;
 
-  __shared__ T sK[kSeqLen][kKStride];
-  __shared__ T sV[kDepth][kVStride];
-  __shared__ T sP[kWarpsPerBlock][16][kPStride];
+  __shared__ alignas(16) T sK[kSeqLen][kKStride];
+  __shared__ alignas(16) T sV[kDepth][kVStride];
+  __shared__ alignas(16) T sP[kWarpsPerBlock][16][kPStride];
 
   // 1. Cooperatively load K[64, kDepth] -> sK[64][kKStride] and
   //    V[64, kDepth] -> sV[kDepth][kVStride] (transposed for contiguous k loads),
@@ -338,41 +330,53 @@ __global__ __launch_bounds__(kThreadsPerBlock) void HipFusedMhaGfx12Kernel(
 #endif  // defined(__GFX12__)
 }
 
+template <typename T, int kDepth, bool kHasBias, bool kHasQkvBias>
+void LaunchKernel(T* output, const T* q, const T* k, const T* v,
+                  const T* q_bias, const T* k_bias, const T* v_bias,
+                  const T* bias, int batch_size, int num_heads, float scale,
+                  cudaStream_t stream) {
+  dim3 grid(num_heads, batch_size, 1);
+  HipFusedMhaGfx12Kernel<T, kDepth, kHasBias, kHasQkvBias>
+      <<<grid, kThreadsPerBlock, 0, stream>>>(
+          output, q, k, v, kHasQkvBias ? q_bias : nullptr,
+          kHasQkvBias ? k_bias : nullptr, kHasQkvBias ? v_bias : nullptr,
+          kHasBias ? bias : nullptr, num_heads, scale);
+  ReportCUDAErrors(cudaGetLastError());
+}
+
 template <typename T, int kDepth>
 void LaunchFusedMhaDepth(T* output, const T* q, const T* k, const T* v,
                          const T* q_bias, const T* k_bias, const T* v_bias,
                          const T* bias, int batch_size, int num_heads,
                          float scale, cudaStream_t stream) {
-  dim3 grid(num_heads, batch_size, 1);
   const bool has_qkv_bias =
       (q_bias != nullptr && k_bias != nullptr && v_bias != nullptr);
   if (bias != nullptr) {
     if (has_qkv_bias) {
-      HipFusedMhaGfx12Kernel<T, kDepth, true, true>
-          <<<grid, kThreadsPerBlock, 0, stream>>>(output, q, k, v, q_bias,
-                                                  k_bias, v_bias, bias,
-                                                  num_heads, scale);
+      LaunchKernel<T, kDepth, true, true>(output, q, k, v, q_bias, k_bias,
+                                          v_bias, bias, batch_size, num_heads,
+                                          scale, stream);
     } else {
-      HipFusedMhaGfx12Kernel<T, kDepth, true, false>
-          <<<grid, kThreadsPerBlock, 0, stream>>>(output, q, k, v, nullptr,
-                                                  nullptr, nullptr, bias,
-                                                  num_heads, scale);
+      LaunchKernel<T, kDepth, true, false>(output, q, k, v, q_bias, k_bias,
+                                           v_bias, bias, batch_size, num_heads,
+                                           scale, stream);
     }
+  } else if (has_qkv_bias) {
+    LaunchKernel<T, kDepth, false, true>(output, q, k, v, q_bias, k_bias,
+                                         v_bias, bias, batch_size, num_heads,
+                                         scale, stream);
   } else {
-    if (has_qkv_bias) {
-      HipFusedMhaGfx12Kernel<T, kDepth, false, true>
-          <<<grid, kThreadsPerBlock, 0, stream>>>(output, q, k, v, q_bias,
-                                                  k_bias, v_bias, nullptr,
-                                                  num_heads, scale);
-    } else {
-      HipFusedMhaGfx12Kernel<T, kDepth, false, false>
-          <<<grid, kThreadsPerBlock, 0, stream>>>(output, q, k, v, nullptr,
-                                                  nullptr, nullptr, nullptr,
-                                                  num_heads, scale);
-    }
+    LaunchKernel<T, kDepth, false, false>(output, q, k, v, q_bias, k_bias,
+                                          v_bias, bias, batch_size, num_heads,
+                                          scale, stream);
   }
-  ReportCUDAErrors(cudaGetLastError());
 }
+
+#define LAUNCH_DEPTH(D)                                                       \
+  case D:                                                                    \
+    LaunchFusedMhaDepth<T, D>(output, q, k, v, q_bias, k_bias, v_bias, bias, \
+                              batch_size, num_heads, scale, stream);        \
+    break
 
 template <typename T>
 void DispatchFusedMha(T* output, const T* q, const T* k, const T* v,
@@ -381,42 +385,20 @@ void DispatchFusedMha(T* output, const T* q, const T* k, const T* v,
                       cudaStream_t stream) {
   const float scale = 1.0f / sqrtf(static_cast<float>(depth));
   switch (depth) {
-    case 16:
-      LaunchFusedMhaDepth<T, 16>(output, q, k, v, q_bias, k_bias, v_bias, bias,
-                                 batch_size, num_heads, scale, stream);
-      break;
-    case 32:
-      LaunchFusedMhaDepth<T, 32>(output, q, k, v, q_bias, k_bias, v_bias, bias,
-                                 batch_size, num_heads, scale, stream);
-      break;
-    case 48:
-      LaunchFusedMhaDepth<T, 48>(output, q, k, v, q_bias, k_bias, v_bias, bias,
-                                 batch_size, num_heads, scale, stream);
-      break;
-    case 64:
-      LaunchFusedMhaDepth<T, 64>(output, q, k, v, q_bias, k_bias, v_bias, bias,
-                                 batch_size, num_heads, scale, stream);
-      break;
-    case 80:
-      LaunchFusedMhaDepth<T, 80>(output, q, k, v, q_bias, k_bias, v_bias, bias,
-                                 batch_size, num_heads, scale, stream);
-      break;
-    case 96:
-      LaunchFusedMhaDepth<T, 96>(output, q, k, v, q_bias, k_bias, v_bias, bias,
-                                 batch_size, num_heads, scale, stream);
-      break;
-    case 128:
-      LaunchFusedMhaDepth<T, 128>(output, q, k, v, q_bias, k_bias, v_bias, bias,
-                                  batch_size, num_heads, scale, stream);
-      break;
-    case 160:
-      LaunchFusedMhaDepth<T, 160>(output, q, k, v, q_bias, k_bias, v_bias, bias,
-                                  batch_size, num_heads, scale, stream);
-      break;
+    LAUNCH_DEPTH(16);
+    LAUNCH_DEPTH(32);
+    LAUNCH_DEPTH(48);
+    LAUNCH_DEPTH(64);
+    LAUNCH_DEPTH(80);
+    LAUNCH_DEPTH(96);
+    LAUNCH_DEPTH(128);
+    LAUNCH_DEPTH(160);
     default:
       throw Exception("Unsupported head depth for HIP Fused MHA.");
   }
 }
+
+#undef LAUNCH_DEPTH
 
 }  // namespace
 
@@ -427,20 +409,8 @@ bool hipFusedMHASupported(int depth) {
   // offload arch targets gfx12) so the host-side check does not silently
   // report "unsupported" and disable fused MHA at runtime.
 #if defined(USE_HIP_FUSED_MHA) || defined(__GFX12__)
-  switch (depth) {
-    case 16:
-    case 32:
-    case 48:
-    case 64:
-    case 80:
-    case 96:
-    case 128:
-    case 160:  // Insurance for larger-head nets (e.g. T60-class);
-               // LDS usage ~53.8 KB < 64 KB limit.
-      return true;
-    default:
-      return false;
-  }
+  // Depths are multiples of 16 up to 160 (LDS usage ~53.8 KB < 64 KB).
+  return depth >= 16 && depth <= 160 && depth % 16 == 0;
 #else
   // The kernel bodies compile to silent no-op stubs on non-gfx12 targets,
   // so reporting support there would produce garbage output.
@@ -484,22 +454,10 @@ void hipFusedMHAWithQkvBias(void* output, void* mha_q, void* mha_k, void* mha_v,
   }
 }
 
-template <typename DataType>
-void fusedMHA(void* output, void* mha_q, void* mha_k, void* mha_v, void* skip,
-              int batch_size, int num_heads, int depth, cudaStream_t stream) {
-  hipFusedMHAWithQkvBias<DataType>(output, mha_q, mha_k, mha_v, nullptr,
-                                   nullptr, nullptr, skip, batch_size,
-                                   num_heads, depth, stream);
-}
-
 template void hipFusedMHAWithQkvBias<half>(
     void* output, void* mha_q, void* mha_k, void* mha_v, const void* q_bias,
     const void* k_bias, const void* v_bias, void* skip, int batch_size,
     int num_heads, int depth, cudaStream_t stream);
-
-template void fusedMHA<half>(void* output, void* mha_q, void* mha_k,
-                             void* mha_v, void* skip, int batch_size,
-                             int num_heads, int depth, cudaStream_t stream);
 
 #if LC0_CUDA_BF16_SUPPORTED
 template void hipFusedMHAWithQkvBias<__nv_bfloat16>(
@@ -507,20 +465,12 @@ template void hipFusedMHAWithQkvBias<__nv_bfloat16>(
     const void* k_bias, const void* v_bias, void* skip, int batch_size,
     int num_heads, int depth, cudaStream_t stream);
 
-template void fusedMHA<__nv_bfloat16>(void* output, void* mha_q, void* mha_k,
-                                      void* mha_v, void* skip, int batch_size,
-                                      int num_heads, int depth,
-                                      cudaStream_t stream);
 #endif
 
 template void hipFusedMHAWithQkvBias<float>(
     void* output, void* mha_q, void* mha_k, void* mha_v, const void* q_bias,
     const void* k_bias, const void* v_bias, void* skip, int batch_size,
     int num_heads, int depth, cudaStream_t stream);
-
-template void fusedMHA<float>(void* output, void* mha_q, void* mha_k,
-                              void* mha_v, void* skip, int batch_size,
-                              int num_heads, int depth, cudaStream_t stream);
 
 }  // namespace NS_BACKEND
 }  // namespace lczero
