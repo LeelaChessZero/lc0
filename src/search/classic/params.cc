@@ -530,26 +530,41 @@ const OptionId BaseSearchParams::kGarbageCollectionDelayId{
     "The percentage of expected move time until garbage collection start. "
     "Delay lets search find transpositions to freed search tree branches."};
 const OptionId BaseSearchParams::kPriorDampBetaId{
-    "prior-damp-beta", "PriorDampBeta",
-    "Exponential prior damping strength for confirmed suboptimal edges whose "
-    "Q trails the most-visited sibling by more than PriorDampMargin. "
-    "Set to 0 to disable."};
+    {.long_flag = "prior-damp-beta",
+     .uci_option = "PriorDampBeta",
+     .help_text =
+         "Exponential prior damping strength for confirmed suboptimal edges "
+         "whose Q trails the most-visited sibling by more than "
+         "PriorDampMargin. Set to 0 to disable.",
+     .visibility = OptionId::kProOnly}};
 const OptionId BaseSearchParams::kPriorDampMarginId{
-    "prior-damp-margin", "PriorDampMargin",
-    "Dead-zone Q gap below the most-visited sibling within which child priors "
-    "are left completely untouched."};
+    {.long_flag = "prior-damp-margin",
+     .uci_option = "PriorDampMargin",
+     .help_text =
+         "Dead-zone Q gap below the most-visited sibling within which child "
+         "priors are left completely untouched.",
+     .visibility = OptionId::kProOnly}};
 const OptionId BaseSearchParams::kPriorDampMinVisitsId{
-    "prior-damp-min-visits", "PriorDampMinVisits",
-    "Minimum visit count required on the most-visited sibling (and exceeded "
-    "by a suboptimal child) before prior damping activates."};
+    {.long_flag = "prior-damp-min-visits",
+     .uci_option = "PriorDampMinVisits",
+     .help_text =
+         "Minimum visit count required on the most-visited sibling (and "
+         "exceeded by a suboptimal child) before prior damping activates.",
+     .visibility = OptionId::kProOnly}};
 const OptionId BaseSearchParams::kPriorDampRampKId{
-    "prior-damp-ramp-k", "PriorDampRampK",
-    "Half-saturation visit scale for the bounded maturity ramp "
-    "(n - min_visits) / ((n - min_visits) + ramp_k)."};
+    {.long_flag = "prior-damp-ramp-k",
+     .uci_option = "PriorDampRampK",
+     .help_text =
+         "Half-saturation visit scale for the bounded maturity ramp "
+         "(n - min_visits) / ((n - min_visits) + ramp_k).",
+     .visibility = OptionId::kProOnly}};
 const OptionId BaseSearchParams::kPriorDampFloorId{
-    "prior-damp-floor", "PriorDampFloor",
-    "Minimum multiplier applied to a damped child prior so exploration is "
-    "never hard-zeroed."};
+    {.long_flag = "prior-damp-floor",
+     .uci_option = "PriorDampFloor",
+     .help_text =
+         "Minimum multiplier applied to a damped child prior so exploration "
+         "is never hard-zeroed.",
+     .visibility = OptionId::kProOnly}};
 
 const OptionId SearchParams::kMaxPrefetchBatchId{
     "max-prefetch", "MaxPrefetch",
