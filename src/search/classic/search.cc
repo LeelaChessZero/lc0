@@ -38,6 +38,7 @@
 
 #include "neural/encoder.h"
 #include "search/classic/node.h"
+#include "search/classic/prior_damping.h"
 #include "utils/fastmath.h"
 #include "utils/random.h"
 #include "utils/spinhelper.h"
@@ -1693,14 +1694,25 @@ void SearchWorker::PickNodesToExtendTask(
                                    : even_draw_score;
       m_evaluator.SetParent(node);
       float visited_pol = 0.0f;
+      uint32_t leader_n = 0;
+      float leader_q = -2.0f;
       for (Node* child : node->VisitedNodes()) {
         int index = child->Index();
         visited_pol += node->GetEdgeToNode(child)->GetP();
         float q = child->GetQ(draw_score);
         current_util[index] = q + m_evaluator.GetMUtility(child, q);
+        const uint32_t cn = child->GetN();
+        if (cn > leader_n) {
+          leader_n = cn;
+          leader_q = q;
+        }
       }
       const float fpu =
           GetFpu(params_, node, is_root_node, draw_score, visited_pol);
+      ApplyPriorDamping(
+          params_, node, node->GetN(), leader_n, leader_q, draw_score,
+          [&](Node* child) { return current_pol[child->Index()]; },
+          [&](int idx, float mult) { current_pol[idx] *= mult; });
       for (int i = 0; i < max_needed; i++) {
         if (current_util[i] == std::numeric_limits<float>::lowest()) {
           current_util[i] = fpu + m_evaluator.GetDefaultMUtility();
