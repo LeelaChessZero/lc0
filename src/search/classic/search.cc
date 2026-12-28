@@ -259,6 +259,14 @@ inline double WDLRescale(float& v, float& d, float wdl_rescale_ratio,
 }
 }  // namespace
 
+bool Search::ApplyObjective(const Node* node, float sign, float* wl,
+                            float* d) const {
+  if (node->IsTerminal()) return false;
+  if (node == root_node_) return root_objective_.Apply(sign, wl, d);
+  return node->GetParent() == root_node_ &&
+         edge_objective_[node->Index()].Apply(sign, wl, d);
+}
+
 void Search::SendUciInfo() REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
   const auto max_pv = params_.GetMultiPv();
   const auto edges = GetBestChildrenNoTemperature(root_node_, max_pv, 0);
@@ -298,6 +306,10 @@ void Search::SendUciInfo() REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
     auto& uci_info = uci_infos.back();
     auto wl = edge.GetWL(default_wl);
     auto d = edge.GetD(default_d);
+    // An unvisited edge reports the eval of the root.
+    const bool objective = edge.GetN() > 0
+                               ? ApplyObjective(edge.node(), 1.0f, &wl, &d)
+                               : ApplyObjective(root_node_, -1.0f, &wl, &d);
     float mu_uci = 0.0f;
     if (score_type == "WDL_mu" || (params_.GetWDLRescaleDiff() != 0.0f &&
                                    contempt_mode_ != ContemptMode::NONE)) {
@@ -307,7 +319,7 @@ void Search::SendUciInfo() REQUIRES(nodes_mutex_) REQUIRES(counters_mutex_) {
                       : -1.0f;
       mu_uci = WDLRescale(
           wl, d, params_.GetWDLRescaleRatio(),
-          contempt_mode_ == ContemptMode::NONE
+          contempt_mode_ == ContemptMode::NONE || objective
               ? 0
               : params_.GetWDLRescaleDiff() * params_.GetWDLEvalObjectivity(),
           sign, true, params_.GetWDLMaxS());
@@ -489,18 +501,20 @@ std::vector<std::string> Search::GetVerboseStats(const Node* node) const {
     print(oss, "(+", f, ") ", 2);
     print(oss, "(P: ", p * 100, "%) ", 5, p >= 0.99995f ? 1 : 2);
   };
-  auto print_stats = [&](auto* oss, const auto* n) {
+  auto print_stats = [&](auto* oss,
+                         const auto* n) REQUIRES_SHARED(nodes_mutex_) {
     const auto sign = n == node ? -1 : 1;
     if (n) {
       auto wl = sign * n->GetWL();
       auto d = n->GetD();
+      const bool objective = ApplyObjective(n, sign, &wl, &d);
       auto is_perspective = ((contempt_mode_ == ContemptMode::BLACK) ==
                              played_history_.IsBlackToMove())
                                 ? 1.0f
                                 : -1.0f;
       WDLRescale(
           wl, d, params_.GetWDLRescaleRatio(),
-          contempt_mode_ == ContemptMode::NONE
+          contempt_mode_ == ContemptMode::NONE || objective
               ? 0
               : params_.GetWDLRescaleDiff() * params_.GetWDLEvalObjectivity(),
           is_perspective, true, params_.GetWDLMaxS());
@@ -574,7 +588,8 @@ std::vector<std::string> Search::GetVerboseStats(const Node* node) const {
   return infos;
 }
 
-void Search::SendMovesStats() const REQUIRES(counters_mutex_) {
+void Search::SendMovesStats() const REQUIRES_SHARED(nodes_mutex_)
+    REQUIRES(counters_mutex_) {
   auto move_stats = GetVerboseStats(root_node_);
 
   if (params_.GetVerboseStats()) {
@@ -2181,12 +2196,26 @@ void SearchWorker::FetchSingleNodeResult(NodeToProcess* node_to_process) {
     bool root_stm = (search_->contempt_mode_ == ContemptMode::BLACK) ==
                     search_->played_history_.Last().IsBlackToMove();
     auto sign = (root_stm ^ (node_to_process->depth & 1)) ? 1.0f : -1.0f;
+    float obj_v = node_to_process->eval->q;
+    float obj_d = node_to_process->eval->d;
     WDLRescale(node_to_process->eval->q, node_to_process->eval->d,
                params_.GetWDLRescaleRatio(),
                search_->contempt_mode_ == ContemptMode::NONE
                    ? 0
                    : params_.GetWDLRescaleDiff(),
                sign, false, params_.GetWDLMaxS());
+    if (params_.GetWDLRescaleDiff() != 0.0f &&
+        search_->contempt_mode_ != ContemptMode::NONE) {
+      // The identity would still cap s, so skip it as without contempt.
+      if (params_.GetWDLObjRescaleRatio() != 1.0f ||
+          params_.GetWDLObjRescaleDiff() != 0.0f) {
+        WDLRescale(obj_v, obj_d, params_.GetWDLObjRescaleRatio(),
+                   params_.GetWDLObjRescaleDiff(), sign, false,
+                   params_.GetWDLMaxS());
+      }
+      node_to_process->obj_dv = obj_v - node_to_process->eval->q;
+      node_to_process->obj_dd = obj_d - node_to_process->eval->d;
+    }
   }
   for (size_t p_idx = 0; auto& edge : node->Edges()) {
     edge.edge()->SetP(node_to_process->eval->p[p_idx++]);
@@ -2234,6 +2263,9 @@ void SearchWorker::DoBackupUpdateSingleNode(
   float v = node_to_process.eval->q;
   float d = node_to_process.eval->d;
   float m = node_to_process.eval->m;
+  // Reported minus searched leaf value, in the same perspective as v.
+  float obj_dv = node_to_process.obj_dv;
+  float obj_dd = node_to_process.obj_dd;
   int n_to_fix = 0;
   float v_delta = 0.0f;
   float d_delta = 0.0f;
@@ -2249,8 +2281,15 @@ void SearchWorker::DoBackupUpdateSingleNode(
       v = n->GetWL();
       d = n->GetD();
       m = n->GetM();
+      obj_dv = obj_dd = 0.0f;
     }
     n->FinalizeScoreUpdate(v, d, m, node_to_process.multivisit);
+    if (n == search_->root_node_) {
+      search_->root_objective_.Add(obj_dv, obj_dd, node_to_process.multivisit);
+    } else if (p == search_->root_node_) {
+      search_->edge_objective_[n->Index()].Add(obj_dv, obj_dd,
+                                               node_to_process.multivisit);
+    }
     if (n_to_fix > 0 && !n->IsTerminal()) {
       n->AdjustForTerminal(v_delta, d_delta, m_delta, n_to_fix);
     }
@@ -2276,6 +2315,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
 
     // Q will be flipped for opponent.
     v = -v;
+    obj_dv = -obj_dv;
     v_delta = -v_delta;
     m++;
 

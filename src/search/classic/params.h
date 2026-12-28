@@ -124,6 +124,8 @@ class BaseSearchParams {
   }
   float GetWDLRescaleRatio() const { return kWDLRescaleParams.ratio; }
   float GetWDLRescaleDiff() const { return kWDLRescaleParams.diff; }
+  float GetWDLObjRescaleRatio() const { return kWDLObjRescaleParams.ratio; }
+  float GetWDLObjRescaleDiff() const { return kWDLObjRescaleParams.diff; }
   float GetWDLMaxS() const { return kWDLMaxS; }
   float GetWDLEvalObjectivity() const { return kWDLEvalObjectivity; }
   float GetMaxOutOfOrderEvalsFactor() const {
@@ -286,6 +288,7 @@ class BaseSearchParams {
   const WDLRescaleParams kWDLRescaleParams;
   const float kWDLMaxS;
   const float kWDLEvalObjectivity;
+  const WDLRescaleParams kWDLObjRescaleParams;
   const float kMaxOutOfOrderEvalsFactor;
   const float kNpsLimit;
   const int kTaskWorkersPerSearchWorker;

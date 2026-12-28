@@ -38,6 +38,7 @@
 #include "chess/uciloop.h"
 #include "neural/backend.h"
 #include "search/classic/node.h"
+#include "search/classic/objective_eval.h"
 #include "search/classic/params.h"
 #include "search/classic/stoppers/timemgr.h"
 #include "syzygy/syzygy.h"
@@ -114,7 +115,8 @@ class Search {
   // Sets stop to true and notifies watchdog thread.
   void FireStopInternal();
 
-  void SendMovesStats() const;
+  void SendMovesStats() const REQUIRES_SHARED(nodes_mutex_)
+      REQUIRES(counters_mutex_);
   // Function which runs in a separate thread and watches for time and
   // uci `stop` command;
   void WatchdogThread();
@@ -126,7 +128,14 @@ class Search {
 
   // Returns verbose information about given node, as vector of strings.
   // Node can only be root or ponder (depth 1).
-  std::vector<std::string> GetVerboseStats(const Node* node) const;
+  std::vector<std::string> GetVerboseStats(const Node* node) const
+      REQUIRES_SHARED(nodes_mutex_);
+
+  // Shifts @wl and @d of the root or a root child to the reported eval. Returns
+  // false if there is nothing to report from. @sign is -1 to report from the
+  // perspective opposite to the node's.
+  bool ApplyObjective(const Node* node, float sign, float* wl, float* d) const
+      REQUIRES_SHARED(nodes_mutex_);
 
   // Returns the draw score at the root of the search. At odd depth pass true to
   // the value of @is_odd_depth to change the sign of the draw score.
@@ -197,6 +206,10 @@ class Search {
 
   std::vector<std::pair<Node*, int>> shared_collisions_
       GUARDED_BY(nodes_mutex_);
+
+  // Visits of this search to the root and, by edge index, to its children.
+  ObjectiveSums root_objective_ GUARDED_BY(nodes_mutex_);
+  std::array<ObjectiveSums, 256> edge_objective_ GUARDED_BY(nodes_mutex_);
 
   std::unique_ptr<UciResponder> uci_responder_;
   ContemptMode contempt_mode_;
@@ -327,6 +340,9 @@ class SearchWorker {
 
     // Details that are filled in as we go.
     bool ooo_completed = false;
+    // Reported minus searched leaf value, in the same perspective as eval.
+    float obj_dv = 0.0f;
+    float obj_dd = 0.0f;
 
     static NodeToProcess Collision(Node* node, uint16_t depth,
                                    int collision_count, int max_count) {

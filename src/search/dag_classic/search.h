@@ -39,6 +39,7 @@
 #include "chess/callbacks.h"
 #include "chess/uciloop.h"
 #include "neural/backend.h"
+#include "search/classic/objective_eval.h"
 #include "search/classic/stoppers/timemgr.h"
 #include "search/dag_classic/node.h"
 #include "search/dag_classic/params.h"
@@ -124,7 +125,8 @@ class Search {
   // Sets stop to true and notifies watchdog thread.
   void FireStopInternal();
 
-  void SendMovesStats() const;
+  void SendMovesStats() const REQUIRES_SHARED(nodes_mutex_)
+      REQUIRES(counters_mutex_);
   // Function which runs in a separate thread and watches for time and
   // uci `stop` command;
   void WatchdogThread();
@@ -138,7 +140,14 @@ class Search {
   // Node can only be root or ponder (depth 1) and move_to_node is only given
   // for the ponder node.
   std::vector<std::string> GetVerboseStats(
-      const Node* node, std::optional<Move> move_to_node) const;
+      const Node* node, std::optional<Move> move_to_node) const
+      REQUIRES_SHARED(nodes_mutex_);
+
+  // Shifts @wl and @d of the root or a root child to the reported eval. Returns
+  // false if there is nothing to report from. @sign is -1 to report from the
+  // perspective opposite to the node's.
+  bool ApplyObjective(const Node* node, bool is_root_child, float sign,
+                      float* wl, float* d) const REQUIRES_SHARED(nodes_mutex_);
 
   // Returns the draw score at the root of the search. At odd depth pass true to
   // the value of @is_odd_depth to change the sign of the draw score.
@@ -205,6 +214,11 @@ class Search {
   std::atomic<int> pending_searchers_{0};
   std::atomic<int> backend_waiting_counter_{0};
   std::atomic<int> thread_count_{0};
+
+  // Visits of this search to the root and, by edge index, to its children.
+  classic::ObjectiveSums root_objective_ GUARDED_BY(nodes_mutex_);
+  std::array<classic::ObjectiveSums, 256> edge_objective_
+      GUARDED_BY(nodes_mutex_);
 
   std::unique_ptr<UciResponder> uci_responder_;
   ContemptMode contempt_mode_;
@@ -339,6 +353,9 @@ class SearchWorker {
     std::shared_ptr<LowNode> tt_low_node;
     PositionHistory history;
     bool ooo_completed = false;
+    // Reported minus searched leaf value, in the same perspective as eval.
+    float obj_dv = 0.0f;
+    float obj_dd = 0.0f;
 
     // Repetition draws.
     int repetitions = 0;
