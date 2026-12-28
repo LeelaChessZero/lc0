@@ -162,19 +162,22 @@ On Windows with an Intel GPU, the first evaluation after the GPU has idled follo
 
 ### HIP (ROCm)
 
-The `hip`, `hip-fp16` and `hip-auto` backends run lc0's own CUDA NN-backend kernels (the cuBLAS + custom-kernel path) on AMD GPUs by compiling them with `hipcc`, so AMD users get a first-class ROCm path without the SYCL/DPC++ toolchain. This is distinct from the SYCL backend above (a different toolchain) and from `onnx-rocm` (which runs the network inside onnxruntime rather than lc0's own kernels). cuDNN/MIOpen and the optional CUTLASS fused-MHA are not used; the cuBLAS attention fallback runs in their place.
+The `hip`, `hip-fp16`, `hip-bf16` and `hip-auto` backends run lc0's own CUDA NN-backend kernels (the cuBLAS + custom-kernel path) on AMD GPUs by compiling them with `hipcc`, so AMD users get a first-class ROCm path without the SYCL/DPC++ toolchain. This is distinct from the SYCL backend above (a different toolchain) and from `onnx-rocm` (which runs the network inside onnxruntime rather than lc0's own kernels). cuDNN/MIOpen and the optional CUTLASS fused-MHA are not used; the cuBLAS attention fallback runs in their place.
 
-You will need a [ROCm](https://rocm.docs.amd.com/) installation providing `hipcc` and hipBLAS. Enable the backend with `-Dhip=true`. The target GPU architecture is taken from `-Damd_gfx` (e.g. `-Damd_gfx=gfx90a`); if it is omitted, the first architecture reported by `rocm_agent_enumerator` is used, which needs meson 1.2.0 or newer. There is no default architecture: when nothing can be detected the build stops and asks for an explicit `-Damd_gfx`, rather than guessing an architecture the machine may not have. Use `hip_libdirs` and `hip_include` if the ROCm libraries and headers are not in the default search path. lc0's HIP build links the kernels objects (built by `hipcc`) into a non-LTO host build, so pass `-Db_lto=false`.
+You will need a [ROCm](https://rocm.docs.amd.com/) installation providing `hipcc` and hipBLAS. Enable the backend with `-Dhip=true`. The target GPU architecture is taken from `-Damd_gfx` (e.g. `-Damd_gfx=gfx90a` or `-Damd_gfx=gfx1103`); if it is omitted, the first architecture reported by `rocm_agent_enumerator` (provided by `rocminfo`) is used, which needs meson 1.2.0 or newer. There is no default architecture: when nothing can be detected the build stops and asks for an explicit `-Damd_gfx`, rather than guessing an architecture the machine may not have. `/opt/rocm` and the compiler's standard system paths (such as `/usr/lib64` and `/usr/include` for distro-packaged ROCm on Fedora) are searched automatically; pass `-Dhip_libdirs` and `-Dhip_include` if ROCm is installed in a non-standard prefix (e.g. `/opt/rocm-7.1.0`). lc0's HIP build links the kernel objects (built by `hipcc`) into a non-LTO host build, so pass `-Db_lto=false`.
 
 A typical session on Linux:
 ```shell
-meson setup build-hip -Dhip=true -Damd_gfx=gfx90a \
+meson setup build-hip --buildtype=release -Dhip=true \
   -Dplain_cuda=false -Dcudnn=false -Dcutlass=false -Dnvcc=false \
-  -Dgtest=true -Dblas=true -Db_lto=false \
-  -Dhip_libdirs=/opt/rocm/lib -Dhip_include=/opt/rocm/include
+  -Dgtest=true -Dblas=true -Db_lto=false
 ninja -C build-hip
 ```
-Then select the backend at runtime with `--backend=hip` (or `hip-fp16` for the half-precision path). The HIP backends have been validated on Linux with ROCm on gfx90a (CDNA2) and gfx1100 (RDNA3).
+Add `-Damd_gfx=gfx1103` (or your GPU's `gfx` target, e.g. `gfx90a`) to target a specific GPU instead of autodetecting, and `-Dhip_libdirs=/opt/rocm-7.1.0/lib -Dhip_include=/opt/rocm-7.1.0/include` if ROCm is installed in a custom prefix.
+
+*Note:* On some ROCm releases (such as ROCm 7.1), `<hip/hip_bf16.h>` (`amd_hip_bf16.h`) uses Clang-specific extensions and builtins (`ext_vector_type`, `__builtin_elementwise_*`), causing host compilation with GCC to fail. If you hit this, pass `CXX=clang++` when configuring with Meson.
+
+Then select the backend at runtime with `--backend=hip-auto` (which selects `hip-fp16`), or explicitly pass `hip`, `hip-fp16`, or `hip-bf16` (opt-in for transformer networks on BF16-capable AMD GPUs). The HIP backends have been validated on Linux with ROCm on gfx90a (CDNA2), gfx1100 (RDNA3) and gfx1103 (RDNA3 APU).
 
 ### BLAS
 
