@@ -410,6 +410,17 @@ class CudaNetwork : public Network {
           "GPU with tensor cores and compute capability 7.5 or higher, and "
           "multi_stream=false.");
     }
+    // The kernels of an INT8 graph run side by side. With such graphs, drivers
+    // older than 620 (CUDA 13.5) can crash when another process uses the GPU.
+    if (int8 && !options.Exists<bool>("graph_capture")) {
+      int version;
+      ReportCUDAErrors(cudaDriverGetVersion(&version));
+      if (version < 13050) {
+        enable_graph_capture_ = false;
+        CERR << "WARNING: graph capture disabled, this driver can crash with "
+                "INT8. Update it to 620 or newer.";
+      }
+    }
 
     if (!multi_stream_) {
       ReportCUDAErrors(
