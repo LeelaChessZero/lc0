@@ -439,7 +439,7 @@ if get_option('build_backends')
       opencl_dep = [ opencl_framework ]
       has_opencl = true
 
-  elif opencl_lib.found() and cc.has_header('CL/opencl.h', args: '-I' + get_option('opencl_include'))
+  elif opencl_lib.found() and cc.has_header('CL/cl.h', args: '-I' + get_option('opencl_include'))
       opencl_dep = [ opencl_lib ]
       has_opencl = true
 
@@ -449,9 +449,8 @@ if get_option('build_backends')
 
     opencl_files = [
       'src/neural/backends/opencl/network_opencl.cc',
-      'src/neural/backends/opencl/OpenCL.cc',
-      'src/neural/backends/opencl/OpenCLTuner.cc',
-      'src/neural/backends/opencl/OpenCLBuffers.cc',
+      'src/neural/backends/opencl/opencl_graph.cc',
+      'src/neural/backends/opencl/opencl_runtime.cc',
     ]
 
     shared_files = [
