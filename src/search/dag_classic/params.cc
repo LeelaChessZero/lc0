@@ -40,25 +40,30 @@ const OptionId SearchParams::kUncertaintyWeightingMidPointId{
     {.long_flag = "uncertainty-weighting-mid-point",
      .uci_option = "UncertaintyWeightingMidPoint",
      .help_text = "The mid point of logistic function. It gets subtracted from "
-                  "network uncertainty."}};
+                  "network uncertainty.",
+     .visibility = OptionId::kProOnly}};
 const OptionId SearchParams::kUncertaintyWeightingMinusExponentId{
     {.long_flag = "uncertainty-weighting-minus-exponent",
      .uci_option = "UncertaintyWeightingMinusExponent",
      .help_text = "Minus exponent in the logistic function. Multiplies mid "
-                  "point corrected uncertainty for exponent."}};
+                  "point corrected uncertainty for exponent.",
+     .visibility = OptionId::kProOnly}};
 const OptionId SearchParams::kUncertaintyWeightingScaleId{
     {.long_flag = "uncertainty-weighting-scale",
      .uci_option = "UncertaintyWeightingScale",
-     .help_text = "Numerator in the logistic function."}};
+     .help_text = "Numerator in the logistic function.",
+     .visibility = OptionId::kProOnly}};
 const OptionId SearchParams::kUncertaintyWeightingBaseId{
     {.long_flag = "uncertainty-weighting-base",
      .uci_option = "UncertaintyWeightingBase",
-     .help_text = "Base is added to logistic function output."}};
+     .help_text = "Base is added to logistic function output.",
+     .visibility = OptionId::kProOnly}};
 const OptionId SearchParams::kUncertaintyWeightingCapId{
     {.long_flag = "uncertainty-weighting-cap",
      .uci_option = "UncertaintyWeightingCap",
      .help_text = "Maximum value of uncertainty weighting. It is used for "
-                  "non-network evaluations like tablebase."}};
+                  "non-network evaluations like tablebase.",
+     .visibility = OptionId::kProOnly}};
 
 void SearchParams::Populate(OptionsParser* options) {
   BaseSearchParams::Populate(options);
