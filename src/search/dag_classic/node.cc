@@ -383,7 +383,8 @@ void Node::FinalizeScoreUpdate(float v, float d, float m, float multiweight) {
   assert(WLDMInvariantsHold());
 
   // Decrement virtual loss.
-  auto old = n_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+  [[maybe_unused]] auto old =
+      n_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
   assert(old > 0);
 }
 

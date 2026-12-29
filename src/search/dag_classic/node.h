@@ -582,7 +582,6 @@ class LowNode {
   // Updates:
   // * Q (weighted average of all V in a subtree)
   // * W (+=multiweight)
-  // * N-in-flight (-=1)
   void FinalizeScoreUpdate(float v, float d, float m, float multiweight);
   // Like FinalizeScoreUpdate, but it updates n existing visits by delta amount.
   void AdjustForTerminal(float v, float d, float m, float multiweight);
