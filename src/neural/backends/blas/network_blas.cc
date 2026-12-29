@@ -500,14 +500,20 @@ void BlasComputation<use_eigen>::ComputeBlocking() {
       static_cast<size_t>(kInputPlanes + (attn_body_ ? enc_channels : 0));
   const auto input_embed_dff = weights_.ip_emb_ffn.dense1_b.size();
 
-  const auto max_channels =
-      std::max(std::max(output_channels, input_channels), input_embed_dff);
+  // Filters of the residual tower, which differs from output_channels when
+  // the tower is followed by an attention body.
+  const auto tower_channels = weights_.input.biases.size();
+
+  const auto max_channels = std::max(
+      std::max(std::max(output_channels, tower_channels), input_channels),
+      input_embed_dff);
 
   // The policy head may increase convolution max output size.
-  const auto max_output_channels =
+  const auto max_output_channels = std::max(
       (conv_policy_ && policy_head.policy.biases.size() > output_channels)
           ? policy_head.policy.biases.size()
-          : output_channels;
+          : output_channels,
+      tower_channels);
 
   // Determine the largest batch for allocations.
   const auto total_batches = planes_.size();
@@ -563,11 +569,11 @@ void BlasComputation<use_eigen>::ComputeBlocking() {
 
     if (num_res_blocks > 0) {
       // Input convolution
-      convolve3.Forward(batch_size, kInputPlanes, output_channels,
+      convolve3.Forward(batch_size, kInputPlanes, tower_channels,
                         buffer1.data(), weights_.input.weights.data(),
                         buffer2.data());
 
-      BiasActivate(batch_size, output_channels, buffer2.data(),
+      BiasActivate(batch_size, tower_channels, buffer2.data(),
                    weights_.input.biases.data(), default_activation_);
 
       // Residual tower
@@ -576,24 +582,24 @@ void BlasComputation<use_eigen>::ComputeBlocking() {
         const auto& conv2 = residual.conv2;
         const auto& se = residual.se;
 
-        convolve3.Forward(batch_size, output_channels, output_channels,
+        convolve3.Forward(batch_size, tower_channels, tower_channels,
                           buffer2.data(), conv1.weights.data(), buffer1.data());
 
-        BiasActivate(batch_size, output_channels, buffer1.data(),
+        BiasActivate(batch_size, tower_channels, buffer1.data(),
                      conv1.biases.data(), default_activation_);
 
-        convolve3.Forward(batch_size, output_channels, output_channels,
+        convolve3.Forward(batch_size, tower_channels, tower_channels,
                           buffer1.data(), conv2.weights.data(), buffer3.data());
 
         if (residual.has_se) {
           // No relu if followed by SE-unit and residual/bias is added later
           auto se_fc_outputs = se.b1.size();
           ApplySEUnit<use_eigen>(
-              batch_size, output_channels, se_fc_outputs, buffer3.data(),
+              batch_size, tower_channels, se_fc_outputs, buffer3.data(),
               conv2.biases.data(), buffer2.data(), se.w1.data(), se.b1.data(),
               se.w2.data(), se.b2.data(), buffer2.data(), default_activation_);
         } else {
-          BiasResidual(batch_size, output_channels, buffer2.data(),
+          BiasResidual(batch_size, tower_channels, buffer2.data(),
                        conv2.biases.data(), buffer3.data(),
                        default_activation_);
         }
@@ -606,7 +612,17 @@ void BlasComputation<use_eigen>::ComputeBlocking() {
       const auto input_size =
           num_res_blocks == 0 ? input_channels : weights_.input.biases.size();
 
-      if (num_res_blocks == 0) {
+      if (num_res_blocks > 0) {
+        // The residual tower output is NCHW, the encoders need NHWC.
+        for (auto batch = size_t{0}; batch < batch_size; batch++) {
+          for (auto i = 0; i < kSquares; i++) {
+            for (size_t j = 0; j < input_size; j++) {
+              buffer3[batch * kSquares * input_size + i * input_size + j] =
+                  buffer2[batch * kSquares * input_size + j * kSquares + i];
+            }
+          }
+        }
+      } else {
         // No residual means pure transformer, so process input position
         // encoding.
         if (is_pe_dense_embedding_) {
