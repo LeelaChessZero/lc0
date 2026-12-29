@@ -657,6 +657,11 @@ class OpenCLNetwork : public Network {
       }
       return text.str();
     };
+    // Nothing to choose for conv_tail in a network that has no residual
+    // tower: both of its variants would be timed without ever running.
+    const bool has_conv_tail = std::any_of(
+        graph_->ops().begin(), graph_->ops().end(),
+        [](const Op& op) { return op.type == Op::Type::kConvTail; });
     bool selected = false;
     for (int step = 0; step < OpenCLRuntime::kGemmBatchSteps; step++) {
       // The batch sizes of the step: both ends are timed.
@@ -734,7 +739,7 @@ class OpenCLNetwork : public Network {
         runtime_->SetBatchConfig(step, candidates[best]);
         selected = true;
       }
-      if (!runtime_->select_tail_scalar() || large) continue;
+      if (!runtime_->select_tail_scalar() || large || !has_conv_tail) continue;
       // conv_tail with a channel per work item, see scalar_program().
       Executor executor(*graph_, max_batch_size_);
       const auto times = measure(
