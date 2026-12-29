@@ -483,12 +483,12 @@ class Lc0exCudaBackend final : public Backend {
     absl::c_sort(programs_, [](const ProgramSpec& lhs, const ProgramSpec& rhs) {
       return lhs.batch_size < rhs.batch_size;
     });
-    const bool any_error = absl::c_any_of(
-        programs_,
-        [](const ProgramSpec& p) { return p.output_error != nullptr; });
-    const bool all_error = absl::c_all_of(
-        programs_,
-        [](const ProgramSpec& p) { return p.output_error != nullptr; });
+    const bool any_error = absl::c_any_of(programs_, [](const ProgramSpec& p) {
+      return p.output_error != nullptr;
+    });
+    const bool all_error = absl::c_all_of(programs_, [](const ProgramSpec& p) {
+      return p.output_error != nullptr;
+    });
     if (any_error != all_error) {
       throw Exception(
           "Inconsistent error output buffers across lc0ex programs.");

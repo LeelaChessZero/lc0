@@ -2532,10 +2532,10 @@ ValueHead<DataType>::ValueHead(BaseLayer<DataType>* ip,
   allocAndUpload<DataType>(&ip1_val_w_, weights.ip1_val_w, scratch);
   allocAndUpload<DataType>(&ip1_val_b_, weights.ip1_val_b, scratch);
 
-  allocAndUpload<DataType>(&ip2_val_w_, weights.ip2_val_w, scratch);
-  allocAndUpload<DataType>(&ip2_val_b_, weights.ip2_val_b, scratch);
-
-  if (wdl_err_) {
+  if (!wdl_err_) {
+    allocAndUpload<DataType>(&ip2_val_w_, weights.ip2_val_w, scratch);
+    allocAndUpload<DataType>(&ip2_val_b_, weights.ip2_val_b, scratch);
+  } else {
     allocAndUpload<DataType>(&ip_val_err_w_, weights.ip_val_err_w, scratch);
     allocAndUpload<DataType>(&ip_val_err_b_, weights.ip_val_err_b, scratch);
   }
@@ -2549,9 +2549,10 @@ ValueHead<DataType>::~ValueHead() {
   }
   ReportCUDAErrors(cudaFree(ip1_val_w_));
   ReportCUDAErrors(cudaFree(ip1_val_b_));
-  ReportCUDAErrors(cudaFree(ip2_val_w_));
-  ReportCUDAErrors(cudaFree(ip2_val_b_));
-  if (wdl_err_) {
+  if (!wdl_err_) {
+    ReportCUDAErrors(cudaFree(ip2_val_w_));
+    ReportCUDAErrors(cudaFree(ip2_val_b_));
+  } else {
     ReportCUDAErrors(cudaFree(ip_val_err_w_));
     ReportCUDAErrors(cudaFree(ip_val_err_b_));
   }
