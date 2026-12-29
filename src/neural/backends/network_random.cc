@@ -96,9 +96,11 @@ class RandomNetworkComputation : public NetworkComputation {
 
   float GetEVal(int sample) const override {
     if (uniform_mode_) return 0.0f;
-    // Error head outputs sigmoid values in [0.0, 1.0].
-    float e = (HashCat({inputs_[sample], 5678}) % 10000) / 10000.0f;
-    return e;
+    // Error head outputs squared error in [0.0, 1.0], heavily concentrated
+    // near zero; u^4 spans [0.0, 1.0) with median sqrt(e) = 0.25.
+    float u = (HashCat({inputs_[sample], 5678}) % 10000) / 10000.0f;
+    float u2 = u * u;
+    return u2 * u2;
   }
 
  private:
