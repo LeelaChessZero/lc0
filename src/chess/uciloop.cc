@@ -284,7 +284,9 @@ void StringUciResponder::SendId() {
 
 void StringUciResponder::OutputBestMove(BestMoveInfo* info) {
   const bool c960 = IsChess960();
-  std::string res = "bestmove " + info->bestmove.ToString(c960);
+  // A null move means that there are no legal moves.
+  std::string res = "bestmove ";
+  res += info->bestmove.is_null() ? "(none)" : info->bestmove.ToString(c960);
   if (!info->ponder.is_null()) res += " ponder " + info->ponder.ToString(c960);
   if (info->player != -1) res += " player " + std::to_string(info->player);
   if (info->game_id != -1) res += " gameid " + std::to_string(info->game_id);

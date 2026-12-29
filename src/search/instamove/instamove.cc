@@ -141,7 +141,8 @@ class InstamoveSearch : public SearchBase {
     BestMoveInfo info{bestmove_};
     // TODO Remove this when move will be encoded from white perspective.
     if (game_state_.CurrentPosition().IsBlackToMove()) {
-      info.bestmove.Flip();
+      // The null move (no legal moves) stays null.
+      if (!info.bestmove.is_null()) info.bestmove.Flip();
     } else if (!info.ponder.is_null()) {
       info.ponder.Flip();
     }
@@ -214,6 +215,7 @@ class PolicyHeadSearch : public InstamoveSearch {
     if (IsCancellationRequested(cancellation_requested)) return Move{};
     const std::vector<Position> positions = game_state.GetPositions();
     MoveList legal_moves = positions.back().GetBoard().GenerateLegalMoves();
+    if (legal_moves.empty()) return Move{};
     std::vector<EvalResult> res = backend_->EvaluateBatch(
         std::vector<EvalPosition>{EvalPosition{positions, legal_moves}});
     if (IsCancellationRequested(cancellation_requested)) return Move{};

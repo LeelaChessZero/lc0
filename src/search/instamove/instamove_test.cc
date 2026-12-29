@@ -386,6 +386,54 @@ TEST(ValueHeadSearch, UsesConfiguredDepthWithoutGoDepth) {
   EXPECT_EQ(result.evaluations, 400u);
 }
 
+// Records the lines sent to the GUI.
+class StringCapturingResponder : public StringUciResponder {
+ public:
+  void SendRawResponses(const std::vector<std::string>& responses) override {
+    responses_.insert(responses_.end(), responses.begin(), responses.end());
+  }
+  const std::vector<std::string>& responses() const { return responses_; }
+
+ private:
+  std::vector<std::string> responses_;
+};
+
+std::vector<std::string> RunSearchForResponses(const std::string& algorithm,
+                                               const std::string& fen) {
+  SearchFactory* factory = SearchManager::Get()->GetFactoryByName(algorithm);
+  EXPECT_NE(factory, nullptr);
+
+  OptionsParser parser;
+  factory->PopulateParams(&parser);
+  const OptionsDict& options = parser.GetOptionsDict();
+
+  FunctionBackend backend([](std::span<const Position>) {
+    return EvalResult{.q = 0.0f, .d = 1.0f, .m = 0.0f};
+  });
+  StringCapturingResponder responder;
+  std::unique_ptr<SearchBase> search =
+      factory->CreateSearch(&responder, &options);
+  search->SetBackend(&backend);
+  search->SetPosition(MakeGameState(fen, {}));
+  search->StartSearch(GoParams{});
+  search->WaitSearch();
+  EXPECT_EQ(backend.evaluations(), 0u);
+  return responder.responses();
+}
+
+TEST(InstamoveSearch, ReportsNoBestMoveWithoutLegalMoves) {
+  const std::vector<std::string> expected = {"bestmove (none)"};
+  for (const std::string algorithm : {"valuehead", "policyhead"}) {
+    // Checkmate and stalemate, for both sides to move.
+    for (const std::string fen :
+         {"7k/6Q1/6K1/8/8/8/8/8 b - - 0 1", "7K/6q1/6k1/8/8/8/8/8 w - - 0 1",
+          "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", "7K/5q2/6k1/8/8/8/8/8 w - - 0 1"}) {
+      EXPECT_EQ(RunSearchForResponses(algorithm, fen), expected)
+          << algorithm << " " << fen;
+    }
+  }
+}
+
 TEST(ValueHeadSearch, PrefersCheckmateWithoutEvaluatingIt) {
   const std::string fen = "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1";
   const SearchResult result =
