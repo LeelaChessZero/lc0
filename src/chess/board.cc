@@ -970,10 +970,52 @@ void ChessBoard::SetFromFen(std::string_view fen, int* rule50_ply, int* moves) {
   Rank rank = kRank8;
   File file = kFileA;
   size_t pos = 0;
+  int king_count[2] = {0, 0};
 
   auto complain = [&](std::string_view msg) {
     throw Exception("Bad fen string (" + std::string(msg) +
                     "): " + std::string(fen));
+  };
+  // The side that just moved cannot have left its king in check. This walks
+  // the board instead of using the magic bitboards, as boards are also set up
+  // from FEN before those are initialized.
+  auto check_their_king = [&] {
+    auto attacked = [&](int file_step, int rank_step, bool slide,
+                        auto is_attacker) {
+      File file = their_king_.file();
+      Rank rank = their_king_.rank();
+      do {
+        file += file_step;
+        rank += rank_step;
+        if (!file.IsValid() || !rank.IsValid()) return false;
+        const Square square(file, rank);
+        if (our_pieces_.get(square)) return is_attacker(square);
+        if (their_pieces_.get(square)) return false;
+      } while (slide);
+      return false;
+    };
+    auto is_rook = [&](Square sq) { return rooks_.get(sq); };
+    auto is_bishop = [&](Square sq) { return bishops_.get(sq); };
+    auto is_pawn = [&](Square sq) { return pawns_.get(sq); };
+    auto is_king = [&](Square sq) { return sq == our_king_; };
+    auto is_knight = [&](Square sq) {
+      return !is_rook(sq) && !is_bishop(sq) && !is_pawn(sq) && !is_king(sq);
+    };
+    bool in_check = attacked(-1, -1, false, is_pawn) ||
+                    attacked(1, -1, false, is_pawn);
+    for (int a : {-1, 1}) {
+      for (int b : {-1, 1}) {
+        in_check |= attacked(a, b, true, is_bishop) ||
+                    attacked(a, b, false, is_king) ||
+                    attacked(a, 2 * b, false, is_knight) ||
+                    attacked(2 * a, b, false, is_knight);
+      }
+      in_check |= attacked(a, 0, true, is_rook) ||
+                  attacked(0, a, true, is_rook) ||
+                  attacked(a, 0, false, is_king) ||
+                  attacked(0, a, false, is_king);
+    }
+    if (in_check) complain("side not to move is in check");
   };
   auto skip_whitespace = [&](std::string_view where = {}) {
     if (!where.empty() && pos < fen.size() && fen[pos] != ' ') {
@@ -1007,10 +1049,17 @@ void ChessBoard::SetFromFen(std::string_view fen, int* rule50_ply, int* moves) {
     if (piece == kPawn && (rank == kRank1 || rank == kRank8)) {
       complain("pawn on back rank");
     }
+    if (piece == kKing && ++king_count[std::islower(c) ? 1 : 0] > 1) {
+      complain("more than one king of the same color");
+    }
     PutPiece(Square(file, rank), piece, std::islower(c));
     ++file;
   }
-  if (skip_whitespace("after the board")) return;
+  if (king_count[0] == 0 || king_count[1] == 0) complain("missing king");
+  if (skip_whitespace("after the board")) {
+    check_their_king();
+    return;
+  }
 
   // Parsing side to move.
   const char side_to_move = std::tolower(fen[pos++]);
@@ -1019,6 +1068,7 @@ void ChessBoard::SetFromFen(std::string_view fen, int* rule50_ply, int* moves) {
   } else if (side_to_move != 'w') {
     complain("invalid side to move");
   }
+  check_their_king();
   if (skip_whitespace("after side to move")) return;
 
   // Parse castling rights.

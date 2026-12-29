@@ -2170,7 +2170,7 @@ TEST(ChessBoard, HasMatingMaterialSingleMajorPieceOrPawn) {
 
 TEST(ChessBoard, HasMatingMaterialTwoKnights) {
   ChessBoard board;
-  board.SetFromFen("8/8/8/3nk3/8/5N2/2K5/8 w - - 0 1");
+  board.SetFromFen("8/8/8/3nk3/8/5N2/2K5/8 b - - 0 1");
   EXPECT_TRUE(board.HasMatingMaterial());
   board.SetFromFen("8/8/8/3nk3/8/5n2/2K5/8 w - - 0 1");
   EXPECT_TRUE(board.HasMatingMaterial());
@@ -2178,9 +2178,9 @@ TEST(ChessBoard, HasMatingMaterialTwoKnights) {
 
 TEST(ChessBoard, HasMatingMaterialBishopAndKnight) {
   ChessBoard board;
-  board.SetFromFen("8/8/8/3bk3/8/5N2/2K5/8 w - - 0 1");
+  board.SetFromFen("8/8/8/3bk3/8/5N2/2K5/8 b - - 0 1");
   EXPECT_TRUE(board.HasMatingMaterial());
-  board.SetFromFen("8/8/8/3Bk3/8/5N2/2K5/8 w - - 0 1");
+  board.SetFromFen("8/8/8/3Bk3/8/5N2/2K5/8 b - - 0 1");
   EXPECT_TRUE(board.HasMatingMaterial());
 }
 
@@ -2267,6 +2267,70 @@ TEST(ChessBoard, FenCastlingRightsNeedKingAndRook) {
   TestInvalid("4k3/8/8/8/8/8/4K3/7R w H - 0 1");
   TestInvalid("7r/4k3/8/8/8/8/8/4K3 b k - 0 1");
   TestInvalid("7r/4k3/8/8/8/8/8/4K3 w k - 0 1");
+}
+
+TEST(ChessBoard, FenNeedsOneKingEach) {
+  // No kings, or one side without a king.
+  TestInvalid("8/8/8/8/8/8/8/8 w - - 0 1");
+  TestInvalid("8/8/8/8/8/8/8/4K3 w - - 0 1");
+  TestInvalid("4k3/8/8/8/8/8/8/8 w - - 0 1");
+  TestInvalid("4k3/8/8/8/8/8/8/8");
+  // Two kings of the same color.
+  TestInvalid("4k3/8/8/8/8/8/8/3KK3 w - - 0 1");
+  TestInvalid("3kk3/8/8/8/8/8/8/4K3 b - - 0 1");
+}
+
+TEST(ChessBoard, FenSideNotToMoveInCheck) {
+  ChessBoard board;
+  // The side to move may be in check.
+  board.SetFromFen("4k3/8/8/8/8/8/4R3/4K3 b - - 0 1");
+  EXPECT_TRUE(board.IsUnderCheck());
+  board.SetFromFen("4k3/4r3/8/8/8/8/8/4K3 w - - 0 1");
+  EXPECT_TRUE(board.IsUnderCheck());
+  // The other side may not.
+  TestInvalid("4k3/8/8/8/8/8/4R3/4K3 w - - 0 1");
+  TestInvalid("4k3/4r3/8/8/8/8/8/4K3 b - - 0 1");
+  TestInvalid("4k3/3P4/8/8/8/8/8/4K3 w - - 0 1");
+  TestInvalid("4k3/8/8/8/8/8/8/3qK3 b - - 0 1");
+  // Adjacent kings.
+  TestInvalid("8/8/8/8/8/8/8/4Kk2 w - - 0 1");
+  TestInvalid("8/8/8/8/8/8/8/4Kk2 b - - 0 1");
+  TestInvalid("4k3/5K2/8/8/8/8/8/8 w - - 0 1");
+  // Every kind of attacker, with the colors swapped as well.
+  auto swap_colors = [](std::string_view board) {
+    std::string result;
+    for (size_t end = board.size(); end != std::string_view::npos;) {
+      const size_t slash = board.rfind('/', end - 1);
+      const size_t begin = slash == std::string_view::npos ? 0 : slash + 1;
+      for (char c : board.substr(begin, end - begin)) {
+        result += std::isupper(c) ? std::tolower(c) : std::toupper(c);
+      }
+      if (begin != 0) result += '/';
+      end = slash;
+    }
+    return result;
+  };
+  for (const std::string board :
+       {"4k3/8/8/8/8/8/8/4RK2", "4k3/8/8/8/Q7/8/8/5K2", "4k3/8/8/8/B7/8/8/5K2",
+        "4k3/8/3N4/8/8/8/8/5K2", "4k3/2N5/8/8/8/8/8/5K2",
+        "4k3/5P2/8/8/8/8/8/5K2"}) {
+    EXPECT_TRUE(ChessBoard(board + " b - - 0 1").IsUnderCheck()) << board;
+    TestInvalid(board + " w - - 0 1");
+    const std::string swapped = swap_colors(board);
+    EXPECT_TRUE(ChessBoard(swapped + " w - - 0 1").IsUnderCheck()) << swapped;
+    TestInvalid(swapped + " b - - 0 1");
+  }
+  // Blocked or out of reach.
+  for (const std::string fen :
+       {"4k3/4p3/8/8/8/8/8/4RK2 w - - 0 1", "4k3/8/2P5/8/Q7/8/8/5K2 w - - 0 1",
+        "4k3/8/8/8/8/8/8/3R1K2 w - - 0 1", "4k3/8/5P2/8/8/8/8/5K2 w - - 0 1",
+        "3Nk3/8/4N3/8/8/8/8/5K2 w - - 0 1", "4k3/8/4K3/8/8/8/8/8 w - - 0 1",
+        "4k3/8/8/8/8/8/8/4RK2 b - - 0 1"}) {
+    ChessBoard board;
+    EXPECT_NO_THROW(board.SetFromFen(fen)) << fen;
+  }
+  // White is to move when the FEN ends after the board.
+  TestInvalid("4k3/8/8/8/8/8/4R3/4K3");
 }
 
 // Default promotion to knight was leaving an en-passant flag set.
