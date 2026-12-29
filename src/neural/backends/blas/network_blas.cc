@@ -63,8 +63,8 @@ class BlasComputation : public NetworkComputation {
   BlasComputation(BlasNetwork<use_eigen>* network,
                   const MultiHeadWeights& weights,
                   const std::string policy_head, const std::string value_head,
-                  const size_t max_batch_size, const bool wdl,
-                  const bool wdl_err, const bool moves_left,
+                  const std::string error_head, const size_t max_batch_size,
+                  const bool wdl, const bool wdl_err, const bool moves_left,
                   const bool conv_policy,
                   const ActivationFunction default_activation,
                   const ActivationFunction smolgen_activation,
@@ -168,6 +168,7 @@ class BlasComputation : public NetworkComputation {
   ActivationFunction ffn_activation_;
   std::string policy_head_;
   std::string value_head_;
+  std::string error_head_;
   BlasNetwork<use_eigen>* network_;
 };
 
@@ -179,8 +180,8 @@ class BlasNetwork : public Network {
 
   std::unique_ptr<NetworkComputation> NewComputation() override {
     return std::make_unique<BlasComputation<use_eigen>>(
-        this, weights_, policy_head_, value_head_, max_batch_size_, wdl_,
-        wdl_err_, moves_left_, conv_policy_, default_activation_,
+        this, weights_, policy_head_, value_head_, error_head_, max_batch_size_,
+        wdl_, wdl_err_, moves_left_, conv_policy_, default_activation_,
         smolgen_activation_, ffn_activation_, attn_policy_, attn_body_,
         is_pe_dense_embedding_, threads_);
   }
@@ -231,6 +232,7 @@ class BlasNetwork : public Network {
   ActivationFunction ffn_activation_ = ACTIVATION_NONE;
   std::string policy_head_;
   std::string value_head_;
+  std::string error_head_;
   std::mutex buffers_lock_;
   std::vector<std::unique_ptr<Buffers>> free_buffers_;
 };
@@ -239,8 +241,8 @@ template <bool use_eigen>
 BlasComputation<use_eigen>::BlasComputation(
     BlasNetwork<use_eigen>* network, const MultiHeadWeights& weights,
     const std::string policy_head, const std::string value_head,
-    const size_t max_batch_size, const bool wdl, const bool wdl_err,
-    const bool moves_left, const bool conv_policy,
+    const std::string error_head, const size_t max_batch_size, const bool wdl,
+    const bool wdl_err, const bool moves_left, const bool conv_policy,
     const ActivationFunction default_activation,
     const ActivationFunction smolgen_activation,
     const ActivationFunction ffn_activation, const bool attn_policy,
@@ -263,6 +265,7 @@ BlasComputation<use_eigen>::BlasComputation(
       ffn_activation_(ffn_activation),
       policy_head_(policy_head),
       value_head_(value_head),
+      error_head_(error_head),
       network_(network) {
 #ifdef USE_DNNL
   omp_set_num_threads(threads);
@@ -551,12 +554,12 @@ void BlasComputation<use_eigen>::ForwardValueHead(
     }
   } else {
     for (size_t j = 0; j < batch_size; j++) {
-      double winrate = FullyConnectedLayer<use_eigen>::Forward0D(
-                           num_value_channels, value_head.ip_val_err_w.data(),
-                           &buffer3[j * num_value_channels]) +
-                       value_head.ip_val_err_b[0];
+      double err = FullyConnectedLayer<use_eigen>::Forward0D(
+                       num_value_channels, value_head.ip_val_err_w.data(),
+                       &buffer3[j * num_value_channels]) +
+                   value_head.ip_val_err_b[0];
 
-      e_values_.emplace_back(Activate(winrate, ACTIVATION_SIGMOID));
+      e_values_.emplace_back(Activate(err, ACTIVATION_SIGMOID));
     }
   }
 }
@@ -620,6 +623,15 @@ void BlasComputation<use_eigen>::ComputeBlocking() {
   size_t max_head_planes =
       std::max(num_policy_input_planes,
                std::max(num_value_input_planes, num_moves_input_planes));
+  if (wdl_err_) {
+    const auto& error_head = weights_.value_heads.at(error_head_);
+    const auto num_err_channels = error_head.ip1_val_b.size();
+    const auto num_err_input_planes = attn_body_
+                                          ? error_head.ip_val_b.size()
+                                          : error_head.value.biases.size();
+    max_fc_channels = std::max(max_fc_channels, num_err_channels);
+    max_head_planes = std::max(max_head_planes, num_err_input_planes);
+  }
   if (attn_policy_) {
     max_head_planes = std::max(std::max(max_head_planes, size_t{67}),
                                policy_head.ip_pol_b.size());
@@ -818,7 +830,7 @@ void BlasComputation<use_eigen>::ComputeBlocking() {
                      output_channels, value_head, false);
 
     if (wdl_err_) {
-      const auto& error_head = weights_.value_heads.at("st");
+      const auto& error_head = weights_.value_heads.at(error_head_);
       ForwardValueHead(head_buffer, buffer1, buffer2, buffer3, batch_size,
                        output_channels, error_head, true);
     }
@@ -1049,8 +1061,9 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   using NF = pblczero::NetworkFormat;
   wdl_ = nf.value() == NF::VALUE_WDL;
 
-  wdl_err_ = weights_.value_heads.contains("st") &&
-             weights_.value_heads.at("st").ip_val_err_b.size() > 0;
+  error_head_ = options.GetOrDefault<std::string>("error_head", "st");
+  wdl_err_ = weights_.value_heads.contains(error_head_) &&
+             !weights_.value_heads.at(error_head_).ip_val_err_b.empty();
   capabilities_.has_err = wdl_err_;
 
   moves_left_ = (nf.moves_left() == NF::MOVES_LEFT_V1) &&

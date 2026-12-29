@@ -1053,7 +1053,8 @@ void Converter::MakeValueHead(pblczero::OnnxModel* onnx, OnnxBuilder* builder,
   auto flow2 = flow;
   const int val_hidden = head.ip1_val_b.size();
 
-  const bool wdl = head.ip2_val_b.size() == 3;
+  const bool wdl = src_.format().network_format().value() ==
+                   pblczero::NetworkFormat::VALUE_WDL;
   if (wdl) {
     flow = builder->MatMul(
         name + "/dense2/matmul", flow,

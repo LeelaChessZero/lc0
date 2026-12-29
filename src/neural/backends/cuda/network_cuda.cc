@@ -441,6 +441,8 @@ class CudaNetwork : public Network {
       throw Exception("The value head you specified '" + value_head +
                       "' does not exist in this net.");
     }
+    std::string error_head =
+        options.GetOrDefault<std::string>("error_head", "st");
 
     // Attention policy head or body may need more memory
     const size_t attentionPolicySize =
@@ -640,14 +642,14 @@ class CudaNetwork : public Network {
           max_batch_size_, use_gemm_ex);
       network_.emplace_back(std::move(value_main));
 
-      if (weights.value_heads.count("st") != 0) {
-        const MultiHeadWeights::ValueHead& st_head =
-            weights.value_heads.at("st");
-        wdl_err_ = st_head.ip_val_err_b.size() > 0;
+      if (weights.value_heads.contains(error_head)) {
+        const MultiHeadWeights::ValueHead& err_head =
+            weights.value_heads.at(error_head);
+        wdl_err_ = !err_head.ip_val_err_b.empty();
         capabilities_.has_err = wdl_err_;
         if (wdl_err_) {
           auto value_err = std::make_unique<ValueHead<DataType>>(
-              lastlayer, st_head, scratch_mem_, attn_body_, wdl_, true, act,
+              lastlayer, err_head, scratch_mem_, attn_body_, wdl_, true, act,
               max_batch_size_, use_gemm_ex);
           network_.emplace_back(std::move(value_err));
         }
@@ -1008,13 +1010,6 @@ class CudaNetwork : public Network {
     network_[l++]->Eval(batchSize, (DataType*)opVal, flow, spare2, scratch_mem,
                         scratch_size_, nullptr, cublas,
                         compute_stream);  // value head
-    if (!(moves_left_ || wdl_err_) && !multi_stream_) {
-#if CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
-      ReportCUDAErrors(
-          cudaEventRecordWithFlags(compute_ordering_event_, compute_stream,
-                                   capture ? cudaEventRecordExternal : 0));
-#endif
-    }
     ReportCUDAErrors(cudaEventRecord(io->value_done_event_, compute_stream));
     ReportCUDAErrors(
         cudaStreamWaitEvent(download_stream, io->value_done_event_, 0));
@@ -1036,14 +1031,6 @@ class CudaNetwork : public Network {
       network_[l++]->Eval(batchSize, (DataType*)opValErr, flow, spare2,
                           scratch_mem, scratch_size_, nullptr, cublas,
                           compute_stream);  // value error head
-
-      if (!moves_left_ && !multi_stream_) {
-#if CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
-        ReportCUDAErrors(
-            cudaEventRecordWithFlags(compute_ordering_event_, compute_stream,
-                                     capture ? cudaEventRecordExternal : 0));
-#endif
-      }
       ReportCUDAErrors(
           cudaEventRecord(io->value_err_done_event_, compute_stream));
       ReportCUDAErrors(
@@ -1068,13 +1055,6 @@ class CudaNetwork : public Network {
       network_[l++]->Eval(batchSize, (DataType*)opMov, spare2, nullptr,
                           scratch_mem, scratch_size_, nullptr, cublas,
                           compute_stream);
-      if (!multi_stream_) {
-#if CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
-        ReportCUDAErrors(
-            cudaEventRecordWithFlags(compute_ordering_event_, compute_stream,
-                                     capture ? cudaEventRecordExternal : 0));
-#endif
-      }
       ReportCUDAErrors(
           cudaEventRecord(io->moves_left_done_event_, compute_stream));
       ReportCUDAErrors(
@@ -1083,6 +1063,13 @@ class CudaNetwork : public Network {
           cudaMemcpyAsync(io->op_moves_left_mem_, io->op_moves_left_mem_gpu_,
                           sizeof(io->op_moves_left_mem_[0]) * batchSize,
                           cudaMemcpyDeviceToHost, download_stream));
+    }
+    if (!multi_stream_) {
+#if CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
+      ReportCUDAErrors(
+          cudaEventRecordWithFlags(compute_ordering_event_, compute_stream,
+                                   capture ? cudaEventRecordExternal : 0));
+#endif
     }
 #if CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
     ReportCUDAErrors(
