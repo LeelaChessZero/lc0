@@ -59,10 +59,10 @@ struct EvalResultPtr {
 };
 
 struct EvalResult {
-  float q = 0.0f;
-  float d = 0.0f;
-  float m = 0.0f;
-  float e = 0.0f;
+  float q;
+  float d;
+  float m;
+  float e;
   std::vector<float> p;
 
   EvalResultPtr AsPtr() {
