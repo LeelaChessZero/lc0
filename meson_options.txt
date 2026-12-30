@@ -1,6 +1,12 @@
 option('rknn', type: 'boolean', value: false,
        description: 'Build the Rockchip RKNN backend (requires RKNN Runtime)')
 
+option('rknn_include', type: 'string', value: '',
+       description: 'Directory containing rknn_api.h')
+
+option('rknn_libdirs', type: 'array', value: [],
+       description: 'Directories containing the RKNN runtime library')
+
 option('openblas_include',
        type: 'array',
        value: ['/usr/include/openblas/'],

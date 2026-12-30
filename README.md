@@ -125,18 +125,35 @@ CUDA can be downloaded and installed following the instructions in from <https:/
 
 ### Rockchip RKNN
 
-RKNN support is disabled by default. On Linux, supply the Rockchip SDK
-[header `rknn_api.h`](https://github.com/airockchip/rknn-toolkit2/blob/master/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h)
-and the matching `librknnrt.so` in the compiler and
-linker search paths. The runtime must also be on the dynamic loader path.
+The optional RKNN backend targets Rockchip NPUs with a compatible RKNN
+Runtime. It was tested on a Firefly RK3588S. Supply the Rockchip
+[SDK header](https://github.com/airockchip/rknn-toolkit2/blob/master/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h)
+and matching `librknnrt.so` for the target architecture. Omit the two path
+options if the compiler and linker already find the SDK.
 
 ```sh
-meson setup build/rknn -Drknn=true --buildtype=release
+meson setup build/rknn -Drknn=true --buildtype=release \
+  -Drknn_include=/path/to/sdk/include -Drknn_libdirs=/path/to/sdk/lib
 meson compile -C build/rknn lc0
-build/rknn/lc0 --backend=rknn --weights=/path/to/model.rknn
+LD_LIBRARY_PATH=/path/to/sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} \
+  build/rknn/lc0 --backend=rknn --weights=model.rknn
 ```
 
-Use a model compiled for your SoC with a floating-point NHWC input of shape [1, 8, 8, 112]. The expected outputs
+#### Model requirements
+
+Supply a model compiled for your SoC. To prepare an ONNX input for
+[RKNN-Toolkit2](https://github.com/airockchip/rknn-toolkit2), export a
+fixed batch of one on your host machine.
+
+```sh
+lc0 leela2onnx --input=original.pb.gz --output=model.onnx \
+  --onnx-batch-size=1 --onnx-data-type=f32
+```
+
+Compile the ONNX model separately for your target with RKNN-Toolkit2.
+The compiled model must expose a floating-point NHWC input of shape
+[1, 8, 8, 112]. Operator support and model compatibility depend on the
+target, toolkit, runtime and NPU driver. The expected outputs
 are `/output/policy` (1858 logits), `/output/wdl` (three probabilities after
 softmax), and `/output/mlh` (one moves-left estimate). Tensor dimensions
 alone cannot identify the encoding or whether WDL includes softmax.
@@ -147,7 +164,11 @@ If the Input field differs, pass its exact name in the backend options,
 for example `--backend-opts=input_format=INPUT_112_WITH_CASTLING_PLANE`.
 For demux, place the shared option before the child definitions.
 
-The runtime chooses the core by default. To pin one context, set
+#### Core selection
+
+On a single-core NPU, use one RKNN backend and omit `core`. Explicit
+core selection requires a multi-core runtime. The runtime chooses the
+core by default. To pin one context, set
 `--backend-opts=core=0` (or 1 or 2 where supported). On a three-core
 RK3588, use demux to evaluate independent positions concurrently. Each
 child loads its own copy of the model, increasing memory use.

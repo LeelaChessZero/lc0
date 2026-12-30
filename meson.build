@@ -225,10 +225,15 @@ files += [
 ]
 
 if get_option('rknn')
-  if not cc.has_header('rknn_api.h')
+  rknn_includes = []
+  if get_option('rknn_include') != ''
+    rknn_includes += include_directories(get_option('rknn_include'), is_system: true)
+  endif
+  if not cc.has_header('rknn_api.h', include_directories: rknn_includes)
     error('RKNN requires rknn_api.h from the Rockchip SDK')
   endif
-  deps += cc.find_library('rknnrt', required: true)
+  includes += rknn_includes
+  deps += cc.find_library('rknnrt', dirs: get_option('rknn_libdirs'), required: true)
   files += ['src/neural/backends/network_rknn.cc']
 endif
 
