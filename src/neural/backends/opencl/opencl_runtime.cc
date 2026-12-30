@@ -282,8 +282,10 @@ OpenCLRuntime::OpenCLRuntime(const OptionsDict& options, bool fp16,
   gpu_kernels_ = options.GetOrDefault<bool>("gpu_kernels", !is_cpu_);
   // Search threads could evaluate their batches concurrently, each with a
   // command queue of its own. A single GPU gains nothing from that, it runs
-  // the jobs one after the other anyway, and it is a part of OpenCL drivers
-  // that sees little use: Mesa's radeonsi crashes there
+  // the jobs one after the other anyway (a Radeon RX 470 was measured a
+  // fifth slower that way on a 20x256 network and no faster on BT4), and it
+  // is a part of OpenCL drivers that sees little use: Mesa's radeonsi
+  // crashes there
   // (https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17574). A CPU
   // device uses all its cores for one evaluation already, and two side by
   // side were measured no faster in all than the same positions one batch

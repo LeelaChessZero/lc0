@@ -171,19 +171,25 @@ per row and the keys transposed by a launch of their own.
 
 ## Search threads
 
-The device runs one evaluation at a time here (`serialize`): Mesa's
-radeonsi driver crashes when two command queues of rusticl launch the same
-kernel at once (https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17574,
-seen with Mesa 26.3.2), and a GPU that is busy with one batch gains nothing
-from being handed a second one. The search threads therefore share one
-command queue and one set of work buffers. A thread that finds the device
-busy leaves its batch in a line;
-whoever gets the device next evaluates everything that is waiting as a
-single batch (`merge`), since two small batches one after the other take
-the device longer than both together. A CPU device is treated the same
-way: it uses all its cores for one evaluation, and with PoCL on 12 threads
-two search threads got as many positions evaluated this way as with a
-command queue each (`serialize=false`), in one run a third more.
+The device runs one evaluation at a time here (`serialize`). The search
+threads share one command queue and one set of work buffers. A thread that
+finds the device busy leaves its batch in a line; whoever gets the device
+next evaluates everything that is waiting as a single batch (`merge`),
+since two small batches one after the other take the device longer than
+both together.
+
+A command queue for each search thread (`serialize=false`) is the
+alternative, and it is not faster. On a GPU it also runs into a bug of
+Mesa: the radeonsi driver crashes when two command queues of rusticl
+launch the same kernel at once (seen with Mesa 26.3.2,
+https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17574). With the fix
+proposed in https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47880
+a Radeon RX 470 searched a 20x256 network with two threads at a fifth to a
+quarter fewer nodes per second with a queue each than with the shared one,
+and a BT4 network at the same speed. A CPU device uses all its cores for
+one evaluation, and with PoCL on 12 threads two search threads got as many
+positions evaluated through the shared queue as with a queue each, in one
+run a third more.
 
 ## CPU devices
 
