@@ -169,6 +169,13 @@ registers. Devices with too little local memory for two rows of 64 by the
 head depth, and CPU devices, use a kernel with one independent work item
 per row and the keys transposed by a launch of their own.
 
+On a GPU both kernels carry a hint for their work-group size of 64 items.
+Mesa's radeonsi otherwise compiles a kernel for the largest group it
+allows, which halves the vector registers of a work item, and then moves
+about a hundred of them to memory in these two kernels. With the hint a
+Radeon RX 470 evaluates batches of 9 and 17 positions of a BT4 network
+0.7% faster.
+
 ## Search threads
 
 The device runs one evaluation at a time here (`serialize`). The search

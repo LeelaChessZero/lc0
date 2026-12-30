@@ -246,12 +246,24 @@ R"(
 //   keys_t:  [N][D][64]       (from transpose_keys)
 //   smolgen: [N * heads][64][64]
 //   out:     [N * 64][D]      with D = heads * depth
-__kernel void attention(__global const real_t* restrict qkv,
-                        __global const real_t* restrict keys_t,
-                        __global const real_t* restrict smolgen,
-                        __global real_t* restrict out,
-                        const int N, const int heads, const int depth,
-                        const float scale, const int use_smolgen) {
+//
+// On a GPU both attention kernels are launched with work groups of 64 x 1 x 1
+// items, and they say so. A compiler that is not told has to allow for the
+// largest group of the device: Mesa's radeonsi then leaves a work item half
+// of the vector registers, so that all the waves of such a group can run
+// side by side, and the 64 logits and what is loaded for them no longer
+// fit. On a Radeon RX 470 about a hundred registers were kept in memory.
+#ifdef LC0_GPU_LOOPS
+#define ATTENTION_GROUP_HINT __attribute__((work_group_size_hint(64, 1, 1)))
+#else
+#define ATTENTION_GROUP_HINT
+#endif
+__kernel ATTENTION_GROUP_HINT void attention(
+    __global const real_t* restrict qkv,
+    __global const real_t* restrict keys_t,
+    __global const real_t* restrict smolgen, __global real_t* restrict out,
+    const int N, const int heads, const int depth, const float scale,
+    const int use_smolgen) {
   const int s = (int)get_global_id(0);
   const int h = (int)get_global_id(1);
   const int n = (int)get_global_id(2);
@@ -429,12 +441,11 @@ float16 load16_padded(__global const real_t* p, const int i, const int n) {
   acc = MAD(a.se, b.se, acc);      \
   acc = MAD(a.sf, b.sf, acc);
 
-__kernel void attention_group(__global const real_t* restrict qkv,
-                              __global const real_t* restrict smolgen,
-                              __global real_t* restrict out,
-                              __local float* restrict shared,
-                              const int N, const int heads, const int depth,
-                              const float scale, const int use_smolgen) {
+__kernel ATTENTION_GROUP_HINT void attention_group(
+    __global const real_t* restrict qkv,
+    __global const real_t* restrict smolgen, __global real_t* restrict out,
+    __local float* restrict shared, const int N, const int heads,
+    const int depth, const float scale, const int use_smolgen) {
   const int s = (int)get_local_id(0);
   const int h = (int)get_global_id(1);
   const int n = (int)get_global_id(2);
