@@ -83,9 +83,11 @@ typedef float vec_t;
 #error "Unsupported vector width VW"
 #endif
 
-// Fused multiply-add where the device has it (the host defines LC0_FMA when
-// the device reports CL_FP_FMA), plain multiply and add otherwise. Not every
-// compiler contracts mad() to a fused instruction by itself.
+// Fused multiply-add where it is known to be fast (the host defines LC0_FMA
+// for a CPU that reports CL_FP_FMA), mad() otherwise, which leaves the choice
+// between the fused and the plain form to the compiler. Not every compiler
+// for CPUs contracts mad() to a fused instruction by itself, and not every
+// GPU that supports fma() runs it at full speed.
 #if defined(LC0_FMA) || defined(FP_FAST_FMAF)
 #define MAD(a, b, c) fma(a, b, c)
 #else

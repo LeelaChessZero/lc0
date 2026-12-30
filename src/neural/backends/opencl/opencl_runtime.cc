@@ -513,7 +513,13 @@ void OpenCLRuntime::SelectDevice(int gpu_id) {
       1, DeviceValue<cl_uint>(device_, CL_DEVICE_MAX_COMPUTE_UNITS));
   native_vector_width_ =
       DeviceValue<cl_uint>(device_, CL_DEVICE_NATIVE_VECTOR_WIDTH_FLOAT);
+  // CL_FP_FMA says that fma() is supported, not that it is fast. A CPU that
+  // reports it has a fused instruction, but a GPU may run its fused
+  // instruction much slower than a multiplication and an addition (most AMD
+  // GPUs before Vega do), so there the kernels use mad() and the choice is
+  // left to the compiler of the driver.
   has_fma_ =
+      is_cpu_ &&
       (DeviceValue<cl_device_fp_config>(device_, CL_DEVICE_SINGLE_FP_CONFIG) &
        CL_FP_FMA) != 0;
 
