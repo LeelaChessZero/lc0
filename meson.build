@@ -224,6 +224,14 @@ files += [
   'src/utils/weights_adapter.cc',
 ]
 
+if get_option('rknn')
+  if not cc.has_header('rknn_api.h')
+    error('RKNN requires rknn_api.h from the Rockchip SDK')
+  endif
+  deps += cc.find_library('rknnrt', required: true)
+  files += ['src/neural/backends/network_rknn.cc']
+endif
+
 files += [
   'src/search/instamove/instamove.cc',
 ]

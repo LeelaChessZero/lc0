@@ -123,6 +123,45 @@ CUDA can be downloaded and installed following the instructions in from <https:/
 
 *Note* that CUDA uses the system compiler and stops if it doesn't recognize the version, even if newer. This is more of an issue with new Linux versions, but you can get around with the `nvcc_ccbin` build option to specify a different compiler just for cuda. As an example, adding `-Dnvcc_ccbin=g++-11` to the build command line will use g++-11 with cuda instead of the system compiler.
 
+### Rockchip RKNN
+
+RKNN support is disabled by default. On Linux, supply the Rockchip SDK
+[header `rknn_api.h`](https://github.com/airockchip/rknn-toolkit2/blob/master/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h)
+and the matching `librknnrt.so` in the compiler and
+linker search paths. The runtime must also be on the dynamic loader path.
+
+```sh
+meson setup build/rknn -Drknn=true --buildtype=release
+meson compile -C build/rknn lc0
+build/rknn/lc0 --backend=rknn --weights=/path/to/model.rknn
+```
+
+Use a model compiled for your SoC with a floating-point NHWC input of shape [1, 8, 8, 112]. The expected outputs
+are `/output/policy` (1858 logits), `/output/wdl` (three probabilities after
+softmax), and `/output/mlh` (one moves-left estimate). Tensor dimensions
+alone cannot identify the encoding or whether WDL includes softmax.
+
+The default encoding is `INPUT_CLASSICAL_112_PLANE`. Run
+`lc0 describenet --weights=original.pb.gz` on the original Lc0 network.
+If the Input field differs, pass its exact name in the backend options,
+for example `--backend-opts=input_format=INPUT_112_WITH_CASTLING_PLANE`.
+For demux, place the shared option before the child definitions.
+
+The runtime chooses the core by default. To pin one context, set
+`--backend-opts=core=0` (or 1 or 2 where supported). On a three-core
+RK3588, use demux to evaluate independent positions concurrently. Each
+child loads its own copy of the model, increasing memory use.
+
+```sh
+build/rknn/lc0 --weights=/path/to/model.rknn --threads=1 --minibatch-size=3 \
+  --backend=demux \
+  --backend-opts='a(backend=rknn,core=0),b(backend=rknn,core=1),c(backend=rknn,core=2)'
+```
+
+Omit the `core` entries to let the runtime schedule each child. Use
+`lc0 backendbench` with the same backend options and batch size to
+compare throughput on your device.
+
 ### ONNX
 
 Lc0 offers several ONNX based backends, namely onnx-cpu, onnx-cuda, onnx-trt, onnx-rocm and on Windows onnx-dml, utilizing the execution providers offered by onnxruntime.
