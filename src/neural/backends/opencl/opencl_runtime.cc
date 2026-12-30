@@ -518,10 +518,9 @@ void OpenCLRuntime::SelectDevice(int gpu_id) {
   // instruction much slower than a multiplication and an addition (most AMD
   // GPUs before Vega do), so there the kernels use mad() and the choice is
   // left to the compiler of the driver.
-  has_fma_ =
-      is_cpu_ &&
-      (DeviceValue<cl_device_fp_config>(device_, CL_DEVICE_SINGLE_FP_CONFIG) &
-       CL_FP_FMA) != 0;
+  const cl_device_fp_config fp_config =
+      DeviceValue<cl_device_fp_config>(device_, CL_DEVICE_SINGLE_FP_CONFIG);
+  has_fma_ = is_cpu_ && (fp_config & CL_FP_FMA) != 0;
 
   CERR << "OpenCL: using " << device_name_ << " (" << device_vendor_
        << "), driver " << driver_version_ << ", "
