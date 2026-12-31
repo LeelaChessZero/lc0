@@ -142,7 +142,7 @@ message Weights {
     optional Layer dense2_b = 4;
     // reserved 5 - 10 for int8 quantization
 
-    // ffn_activation ACTIVATION_SWIGLU: the sigmoid-gated FFN
+    // ffn_activation ACTIVATION_GLU: the sigmoid-gated FFN
     //   y = ((x @ dense1_w + dense1_b) * sigmoid(x @ dense_gate_w)) @ dense2_w
     //       + dense2_b
     optional Layer dense_gate_w = 11;  // [d_model, dff]
@@ -569,8 +569,8 @@ message NetworkFormat {
     ACTIVATION_SWISH = 7;
     ACTIVATION_RELU_2 = 8;
     ACTIVATION_SOFTMAX = 9;
-    // The sigmoid-gated FFN (FFN.dense_gate_w); john-sp/lc0's number.
-    ACTIVATION_SWIGLU = 10;
+    // Sigmoid-gated FFN (GLU; FFN.dense_gate_w).
+    ACTIVATION_GLU = 10;
   }
 
   // Activation used everywhere except head outputs or otherwise specified.
