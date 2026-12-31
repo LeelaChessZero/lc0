@@ -1111,6 +1111,7 @@ class CudaNetwork : public Network {
   }
 
   int GetPreferredBatchStep() const override {
+    if (opt_batch_size_ <= 7) return std::max(opt_batch_size_, 1);
     int preferred_split = 7;
     while (opt_batch_size_ % preferred_split != 0) preferred_split++;
     return preferred_split;
