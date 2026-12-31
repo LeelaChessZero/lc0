@@ -360,7 +360,7 @@ void LowNode::FinalizeScoreUpdate(float v, float d, float m,
   assert(WLDMInvariantsHold());
 }
 
-void LowNode::AdjustForTerminal(float v, float d, float m, float multiweight) {
+void LowNode::AdjustForTerminal(float v, float d, float m, double multiweight) {
   assert(multiweight <= weight_);
 
   // Recompute Q.
@@ -388,7 +388,7 @@ void Node::FinalizeScoreUpdate(float v, float d, float m, float multiweight) {
   assert(old > 0);
 }
 
-void Node::AdjustForTerminal(float v, float d, float m, float multiweight) {
+void Node::AdjustForTerminal(float v, float d, float m, double multiweight) {
   assert(multiweight <= weight_);
 
   // Recompute Q.

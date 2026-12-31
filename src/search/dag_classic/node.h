@@ -340,7 +340,7 @@ class Node {
   // * N-in-flight (-=1)
   void FinalizeScoreUpdate(float v, float d, float m, float multiweight);
   // Like FinalizeScoreUpdate, but it updates n existing visits by delta amount.
-  void AdjustForTerminal(float v, float d, float m, float multiweight);
+  void AdjustForTerminal(float v, float d, float m, double multiweight);
   // When search decides to treat one visit as several (in case of collisions
   // or visiting terminal nodes several times), it amplifies the visit by
   // incrementing n_in_flight.
@@ -584,7 +584,7 @@ class LowNode {
   // * W (+=multiweight)
   void FinalizeScoreUpdate(float v, float d, float m, float multiweight);
   // Like FinalizeScoreUpdate, but it updates n existing visits by delta amount.
-  void AdjustForTerminal(float v, float d, float m, float multiweight);
+  void AdjustForTerminal(float v, float d, float m, double multiweight);
 
   // Deletes all children.
   void ReleaseChildren();

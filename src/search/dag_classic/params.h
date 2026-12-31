@@ -44,7 +44,9 @@ class SearchParams : public classic::BaseSearchParams {
 
   // Parameter getters.
   bool GetUseUncertaintyWeighting() const { return kUseUncertaintyWeighting; }
-  float GetUncertaintyWeightingMidPoint() const { return kUncertaintyWeightingMidPoint; }
+  float GetUncertaintyWeightingMidPoint() const {
+    return kUncertaintyWeightingMidPoint;
+  }
   float GetUncertaintyWeightingMinusExponent() const {
     return kUncertaintyWeightingMinusExponent;
   }
@@ -54,9 +56,7 @@ class SearchParams : public classic::BaseSearchParams {
   float GetUncertaintyWeightingBase() const {
     return kUncertaintyWeightingBase;
   }
-  float GetUncertaintyWeightingCap() const {
-    return kUncertaintyWeightingCap;
-  }
+  float GetUncertaintyWeightingCap() const { return kUncertaintyWeightingCap; }
 
   // Search parameter IDs.
   static const OptionId kUseUncertaintyWeightingId;
@@ -66,6 +66,7 @@ class SearchParams : public classic::BaseSearchParams {
   static const OptionId kUncertaintyWeightingBaseId;
   static const OptionId kUncertaintyWeightingCapId;
 
+ private:
   // Search parameter values.
   const bool kUseUncertaintyWeighting;
   const float kUncertaintyWeightingMidPoint;

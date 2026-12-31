@@ -1026,8 +1026,9 @@ void Search::PopulateCommonIterationStats(classic::IterationStats* stats) {
       const auto m = m_evaluator.GetMUtility(edge, q);
       const auto q_plus_m = q + m;
       stats->edge_n.push_back(
-          n > 0.0f ? std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(n)))
-                   : 0);
+          n > 0.0f
+              ? std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(n)))
+              : 0);
       stats->edge_wl.push_back(edge.GetWL(fpu));
       stats->edge_d.push_back(edge.GetD(0.0f));
       if (n > 0 && edge.IsTerminal() && edge.GetWL(0.0f) > 0.0f) {
@@ -2238,7 +2239,7 @@ void SearchWorker::DoBackupUpdate() {
 
 bool SearchWorker::MaybeAdjustForTerminalOrTransposition(
     Node* n, const std::shared_ptr<LowNode>& nl, float& v, float& d, float& m,
-    float avg_weight, float& weight_to_fix, float& v_delta, float& d_delta,
+    float avg_weight, double& weight_to_fix, float& v_delta, float& d_delta,
     float& m_delta, bool& update_parent_bounds) const {
   if (n->IsTerminal()) {
     v = n->GetWL();
@@ -2249,8 +2250,8 @@ bool SearchWorker::MaybeAdjustForTerminalOrTransposition(
   }
 
   // Use information from transposition or a new terminal.
-  // Allow a small tolerance for double/float accumulation drift so non-transposed
-  // paths do not spuriously trigger transposition adjustment.
+  // Allow a small tolerance for double/float accumulation drift so
+  // non-transposed paths do not spuriously trigger transposition adjustment.
   constexpr double kWeightEpsilon = 1e-5;
   if (nl->IsTransposition() || nl->IsTerminal() ||
       n->GetWeight() + avg_weight + kWeightEpsilon < nl->GetWeight()) {
@@ -2333,20 +2334,18 @@ void SearchWorker::DoBackupUpdateSingleNode(
   float v = 0.0f;
   float d = 0.0f;
   float m = 0.0f;
-  float weight_to_fix = 0.0f;
+  double weight_to_fix = 0.0;
   float v_delta = 0.0f;
   float d_delta = 0.0f;
   float m_delta = 0.0f;
 
-  float avg_weight = use_uncertainty_weighting_
-                         ? params_.GetUncertaintyWeightingCap()
-                         : 1.0f;
+  float avg_weight =
+      use_uncertainty_weighting_ ? params_.GetUncertaintyWeightingCap() : 1.0f;
 
   // Update the low node at the start of the backup path first, but only visit
   // it the first time that backup sees it.
   if (nl && nl->GetN() == 0) {
-    auto& eval = *node_to_process.eval.get();
-    avg_weight = eval.e;
+    avg_weight = node_to_process.nn_queried ? node_to_process.eval->e : 1.0f;
     nl->FinalizeScoreUpdate(nl->GetWL(), nl->GetD(), nl->GetM(), avg_weight);
   } else if (nl) {
     avg_weight = std::min<float>(nl->GetWeight(), avg_weight);
@@ -2386,7 +2385,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
       m = nm + 1;
     }
     if (n->IsRepetition()) {
-      weight_to_fix = 0.0f;
+      weight_to_fix = 0.0;
     }
 
     // Nothing left to do without ancestors to update.
@@ -2403,7 +2402,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
       v = pl->GetWL();
       d = pl->GetD();
       m = pl->GetM();
-      weight_to_fix = 0.0f;
+      weight_to_fix = 0.0;
     }
     pl->FinalizeScoreUpdate(v, d, m, avg_weight);
     if (weight_to_fix > 0) {
@@ -2455,7 +2454,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
       std::max(search_->max_depth_, (uint16_t)node_to_process.path.size());
 }
 
-bool SearchWorker::MaybeSetBounds(Node* p, float m, float* weight_to_fix,
+bool SearchWorker::MaybeSetBounds(Node* p, float m, double* weight_to_fix,
                                   float* v_delta, float* d_delta,
                                   float* m_delta) const {
   auto losing_m = 0.0f;
