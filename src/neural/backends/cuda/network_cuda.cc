@@ -1006,10 +1006,21 @@ class CudaNetwork : public Network {
         sizeof(io->op_policy_mem_[0]) * kNumOutputPolicy * batchSize,
         cudaMemcpyDeviceToHost, download_stream));
 
+    auto record_compute_ordering = [&]() {
+      if (!multi_stream_) {
+#if CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
+        ReportCUDAErrors(
+            cudaEventRecordWithFlags(compute_ordering_event_, compute_stream,
+                                     capture ? cudaEventRecordExternal : 0));
+#endif
+      }
+    };
+
     // value head
     network_[l++]->Eval(batchSize, (DataType*)opVal, flow, spare2, scratch_mem,
                         scratch_size_, nullptr, cublas,
                         compute_stream);  // value head
+    if (!wdl_err_ && !moves_left_) record_compute_ordering();
     ReportCUDAErrors(cudaEventRecord(io->value_done_event_, compute_stream));
     ReportCUDAErrors(
         cudaStreamWaitEvent(download_stream, io->value_done_event_, 0));
@@ -1031,6 +1042,7 @@ class CudaNetwork : public Network {
       network_[l++]->Eval(batchSize, (DataType*)opValErr, flow, spare2,
                           scratch_mem, scratch_size_, nullptr, cublas,
                           compute_stream);  // value error head
+      if (!moves_left_) record_compute_ordering();
       ReportCUDAErrors(
           cudaEventRecord(io->value_err_done_event_, compute_stream));
       ReportCUDAErrors(
@@ -1055,6 +1067,7 @@ class CudaNetwork : public Network {
       network_[l++]->Eval(batchSize, (DataType*)opMov, spare2, nullptr,
                           scratch_mem, scratch_size_, nullptr, cublas,
                           compute_stream);
+      record_compute_ordering();
       ReportCUDAErrors(
           cudaEventRecord(io->moves_left_done_event_, compute_stream));
       ReportCUDAErrors(
@@ -1063,13 +1076,6 @@ class CudaNetwork : public Network {
           cudaMemcpyAsync(io->op_moves_left_mem_, io->op_moves_left_mem_gpu_,
                           sizeof(io->op_moves_left_mem_[0]) * batchSize,
                           cudaMemcpyDeviceToHost, download_stream));
-    }
-    if (!multi_stream_) {
-#if CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
-      ReportCUDAErrors(
-          cudaEventRecordWithFlags(compute_ordering_event_, compute_stream,
-                                   capture ? cudaEventRecordExternal : 0));
-#endif
     }
 #if CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
     ReportCUDAErrors(
