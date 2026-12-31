@@ -168,6 +168,10 @@ class Converter {
   void MakeValueHead(pblczero::OnnxModel* onnx, OnnxBuilder* builder,
                      const std::string& input, const MultiHeadWeights& weights);
 
+  std::string ValueHeadBody(OnnxBuilder* builder, const std::string& input,
+                            std::string name,
+                            const MultiHeadWeights::ValueHead& head);
+
   void MakeMovesLeftHead(pblczero::OnnxModel* onnx, OnnxBuilder* builder,
                          const std::string& input,
                          const MultiHeadWeights& weights);
@@ -993,6 +997,42 @@ void Converter::MakePolicyHead(pblczero::OnnxModel* onnx, OnnxBuilder* builder,
   }
 }
 
+std::string Converter::ValueHeadBody(OnnxBuilder* builder,
+                                     const std::string& input, std::string name,
+                                     const MultiHeadWeights::ValueHead& head) {
+  std::string flow;
+  const int val_channels = NumEncBlocks() > 0 ? head.ip_val_b.size() : 32;
+  const int val_hidden = head.ip1_val_b.size();
+  if (NumEncBlocks() > 0) {
+    if (val_channels == 0) {
+      throw Exception("Value head '" + name + "' has empty ip_val_b.");
+    }
+    int embedding_size = head.ip_val_w.size() / val_channels;
+    flow = builder->MatMul(
+        name + "/embed/matmul", input,
+        *GetWeghtsConverter(head.ip_val_w, {embedding_size, val_channels},
+                            {1, 0}));
+    flow = builder->Add(name + "/embed/add", flow,
+                        *GetWeghtsConverter(head.ip_val_b, {val_channels}));
+    flow = MakeActivation(builder, flow, name + "/embed", default_activation_);
+  } else {
+    flow = MakeConvBlock(builder, head.value, NumFilters(), val_channels, input,
+                         name + "/conv", nullptr, "", true, 1);
+  }
+  flow = builder->Reshape(
+      name + "/reshape", flow,
+      builder->AddInitializer(
+          name == "/value" ? "/const/value_shape" : name + "/shape",
+          Int64OnnxConst({-1, val_channels * 8 * 8}, {2})));
+  flow = builder->MatMul(
+      name + "/dense1/matmul", flow,
+      *GetWeghtsConverter(head.ip1_val_w, {val_channels * 8 * 8, val_hidden},
+                          {1, 0}));
+  flow = builder->Add(name + "/dense1/add", flow,
+                      *GetWeghtsConverter(head.ip1_val_b, {val_hidden}));
+  return MakeActivation(builder, flow, name + "/dense1", default_activation_);
+}
+
 void Converter::MakeValueHead(pblczero::OnnxModel* onnx, OnnxBuilder* builder,
                               const std::string& input,
                               const MultiHeadWeights& weights) {
@@ -1007,39 +1047,19 @@ void Converter::MakeValueHead(pblczero::OnnxModel* onnx, OnnxBuilder* builder,
     throw Exception("The value head selected '" + options_.value_head + "'" +
                     " is empty.");
   }
-  std::string flow;
-  const int val_channels = NumEncBlocks() > 0 ? head.ip_val_b.size() : 32;
-  if (NumEncBlocks() > 0) {
-    int embedding_size = weights.ip_emb_b.size();
-    flow = builder->MatMul(
-        "/value/embed/matmul", input,
-        *GetWeghtsConverter(head.ip_val_w, {embedding_size, val_channels},
-                            {1, 0}));
-    flow = builder->Add("/value/embed/add", flow,
-                        *GetWeghtsConverter(head.ip_val_b, {val_channels}));
-    flow = MakeActivation(builder, flow, "/value/embed", default_activation_);
-  } else {
-    flow = MakeConvBlock(builder, head.value, NumFilters(), val_channels, input,
-                         "/value/conv", nullptr, "", true, 1);
-  }
-  flow = builder->Reshape(
-      "/value/reshape", flow,
-      builder->AddInitializer("/const/value_shape",
-                              Int64OnnxConst({-1, val_channels * 8 * 8}, {2})));
-  flow = builder->MatMul(
-      "/value/dense1/matmul", flow,
-      *GetWeghtsConverter(head.ip1_val_w, {val_channels * 8 * 8, 128}, {1, 0}));
-  flow = builder->Add("/value/dense1/add", flow,
-                      *GetWeghtsConverter(head.ip1_val_b, {128}));
-  flow = MakeActivation(builder, flow, "/value/dense1", default_activation_);
+  std::string name = "/value";
+  std::string flow = ValueHeadBody(builder, input, name, head);
+
+  auto flow2 = flow;
+  const int val_hidden = head.ip1_val_b.size();
 
   const bool wdl = src_.format().network_format().value() ==
                    pblczero::NetworkFormat::VALUE_WDL;
   if (wdl) {
-    flow =
-        builder->MatMul("/value/dense2/matmul", flow,
-                        *GetWeghtsConverter(head.ip2_val_w, {128, 3}, {1, 0}));
-    flow = builder->Add("/value/dense2/add", flow,
+    flow = builder->MatMul(
+        name + "/dense2/matmul", flow,
+        *GetWeghtsConverter(head.ip2_val_w, {val_hidden, 3}, {1, 0}));
+    flow = builder->Add(name + "/dense2/add", flow,
                         *GetWeghtsConverter(head.ip2_val_b, {3}));
     if (!options_.no_wdl_softmax) {
       flow = builder->Softmax(options_.output_wdl, flow);
@@ -1047,14 +1067,35 @@ void Converter::MakeValueHead(pblczero::OnnxModel* onnx, OnnxBuilder* builder,
     builder->AddOutput(flow, {options_.batch_size, 3}, GetDataType());
     onnx->set_output_wdl(flow);
   } else {
-    flow =
-        builder->MatMul("/value/dense2/matmul", flow,
-                        *GetWeghtsConverter(head.ip2_val_w, {128, 1}, {1, 0}));
-    flow = builder->Add("/value/dense2/add", flow,
+    flow = builder->MatMul(
+        name + "/dense2/matmul", flow,
+        *GetWeghtsConverter(head.ip2_val_w, {val_hidden, 1}, {1, 0}));
+    flow = builder->Add(name + "/dense2/add", flow,
                         *GetWeghtsConverter(head.ip2_val_b, {1}));
     auto output = builder->Tanh(options_.output_value, flow);
     builder->AddOutput(output, {options_.batch_size, 1}, GetDataType());
     onnx->set_output_value(output);
+  }
+
+  if (weights.value_heads.contains(options_.error_head)) {
+    const MultiHeadWeights::ValueHead& error_head =
+        weights.value_heads.at(options_.error_head);
+    if (!error_head.ip_val_err_b.empty()) {
+      const int err_hidden = error_head.ip1_val_b.size();
+      if (options_.error_head != options_.value_head) {
+        name = "/error";
+        flow2 = ValueHeadBody(builder, input, name, error_head);
+      }
+      flow2 = builder->MatMul(
+          name + "/error/matmul", flow2,
+          *GetWeghtsConverter(error_head.ip_val_err_w, {err_hidden, 1},
+                              {1, 0}));
+      flow2 = builder->Add(name + "/error/add", flow2,
+                           *GetWeghtsConverter(error_head.ip_val_err_b, {1}));
+      auto error_out = builder->Sigmoid(options_.output_error, flow2);
+      builder->AddOutput(error_out, {options_.batch_size, 1}, GetDataType());
+      onnx->set_output_err(error_out);
+    }
   }
 }
 

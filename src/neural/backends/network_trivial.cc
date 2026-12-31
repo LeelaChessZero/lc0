@@ -784,6 +784,7 @@ class TrivialBackend : public Backend {
   BackendAttributes GetAttributes() const override {
     return BackendAttributes{.has_mlh = false,
                              .has_wdl = false,
+                             .has_err = false,
                              .runs_on_cpu = false,
                              .suggested_num_search_threads = 1,
                              .recommended_batch_size = recommended_batch_size_,
@@ -832,6 +833,7 @@ class TrivialBackend : public Backend {
     }
     if (result.d) *result.d = 0.0f;
     if (result.m) *result.m = 0.0f;
+    if (result.e) *result.e = 0.0f;
     if (!result.p.empty()) {
       ComputePolicy(p, info, params_, pos.legal_moves, result.p,
                     inv_softmax_temp_);

@@ -58,6 +58,7 @@ class NetworkAsBackend : public Backend {
     const NetworkCapabilities& caps = network_->GetCapabilities();
     attrs_.has_mlh = caps.has_mlh();
     attrs_.has_wdl = caps.has_wdl();
+    attrs_.has_err = caps.has_err;
     attrs_.runs_on_cpu = network_->IsCpu();
     attrs_.suggested_num_search_threads = network_->GetThreads();
     attrs_.recommended_batch_size = network_->GetMiniBatchSize();
@@ -127,6 +128,7 @@ class NetworkAsBackendComputation : public BackendComputation {
       if (result.q) *result.q = computation->GetQVal(i);
       if (result.d) *result.d = computation->GetDVal(i);
       if (result.m) *result.m = computation->GetMVal(i);
+      if (result.e) *result.e = computation->GetEVal(i);
       if (!result.p.empty()) SoftmaxPolicy(result.p, computation.get(), i);
     }
   }

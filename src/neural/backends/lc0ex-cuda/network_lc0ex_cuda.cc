@@ -68,6 +68,7 @@ constexpr std::string_view kInputValuesName = "/input/plane_values";
 constexpr std::string_view kOutputPolicyName = "/output/policy";
 constexpr std::string_view kOutputWdlName = "/output/wdl";
 constexpr std::string_view kOutputMlhName = "/output/mlh";
+constexpr std::string_view kOutputErrorName = "/output/error";
 constexpr std::size_t kNumOutputPolicy = 1858;
 constexpr std::size_t kNumWdlOutputs = 3;
 
@@ -125,6 +126,7 @@ struct ProgramSpec {
   const lc0ex::BufferInfo* output_policy;
   const lc0ex::BufferInfo* output_wdl;
   const lc0ex::BufferInfo* output_mlh;
+  const lc0ex::BufferInfo* output_error;
 };
 
 pblczero::NeuralExecutable LoadExecutableFile(const std::string& path) {
@@ -180,6 +182,8 @@ WeightsToOnnxConverterOptions MakeConverterOptions(
       backend_options.GetOrDefault<std::string>("policy_head", "vanilla");
   converter_options.value_head =
       backend_options.GetOrDefault<std::string>("value_head", "winner");
+  converter_options.error_head =
+      backend_options.GetOrDefault<std::string>("error_head", "st");
   converter_options.no_wdl_softmax = true;
 
   std::string datatype;
@@ -288,6 +292,7 @@ BackendAttributes MakeBackendAttributes(const WeightsFile& weights) {
       .has_mlh =
           format.moves_left() != pblczero::NetworkFormat::MOVES_LEFT_NONE,
       .has_wdl = format.output() == pblczero::NetworkFormat::OUTPUT_WDL,
+      .has_err = false,
       .runs_on_cpu = false,
       .suggested_num_search_threads = 2,
       .recommended_batch_size = 0,
@@ -463,13 +468,32 @@ class Lc0exCudaBackend final : public Backend {
                                           {batch_size, 1});
       }
 
+      const auto* output_error = program->FindBuffer(kOutputErrorName);
+      if (output_error) {
+        output_error = RequireProgramBuffer(*program, kOutputErrorName,
+                                            pblczero::Buffer::DATA_TYPE_F32,
+                                            {batch_size, 1});
+      }
+
       programs_.push_back({batch_size, program, input_masks, input_values,
-                           output_policy, output_wdl, output_mlh});
+                           output_policy, output_wdl, output_mlh,
+                           output_error});
     }
 
     absl::c_sort(programs_, [](const ProgramSpec& lhs, const ProgramSpec& rhs) {
       return lhs.batch_size < rhs.batch_size;
     });
+    const bool any_error = absl::c_any_of(programs_, [](const ProgramSpec& p) {
+      return p.output_error != nullptr;
+    });
+    const bool all_error = absl::c_all_of(programs_, [](const ProgramSpec& p) {
+      return p.output_error != nullptr;
+    });
+    if (any_error != all_error) {
+      throw Exception(
+          "Inconsistent error output buffers across lc0ex programs.");
+    }
+    attributes_.has_err = !programs_.empty() && all_error;
     attributes_.recommended_batch_size =
         static_cast<int>(programs_.back().batch_size);
     attributes_.maximum_batch_size =
@@ -556,6 +580,8 @@ void Lc0exCudaBackendComputation::ComputeBlocking() {
   std::vector<float> wdl(actual_batch * kNumWdlOutputs);
   std::vector<float> mlh;
   if (program.output_mlh) mlh.resize(actual_batch);
+  std::vector<float> err;
+  if (program.output_error) err.resize(actual_batch);
 
   {
     // The permit is held for the whole lifetime of the execution, so that at
@@ -583,6 +609,11 @@ void Lc0exCudaBackendComputation::ComputeBlocking() {
       execution->GetBuffer(*program.output_mlh)
           .CopyToHost(mlh_bytes, mlh_bytes.size());
     }
+    if (program.output_error) {
+      const auto err_bytes = std::as_writable_bytes(std::span<float>(err));
+      execution->GetBuffer(*program.output_error)
+          .CopyToHost(err_bytes, err_bytes.size());
+    }
   }
 
   for (std::size_t sample = 0; sample < actual_batch; ++sample) {
@@ -597,6 +628,9 @@ void Lc0exCudaBackendComputation::ComputeBlocking() {
     }
     if (entry.result.m) {
       *entry.result.m = mlh.empty() ? 0.0f : mlh[sample];
+    }
+    if (entry.result.e) {
+      *entry.result.e = err.empty() ? 0.0f : err[sample];
     }
   }
 }
