@@ -36,14 +36,13 @@
 namespace lczero {
 namespace classic {
 
-template <typename NodeT, typename GetP, typename ScaleP>
+template <typename NodeT, typename VisitT, typename GetP, typename ScaleP>
 inline void ApplyPriorDamping(const BaseSearchParams& params, NodeT* node,
-                              uint32_t parent_visits, uint32_t leader_n,
+                              VisitT parent_visits, VisitT leader_n,
                               float leader_q, float draw_score, GetP&& get_p,
                               ScaleP&& scale_p) {
   const float damp_beta = params.GetPriorDampBeta();
-  const uint32_t damp_min_n =
-      static_cast<uint32_t>(params.GetPriorDampMinVisits());
+  const VisitT damp_min_n = static_cast<VisitT>(params.GetPriorDampMinVisits());
   if (damp_beta <= 0.0f || parent_visits < 2 * damp_min_n ||
       leader_n <= damp_min_n) {
     return;
@@ -53,7 +52,7 @@ inline void ApplyPriorDamping(const BaseSearchParams& params, NodeT* node,
   const float damp_floor = params.GetPriorDampFloor();
   float damped_mass = 0.0f;
   for (NodeT* child : node->VisitedNodes()) {
-    const uint32_t cn = child->GetN();
+    const VisitT cn = child->GetN();
     if (cn <= damp_min_n) continue;
     const float dq_eff = (leader_q - child->GetQ(draw_score)) - damp_margin;
     if (dq_eff > 0.0f) {

@@ -502,7 +502,7 @@ inline float GetFpu(const SearchParams& params, const Node* node, bool is_root_n
              : -node->GetQ(-draw_score) - value * std::sqrt(visited_pol);
 }
 
-inline float ComputeCpuct(const SearchParams& params, uint32_t N,
+inline float ComputeCpuct(const SearchParams& params, float N,
                           bool is_root_node) {
   const float init = params.GetCpuct(is_root_node);
   const float k = params.GetCpuctFactor(is_root_node);
@@ -523,8 +523,8 @@ std::vector<std::string> Search::GetVerboseStats(
   const float fpu = GetFpu(params_, node, is_root, draw_score);
   const float cpuct = ComputeCpuct(params_, node->GetTotalVisits(), is_root);
   const float U_coeff =
-      cpuct * std::sqrt(std::max(node->GetChildrenVisits(), 1u));
-  std::vector<std::tuple<uint32_t, float, EdgeAndNode>> edges;
+      cpuct * std::sqrt(std::max(node->GetChildrenVisits(), 1.0f));
+  std::vector<std::tuple<float, float, EdgeAndNode>> edges;
   edges.reserve(node->GetNumEdges());
   for (const auto& edge : node->Edges()) {
     edges.emplace_back(edge.GetN(),
@@ -533,6 +533,8 @@ std::vector<std::string> Search::GetVerboseStats(
   }
   std::sort(edges.begin(), edges.end());
 
+  const bool use_uw =
+      params_.GetUseUncertaintyWeighting() && backend_attributes_.has_err;
   auto print = [](auto* oss, auto pre, auto v, auto post, auto w, int p = 0) {
     *oss << pre << std::setw(w) << std::setprecision(p) << v << post;
   };
@@ -541,7 +543,11 @@ std::vector<std::string> Search::GetVerboseStats(
     print(oss, "", label, " ", 5);
     print(oss, "(", i, ") ", 4);
     *oss << std::right;
-    print(oss, "N: ", n, " ", 7);
+    if (use_uw) {
+      print(oss, "N: ", n, " ", 9, 2);
+    } else {
+      print(oss, "N: ", static_cast<uint32_t>(std::lround(n)), " ", 7);
+    }
     print(oss, "(+", f, ") ", 2);
     print(oss, "(P: ", p * 100, "%) ", 5, p >= 0.99995f ? 1 : 2);
   };
@@ -572,6 +578,7 @@ std::vector<std::string> Search::GetVerboseStats(
   auto print_tail = [&](auto* oss, const auto* n, bool is_edge) {
     const auto sign = n == node ? -1 : 1;
     std::optional<float> v;
+    float e = 0;
     if (n && n->IsTerminal()) {
       v = n->GetQ(sign * draw_score);
     } else if (n) {
@@ -584,12 +591,21 @@ std::vector<std::string> Search::GetVerboseStats(
       }
       std::optional<EvalResult> nneval = backend_->GetCachedEvaluation(
           EvalPosition{history.GetPositions(), {}});
-      if (nneval) v = -nneval->q;
+      if (nneval) {
+        v = -nneval->q;
+        e = std::sqrt(nneval->e);
+      }
     }
     if (v) {
       print(oss, "(V: ", sign * *v, ") ", 7, 4);
+      if (backend_attributes_.has_err) {
+        print(oss, "(E: ", e, ") ", 7, 4);
+      }
     } else {
       *oss << "(V:  -.----) ";
+      if (backend_attributes_.has_err) {
+        *oss << "(E:  -.----) ";
+      }
     }
 
     if (n) {
@@ -999,7 +1015,7 @@ void Search::PopulateCommonIterationStats(classic::IterationStats* stats) {
     const float fpu =
         GetFpu(params_, root_node_, /* is_root_node */ true, draw_score);
     float max_q_plus_m = -1000;
-    uint64_t max_n = 0;
+    float max_n = 0.0f;
     bool max_n_has_max_q_plus_m = true;
     const auto m_evaluator = backend_attributes_.has_mlh
                                  ? MEvaluator(params_, root_node_)
@@ -1009,7 +1025,10 @@ void Search::PopulateCommonIterationStats(classic::IterationStats* stats) {
       const auto q = edge.GetQ(fpu, draw_score);
       const auto m = m_evaluator.GetMUtility(edge, q);
       const auto q_plus_m = q + m;
-      stats->edge_n.push_back(n);
+      stats->edge_n.push_back(
+          n > 0.0f
+              ? std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(n)))
+              : 0);
       stats->edge_wl.push_back(edge.GetWL(fpu));
       stats->edge_d.push_back(edge.GetD(0.0f));
       if (n > 0 && edge.IsTerminal() && edge.GetWL(0.0f) > 0.0f) {
@@ -1679,14 +1698,14 @@ void SearchWorker::PickNodesToExtendTask(
 
   // These 3 are 'filled on demand'.
   std::array<float, 256> current_score;
-  std::array<int, 256> current_nstarted;
+  std::array<float, 256> current_nstarted;
   auto& cur_iters = workspace->cur_iters;
   std::array<float, 256> current_p_scale;
 
   Node::Iterator best_edge;
   Node::Iterator second_best_edge;
   // Fetch the current best root node visits for possible smart pruning.
-  const int64_t best_node_n = search_->current_best_edge_.GetN();
+  const float best_node_n = search_->current_best_edge_.GetN();
 
   bool is_root_node = node == search_->root_node_;
   [[maybe_unused]] const bool starting_from_root = is_root_node;
@@ -1705,7 +1724,7 @@ void SearchWorker::PickNodesToExtendTask(
   // take base sqrt(2) logarithm of root node for large subbranch N limit. It is
   // used to split tasks.
   const unsigned large_branch_limit =
-      std::bit_width(search_->root_node_->GetN()) * 2;
+      std::bit_width<uint32_t>(search_->root_node_->GetN()) * 2;
 
   while (current_path.size() > 0) {
     assert(full_path.size() >= path.size());
@@ -1762,14 +1781,14 @@ void SearchWorker::PickNodesToExtendTask(
           (full_path.size() % 2 == 0) ? odd_draw_score : even_draw_score;
       m_evaluator.SetParent(node);
       float visited_pol = 0.0f;
-      uint32_t leader_n = 0;
+      float leader_n = 0.0f;
       float leader_q = -2.0f;
       for (Node* child : node->VisitedNodes()) {
         int index = child->Index();
         visited_pol += child->GetP();
         float q = child->GetQ(draw_score);
         current_util[index] = q + m_evaluator.GetMUtility(child, q);
-        const uint32_t cn = child->GetN();
+        const float cn = child->GetN();
         if (cn > leader_n) {
           leader_n = cn;
           leader_q = q;
@@ -1797,7 +1816,7 @@ void SearchWorker::PickNodesToExtendTask(
       const float cpuct =
           ComputeCpuct(params_, node->GetTotalVisits(), is_root_node);
       const float puct_mult =
-          cpuct * std::sqrt(std::max(node->GetChildrenVisits(), 1u));
+          cpuct * std::sqrt(std::max(node->GetChildrenVisits(), 1.0f));
       int cache_filled_idx = -1;
       int parent_max_limit = max_limit;
       int collision_left = cur_limit;
@@ -1824,11 +1843,11 @@ void SearchWorker::PickNodesToExtendTask(
             current_nstarted[idx] = cur_iters[idx].GetNStarted();
             visits_to_perform[idx] = CurrentPath(0, 0, 0, 0, idx);
           }
-          int nstarted = current_nstarted[idx];
+          float nstarted = current_nstarted[idx];
           const float util = current_util[idx];
           if (idx > cache_filled_idx) {
             current_score[idx] =
-                get_p(idx) * puct_mult / (1 + nstarted) + util;
+                get_p(idx) * puct_mult / (1.0f + nstarted) + util;
             cache_filled_idx++;
           }
           if (is_root_node) {
@@ -1874,11 +1893,11 @@ void SearchWorker::PickNodesToExtendTask(
         if (second_best_edge) {
           int estimated_visits_to_change_best = std::numeric_limits<int>::max();
           if (best_without_u < second_best) {
-            const auto n1 = current_nstarted[best_idx] + 1;
+            const auto n1 = current_nstarted[best_idx] + 1.0f;
             estimated_visits_to_change_best = static_cast<int>(
                 std::max(1.0f, std::min(get_p(best_idx) * puct_mult /
                                                 (second_best - best_without_u) -
-                                            n1 + 1,
+                                            n1 + 1.0f,
                                         1e9f)));
           }
           second_best_edge.Reset();
@@ -1929,7 +1948,7 @@ void SearchWorker::PickNodesToExtendTask(
             current_nstarted[best_idx] += new_visits;
           }
           current_score[best_idx] = get_p(best_idx) * puct_mult /
-                                        (1 + current_nstarted[best_idx]) +
+                                        (1.0f + current_nstarted[best_idx]) +
                                     current_util[best_idx];
         } else {
           // We found a collision. Remaining visits go here.
@@ -2168,7 +2187,26 @@ void SearchWorker::FetchSingleNodeResult(NodeToProcess* node_to_process) {
     }
   };
   wdl_rescale();
-  node_to_process->tt_low_node->SetNNEval(node_to_process->eval.get());
+  auto& eval = *node_to_process->eval.get();
+  if (use_uncertainty_weighting_) {
+    assert(eval.e >= 0.0f);
+    assert(eval.e <= 1.0f);
+    const float e = std::sqrt(eval.e);
+    const float t0 = params_.GetUncertaintyWeightingMidPoint();
+    const float minus_r = params_.GetUncertaintyWeightingMinusExponent();
+    const float scale = params_.GetUncertaintyWeightingScale();
+    const float y0 = params_.GetUncertaintyWeightingBase();
+    const float cap = params_.GetUncertaintyWeightingCap();
+    const float exponent = minus_r * (e - t0);
+    const float scaled = exponent < -20.0f ? scale
+                         : exponent > 20.0f
+                             ? 0.0f
+                             : scale / (1.0f + FastExp(exponent));
+    eval.e = std::min(y0 + scaled, cap);
+  } else {
+    eval.e = 1.0f;
+  }
+  node_to_process->tt_low_node->SetNNEval(&eval);
   node_to_process->tt_low_node->SortEdges();
 
   // Add NN results to node.
@@ -2201,8 +2239,8 @@ void SearchWorker::DoBackupUpdate() {
 
 bool SearchWorker::MaybeAdjustForTerminalOrTransposition(
     Node* n, const std::shared_ptr<LowNode>& nl, float& v, float& d, float& m,
-    uint32_t& n_to_fix, float& v_delta, float& d_delta, float& m_delta,
-    bool& update_parent_bounds) const {
+    float avg_weight, double& weight_to_fix, float& v_delta, float& d_delta,
+    float& m_delta, bool& update_parent_bounds) const {
   if (n->IsTerminal()) {
     v = n->GetWL();
     d = n->GetD();
@@ -2212,7 +2250,11 @@ bool SearchWorker::MaybeAdjustForTerminalOrTransposition(
   }
 
   // Use information from transposition or a new terminal.
-  if (nl->IsTransposition() || nl->IsTerminal() || n->GetN() < nl->GetN()) {
+  // Allow a small tolerance for double/float accumulation drift so
+  // non-transposed paths do not spuriously trigger transposition adjustment.
+  constexpr double kWeightEpsilon = 1e-5;
+  if (nl->IsTransposition() || nl->IsTerminal() ||
+      n->GetWeight() + avg_weight + kWeightEpsilon < nl->GetWeight()) {
     // Adapt information from low node to node by flipping Q sign, bounds,
     // result and incrementing m.
     v = -nl->GetWL();
@@ -2220,7 +2262,7 @@ bool SearchWorker::MaybeAdjustForTerminalOrTransposition(
     m = nl->GetM() + 1;
     // When starting at or going through a transposition/terminal, make sure to
     // use the information it has already acquired.
-    n_to_fix = n->GetN();
+    weight_to_fix = n->GetWeight();
     v_delta = v - n->GetWL();
     d_delta = d - n->GetD();
     m_delta = m - n->GetM();
@@ -2292,16 +2334,21 @@ void SearchWorker::DoBackupUpdateSingleNode(
   float v = 0.0f;
   float d = 0.0f;
   float m = 0.0f;
-  uint32_t n_to_fix = 0;
+  double weight_to_fix = 0.0;
   float v_delta = 0.0f;
   float d_delta = 0.0f;
   float m_delta = 0.0f;
 
+  float avg_weight =
+      use_uncertainty_weighting_ ? params_.GetUncertaintyWeightingCap() : 1.0f;
+
   // Update the low node at the start of the backup path first, but only visit
   // it the first time that backup sees it.
   if (nl && nl->GetN() == 0) {
-    nl->FinalizeScoreUpdate(nl->GetWL(), nl->GetD(), nl->GetM(),
-                            node_to_process.multivisit);
+    avg_weight = node_to_process.nn_queried ? node_to_process.eval->e : 1.0f;
+    nl->FinalizeScoreUpdate(nl->GetWL(), nl->GetD(), nl->GetM(), avg_weight);
+  } else if (nl) {
+    avg_weight = std::min<float>(nl->GetWeight(), avg_weight);
   }
 
   if (nr >= 2) {
@@ -2311,9 +2358,9 @@ void SearchWorker::DoBackupUpdateSingleNode(
     v = 0.0f;
     d = 1.0f;
     m = 1;
-  } else if (!MaybeAdjustForTerminalOrTransposition(n, nl, v, d, m, n_to_fix,
-                                                    v_delta, d_delta, m_delta,
-                                                    update_parent_bounds)) {
+  } else if (!MaybeAdjustForTerminalOrTransposition(
+                 n, nl, v, d, m, avg_weight, weight_to_fix, v_delta, d_delta,
+                 m_delta, update_parent_bounds)) {
     // If there is nothing better, use original NN values adjusted for node.
     v = -nl->GetWL();
     d = nl->GetD();
@@ -2323,9 +2370,9 @@ void SearchWorker::DoBackupUpdateSingleNode(
   // Backup V value up to a root. After 1 visit, V = Q.
   for (auto it = path.crbegin(); it != path.crend();
        /* ++it in the body */) {
-    n->FinalizeScoreUpdate(v, d, m, node_to_process.multivisit);
-    if (n_to_fix > 0 && !n->IsTerminal()) {
-      n->AdjustForTerminal(v_delta, d_delta, m_delta, n_to_fix);
+    n->FinalizeScoreUpdate(v, d, m, avg_weight);
+    if (weight_to_fix > 0 && !n->IsTerminal()) {
+      n->AdjustForTerminal(v_delta, d_delta, m_delta, weight_to_fix);
     }
 
     // Stop delta update on repetition "terminal" and propagate a draw above
@@ -2337,7 +2384,9 @@ void SearchWorker::DoBackupUpdateSingleNode(
       d = 1.0f;
       m = nm + 1;
     }
-    if (n->IsRepetition()) n_to_fix = 0;
+    if (n->IsRepetition()) {
+      weight_to_fix = 0.0;
+    }
 
     // Nothing left to do without ancestors to update.
     if (++it == path.crend()) break;
@@ -2353,27 +2402,27 @@ void SearchWorker::DoBackupUpdateSingleNode(
       v = pl->GetWL();
       d = pl->GetD();
       m = pl->GetM();
-      n_to_fix = 0;
+      weight_to_fix = 0.0;
     }
-    pl->FinalizeScoreUpdate(v, d, m, node_to_process.multivisit);
-    if (n_to_fix > 0) {
-      pl->AdjustForTerminal(v_delta, d_delta, m_delta, n_to_fix);
+    pl->FinalizeScoreUpdate(v, d, m, avg_weight);
+    if (weight_to_fix > 0) {
+      pl->AdjustForTerminal(v_delta, d_delta, m_delta, weight_to_fix);
     }
 
     bool old_update_parent_bounds = update_parent_bounds;
     // Try setting parent bounds except the root or those already terminal.
     update_parent_bounds =
         update_parent_bounds && p != search_->root_node_ && !pl->IsTerminal() &&
-        MaybeSetBounds(p, m, &n_to_fix, &v_delta, &d_delta, &m_delta);
+        MaybeSetBounds(p, m, &weight_to_fix, &v_delta, &d_delta, &m_delta);
 
     // Q will be flipped for opponent.
     v = -v;
     v_delta = -v_delta;
     m++;
 
-    MaybeAdjustForTerminalOrTransposition(p, pl, v, d, m, n_to_fix, v_delta,
-                                          d_delta, m_delta,
-                                          update_parent_bounds);
+    MaybeAdjustForTerminalOrTransposition(p, pl, v, d, m, avg_weight,
+                                          weight_to_fix, v_delta, d_delta,
+                                          m_delta, update_parent_bounds);
 
     // Update the stats.
     // Best move.
@@ -2405,7 +2454,7 @@ void SearchWorker::DoBackupUpdateSingleNode(
       std::max(search_->max_depth_, (uint16_t)node_to_process.path.size());
 }
 
-bool SearchWorker::MaybeSetBounds(Node* p, float m, uint32_t* n_to_fix,
+bool SearchWorker::MaybeSetBounds(Node* p, float m, double* weight_to_fix,
                                   float* v_delta, float* d_delta,
                                   float* m_delta) const {
   auto losing_m = 0.0f;
@@ -2453,8 +2502,8 @@ bool SearchWorker::MaybeSetBounds(Node* p, float m, uint32_t* n_to_fix,
   } else if (lower == upper) {
     // Search can stop at the parent if the bounds can't change anymore, so make
     // it terminal preferring shorter wins and longer losses.
-    *n_to_fix = p->GetN();
-    assert(*n_to_fix > 0);
+    *weight_to_fix = p->GetWeight();
+    assert(*weight_to_fix > 0);
     pl->MakeTerminal(
         upper, (upper == GameResult::BLACK_WON ? std::max(losing_m, m) : m),
         prefer_tb ? Terminal::Tablebase : Terminal::EndOfGame);
