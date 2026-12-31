@@ -37,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -329,8 +330,10 @@ class RknnComputation final : public BackendComputation {
 
     computed_ = true;
 
+    std::vector<float> input_nhwc(kInputSize);
     for (const Entry& entry : entries_) {
-      ComputeOne(entry);
+      std::fill(input_nhwc.begin(), input_nhwc.end(), 0.0f);
+      ComputeOne(entry, input_nhwc);
     }
   }
 
@@ -350,10 +353,8 @@ class RknnComputation final : public BackendComputation {
     ~OutputsGuard() { rknn_outputs_release(context, count, outputs); }
   };
 
-  void ComputeOne(const Entry& entry) {
+  void ComputeOne(const Entry& entry, std::span<float> input_nhwc) {
     // Convert Lc0's NCHW planes into RKNN's NHWC layout.
-    std::vector<float> input_nhwc(kInputSize, 0.0f);
-
     for (size_t plane_idx = 0; plane_idx < entry.input.size(); ++plane_idx) {
       const InputPlane& plane = entry.input[plane_idx];
 
@@ -366,7 +367,7 @@ class RknnComputation final : public BackendComputation {
     rknn_input input{};
     input.index = 0;
     input.buf = input_nhwc.data();
-    input.size = static_cast<uint32_t>(input_nhwc.size() * sizeof(float));
+    input.size = static_cast<uint32_t>(input_nhwc.size_bytes());
     input.pass_through = 0;
     input.type = RKNN_TENSOR_FLOAT32;
     input.fmt = RKNN_TENSOR_NHWC;
