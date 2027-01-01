@@ -79,6 +79,9 @@ class BackendComputation {
  public:
   virtual ~BackendComputation() = default;
   virtual size_t UsedBatchSize() const = 0;
+  // How many more inputs fit without increasing the padded batch size.
+  // Zero means the batch is full. nullopt means no padding information.
+  virtual std::optional<int> GetBatchPadding() const { return std::nullopt; }
   enum AddInputResult {
     ENQUEUED_FOR_EVAL = 0,    // Will be computed during ComputeBlocking();
     FETCHED_IMMEDIATELY = 1,  // Was in cache, the result is already populated.

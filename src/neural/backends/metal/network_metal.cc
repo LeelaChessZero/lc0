@@ -176,6 +176,13 @@ MetalNetwork::MetalNetwork(const WeightsFile& file, const OptionsDict& options)
                   value_head, precision == "fp16", max_batch_size_);
 }
 
+std::optional<int> MetalNetwork::GetBatchPadding(int batch_size) const {
+  // forwardEval splits at max_batch_size_. Only the last chunk has padding.
+  const int tail = batch_size % max_batch_size_;
+  if (tail == 0) return 0;
+  return builder_->paddedBatchSize(tail) - tail;
+}
+
 void MetalNetwork::forwardEval(InputsOutputs* io, int batchSize) {
   // An MPSGraphExecutable must not run on two threads at once.
   std::lock_guard<std::mutex> lock(lock_);

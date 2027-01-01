@@ -28,6 +28,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "proto/net.pb.h"
@@ -125,6 +126,10 @@ class Network {
   virtual bool IsCpu() const { return false; }
   virtual int GetMiniBatchSize() const { return 256; }
   virtual int GetPreferredBatchStep() const { return 1; }
+  // Extra inputs that fit in the padding of this batch, if known.
+  virtual std::optional<int> GetBatchPadding(int /*batch_size*/) const {
+    return std::nullopt;
+  }
   virtual ~Network() = default;
 };
 

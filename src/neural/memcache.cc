@@ -111,6 +111,9 @@ class MemCacheComputation : public BackendComputation {
   size_t UsedBatchSize() const override {
     return wrapped_computation_->UsedBatchSize();
   }
+  std::optional<int> GetBatchPadding() const override {
+    return wrapped_computation_->GetBatchPadding();
+  }
   virtual AddInputResult AddInput(const EvalPosition& pos,
                                   EvalResultPtr result) override {
     assert(pos.legal_moves.size() == result.p.size() || result.p.empty());

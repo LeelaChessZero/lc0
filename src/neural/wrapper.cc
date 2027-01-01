@@ -104,6 +104,9 @@ class NetworkAsBackendComputation : public BackendComputation {
       : backend_(backend), entries_(backend_->attrs_.maximum_batch_size) {}
 
   size_t UsedBatchSize() const override { return entries_.size(); }
+  std::optional<int> GetBatchPadding() const override {
+    return backend_->network_->GetBatchPadding(UsedBatchSize());
+  }
 
   AddInputResult AddInput(const EvalPosition& pos,
                           EvalResultPtr result) override {

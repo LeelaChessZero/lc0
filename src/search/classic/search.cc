@@ -2040,20 +2040,24 @@ void SearchWorker::MaybePrefetchIntoCache() {
   // If there are requests to NN, but the batch is not full, try to prefetch
   // nodes which are likely useful in future.
   if (search_->stop_.load(std::memory_order_acquire)) return;
-  if (computation_->UsedBatchSize() > 0 &&
-      static_cast<int>(computation_->UsedBatchSize()) <
-          params_.GetMaxPrefetchBatch()) {
-    history_.Trim(search_->played_history_.GetLength());
-    SharedMutex::SharedLock lock(search_->nodes_mutex_);
-    PrefetchIntoCache(
-        search_->root_node_,
-        params_.GetMaxPrefetchBatch() - computation_->UsedBatchSize(), false);
+  const int batch_size = computation_->UsedBatchSize();
+  int budget = params_.GetMaxPrefetchBatch() - batch_size;
+  if (batch_size == 0 || budget <= 0) return;
+
+  const auto padding = computation_->GetBatchPadding();
+  if (padding) {
+    budget = std::min(budget, *padding);
+    if (budget <= 0) return;
   }
+  history_.Trim(search_->played_history_.GetLength());
+  SharedMutex::SharedLock lock(search_->nodes_mutex_);
+  PrefetchIntoCache(search_->root_node_, budget, false, padding.has_value());
 }
 
 // Prefetches up to @budget nodes into cache. Returns number of nodes
 // prefetched.
-int SearchWorker::PrefetchIntoCache(Node* node, int budget, bool is_odd_depth) {
+int SearchWorker::PrefetchIntoCache(Node* node, int budget, bool is_odd_depth,
+                                    bool limit_to_padding) {
   const float draw_score = search_->GetDrawScore(is_odd_depth);
   if (budget <= 0) return 0;
 
@@ -2119,7 +2123,7 @@ int SearchWorker::PrefetchIntoCache(Node* node, int budget, bool is_odd_depth) {
     }
 
     auto edge = scores[i].second;
-    // Last node gets the same budget as prev-to-last node.
+    // The last child reuses the previous child's budget.
     if (i != scores.size() - 1) {
       // Sign of the score was flipped for sorting, so flip it back.
       const float next_score = -scores[i + 1].first;
@@ -2133,10 +2137,13 @@ int SearchWorker::PrefetchIntoCache(Node* node, int budget, bool is_odd_depth) {
       } else {
         budget_to_spend = budget;
       }
+    } else if (limit_to_padding) {
+      // The previous child may have used some of the remaining slots.
+      budget_to_spend = std::min(budget_to_spend, budget);
     }
     history_.Append(edge.GetMove());
-    const int budget_spent =
-        PrefetchIntoCache(edge.node(), budget_to_spend, !is_odd_depth);
+    const int budget_spent = PrefetchIntoCache(edge.node(), budget_to_spend,
+                                               !is_odd_depth, limit_to_padding);
     history_.Pop();
     budget -= budget_spent;
     total_budget_spent += budget_spent;
