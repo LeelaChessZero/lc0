@@ -401,7 +401,8 @@ class SearchWorker {
   };
 
   NodeToProcess PickNodeToExtend(int collision_limit);
-  int PrefetchIntoCache(Node* node, int budget, bool is_odd_depth);
+  int PrefetchIntoCache(Node* node, int budget, bool is_odd_depth,
+                        bool limit_to_padding);
   void DoBackupUpdateSingleNode(const NodeToProcess& node_to_process);
   // Returns whether a node's bounds were set based on its children.
   bool MaybeSetBounds(Node* p, float m, int* n_to_fix, float* v_delta,

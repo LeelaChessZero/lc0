@@ -53,6 +53,8 @@ class MetalNetworkBuilder {
              Activations& activations, std::string& policy_head,
              std::string& value_head, bool fp16, int max_batch_size);
 
+  int paddedBatchSize(int batchSize) const;
+
   void forwardEval(float* values, uint64_t* masks, int batchSize,
                    std::vector<float*> output_mems);
 

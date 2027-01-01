@@ -321,6 +321,12 @@ void MetalNetworkBuilder::build(int kInputPlanes, MultiHeadWeights& weights, Inp
     }
 }
 
+int MetalNetworkBuilder::paddedBatchSize(int batchSize) const
+{
+    Lc0NetworkGraph * graph = (__bridge Lc0NetworkGraph *)graph_;
+    return static_cast<int>([graph paddedBatchSize:batchSize]);
+}
+
 void MetalNetworkBuilder::forwardEval(float * inputs, uint64_t * masks, int batchSize, std::vector<float *> output_mems)
 {
     @autoreleasepool {

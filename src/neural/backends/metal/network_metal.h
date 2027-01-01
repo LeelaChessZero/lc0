@@ -145,6 +145,8 @@ class MetalNetwork : public Network {
     return std::min(Network::GetMiniBatchSize(), max_batch_size_);
   }
 
+  std::optional<int> GetBatchPadding(int batch_size) const override;
+
  private:
   NetworkCapabilities capabilities_{
       pblczero::NetworkFormat::INPUT_CLASSICAL_112_PLANE,
