@@ -85,11 +85,11 @@ class RoundRobinBackend : public Backend {
       child_opts.Set<std::string>(SharedBackendParams::kBackendOptionsId,
                                   child_opts_str);
 
-      backends_.emplace_back(std::make_unique<ChildBackend>(ChildBackend{
+      backends_.emplace_back(ChildBackend{
           BackendManager::Get()->CreateFromName(child_backend, child_opts),
-          child_backend, child_opts_str}));
+          child_backend, child_opts_str});
 
-      auto attributes = backends_.back()->backend_->GetAttributes();
+      auto attributes = backends_.back().backend_->GetAttributes();
       if (backends_.size() == 1) {
         attributes_ = attributes;
       } else {
@@ -114,10 +114,10 @@ class RoundRobinBackend : public Backend {
     for (auto& child : backends_) {
       OptionsDict child_opts(&options);
       child_opts.Set<std::string>(SharedBackendParams::kBackendId,
-                                  child->backend_name_);
+                                  child.backend_name_);
       child_opts.Set<std::string>(SharedBackendParams::kBackendOptionsId,
-                                  child->backend_opts_str_);
-      if (child->backend_->UpdateConfiguration(child_opts) == NEED_RESTART) {
+                                  child.backend_opts_str_);
+      if (child.backend_->UpdateConfiguration(child_opts) == NEED_RESTART) {
         return NEED_RESTART;
       }
     }
@@ -126,15 +126,13 @@ class RoundRobinBackend : public Backend {
 
   std::unique_ptr<BackendComputation> CreateComputation() override {
     const long long val = ++counter_;
-    return backends_[val % backends_.size()]->backend_->CreateComputation();
+    return backends_[val % backends_.size()].backend_->CreateComputation();
   }
 
   BackendAttributes GetAttributes() const override { return attributes_; }
 
-  ~RoundRobinBackend() {}
-
  private:
-  std::vector<std::unique_ptr<ChildBackend>> backends_;
+  std::vector<ChildBackend> backends_;
   std::atomic<long long> counter_;
   BackendAttributes attributes_;
 
