@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "cuda_common.h"
@@ -3165,14 +3166,19 @@ template class ValueHead<__nv_bfloat16>;
 #endif
 
 // Misc error handling stuff.
+static void ReportError(const std::string& library, const char* text,
+                        const char* file, int line) {
+  // With the path of the file it can have any length.
+  const std::string message = library + " error: " + text + " (" + file + ":" +
+                              std::to_string(line) + ") ";
+  CERR << message;
+  throw Exception(message);
+}
+
 #ifdef USE_CUDNN
 void CudnnError(cudnnStatus_t status, const char* file, const int& line) {
   if (status != CUDNN_STATUS_SUCCESS) {
-    char message[128];
-    sprintf(message, "CUDNN error: %s (%s:%d) ", cudnnGetErrorString(status),
-            file, line);
-    CERR << message;
-    throw Exception(message);
+    ReportError("CUDNN", cudnnGetErrorString(status), file, line);
   }
 }
 #endif
@@ -3211,21 +3217,13 @@ const char* CublasGetErrorString(cublasStatus_t status) {
 
 void CublasError(cublasStatus_t status, const char* file, const int& line) {
   if (status != CUBLAS_STATUS_SUCCESS) {
-    char message[128];
-    sprintf(message, "CUBLAS error: %s (%s:%d) ", CublasGetErrorString(status),
-            file, line);
-    CERR << message;
-    throw Exception(message);
+    ReportError("CUBLAS", CublasGetErrorString(status), file, line);
   }
 }
 
 void CudaError(cudaError_t status, const char* file, const int& line) {
   if (status != cudaSuccess) {
-    char message[128];
-    sprintf(message, BACKEND_NAME " error: %s (%s:%d) ", cudaGetErrorString(status),
-            file, line);
-    CERR << message;
-    throw Exception(message);
+    ReportError(BACKEND_NAME, cudaGetErrorString(status), file, line);
   }
 }
 
