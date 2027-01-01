@@ -571,7 +571,7 @@ if get_option('build_backends')
   endif
   if (get_option('cudnn') or get_option('plain_cuda')) and cu_dart.found() and cu_blas.found() and nvcc_ok
     cuda_deps = [cu_blas, cu_dart]
-    cuda_files = ['src/neural/backends/cuda/layers.cc']
+    cuda_files = ['src/neural/backends/cuda/layers.cc', net_pb]
     if get_option('cudnn') and cu_dnn.found()
       cuda_deps += cu_dnn
       cuda_files += 'src/neural/backends/cuda/network_cudnn.cc'
@@ -729,7 +729,8 @@ if get_option('build_backends')
     hipcc_io_args = ['-c', '@INPUT@', '-o', '@OUTPUT@']
 
     hip_files = ['src/neural/backends/cuda/layers.cc',
-                  'src/neural/backends/cuda/network_cuda.cc']
+                 'src/neural/backends/cuda/network_cuda.cc',
+                 net_pb]
 
     hip_files += custom_target('hip fp32 code',
       input : 'src/neural/backends/cuda/common_kernels.cu',
@@ -797,7 +798,7 @@ if get_option('build_backends')
     onnx_includes = [include_directories(onnx_inc_dir, is_system: true)]
     cc.has_header('onnxruntime_cxx_api.h', required: true,
                   include_directories: onnx_includes)
-    onnx_files = ['src/neural/backends/onnx/network_onnx.cc']
+    onnx_files = ['src/neural/backends/onnx/network_onnx.cc', net_pb, onnx_pb]
     onnx_conf = configuration_data()
     if cc.has_header('dml_provider_factory.h', required: false,
                      include_directories: onnx_includes)
