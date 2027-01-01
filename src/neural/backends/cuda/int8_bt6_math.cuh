@@ -175,6 +175,16 @@ __device__ __forceinline__ void async_wait() {
     asm volatile("cp.async.wait_group 0;" : : : "memory");
   }
 }
+// The 128 bytes at p have been read for the last time: until they are written
+// again nobody asks for them. The L2 cache holds only so much that differs from
+// the memory (about a third of it); what is beyond that it writes back, also
+// what nobody needs any more. That was the greater part of all traffic to the
+// memory.
+__device__ __forceinline__ void discard_line(const void* p) {
+  if constexpr (kCpAsync) {
+    asm volatile("discard.global.L2 [%0], 128;" : : "l"(p) : "memory");
+  }
+}
 
 }  // namespace int8
 }  // namespace NS_BACKEND

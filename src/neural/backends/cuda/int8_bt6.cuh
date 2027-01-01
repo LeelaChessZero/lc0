@@ -284,8 +284,8 @@ __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
     for (int n = 0; n < 5; ++n) {
 #pragma unroll
       for (int k = 0; k < 2; ++k) {
-        f[n][k] =
-            own_scale * (1.0f / kBt6AttackUnit) * __half2float(attack[n][k]);
+        f[n][k] = __fmul_rn(__fmul_rn(own_scale, 1.0f / kBt6AttackUnit),
+                            __half2float(attack[n][k]));
         f[n][2 + k] =
             __fmaf_rn(f[n][k], -kMagic, __half2float(attack[n][2 + k]));
       }
@@ -375,10 +375,13 @@ __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
   // from -45 to 115; kTop holds larger ones.
   constexpr float kShift = 48.0f;
   constexpr float kTop = 120.0f;
-  const float scale_s = s.x * s.y * factors.y;
-  const float base = kMagic * (scale_s + doors.scale_e);
-  const float base_m = 1.0f - kMagic * doors.scale_m;
-  const float base_g = factors.x - kMagic * doors.scale_g;
+  // Where the order of products or a fused operation matters it is said
+  // explicitly, here and below: otherwise the compiler decides, for each round
+  // anew, and the last bits with it.
+  const float scale_s = __fmul_rn(__fmul_rn(s.x, s.y), factors.y);
+  const float scale_se = __fadd_rn(scale_s, doors.scale_e);
+  const float base_m = __fmaf_rn(-kMagic, doors.scale_m, 1.0f);
+  const float base_g = __fmaf_rn(-kMagic, doors.scale_g, factors.x);
   // The table's values for the squares j = 8 n + 2 quad and the next, a rank
   // each.
   const int file = 7 - r + 2 * quad;
@@ -462,7 +465,8 @@ __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
       for (int k = 0; k < 2; ++k) {
         float l = __fmaf_rn(__int_as_float(sums[n][e * 2 + k]), scale_s,
                             k == 0 ? adds.x : adds.y);
-        l = __fmaf_rn(__int_as_float(em[k * 2]), doors.scale_e, l) - base;
+        l = __fmaf_rn(__int_as_float(em[k * 2]), doors.scale_e, l);
+        l = __fmaf_rn(-kMagic, scale_se, l);
         const float m =
             __fmaf_rn(__int_as_float(em[k * 2 + 1]), doors.scale_m, base_m);
         l = fminf(__fmaf_rn(l, m, -kShift), kTop);
@@ -494,7 +498,8 @@ __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
     top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 1));
     top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 2));
     top = fmaxf(top, 1e-37f);
-    p_scale[t][e] = top * fast_rcp(fmaxf(total, 1e-37f)) * (1.0f / 255.0f);
+    p_scale[t][e] = __fmul_rn(__fmul_rn(top, fast_rcp(fmaxf(total, 1e-37f))),
+                              1.0f / 255.0f);
     const float inv = 255.0f * fast_rcp(top);
 #pragma unroll
     for (int n = 0; n < 8; n += 2) {
@@ -506,6 +511,9 @@ __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
 
   async_wait();
   __syncthreads();
+  // Q, K, V and the gate of the block's heads have been read.
+  static_assert(4 * kBlockPart == kBt6Warps * 32 * 128);
+  discard_line(parts + threadIdx.x / 128 * kPart + threadIdx.x % 128 * 128);
   // P V. The B fragments want words of V over four squares j, a transposing
   // ldmatrix gives such of two j and two channels.
   int out[2][2][2][4];  // [which 16 rows][16 channels][the even or odd of them]

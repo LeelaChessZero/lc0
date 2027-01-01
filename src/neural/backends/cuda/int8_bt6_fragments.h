@@ -90,11 +90,12 @@ struct Bt6AttentionFragments {
       d[48] = g_b[h] * 0.5f;
       d[49] = node / std::sqrt(32.0f);
       for (int k = 0; k < 225; ++k) {
-        float s = 0.0f;
-        for (int c = 0; c < 16; ++c) s += pair_w[h * 16 + c] * z0[k * 16 + c];
+        double s = 0.0;  // in float the last bit depends on the compiler
+        for (int c = 0; c < 16; ++c)
+          s += double(pair_w[h * 16 + c]) * z0[k * 16 + c];
         half* row = &offset[(h * 15 + k / 15) * 32];
         const int file = 14 - k % 15;
-        row[file] = __float2half(s * node);
+        row[file] = __float2half(float(s * node));
         if (file > 0) row[16 + file - 1] = row[file];
       }
       for (int k = 0; k < 4; ++k) {

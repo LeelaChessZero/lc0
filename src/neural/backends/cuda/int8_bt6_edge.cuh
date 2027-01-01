@@ -118,6 +118,7 @@ __global__ __launch_bounds__(256) void bt6_edge_in_kernel(
 #pragma unroll
   for (int k = 0; k < 4; ++k) copyAs<uint4>(x + (k * 32 + lane) * 8, &ev[k]);
   __syncwarp();
+  discard_line(logits + static_cast<size_t>(lane) * 4096);
 
   // The new e for the channels r, r + 8 (rows) and the squares j = 8 n + 2 q,
   // + 1.
@@ -306,6 +307,12 @@ __global__ __launch_bounds__(128) void bt6_triplet_kernel(
       }
     }
     __syncthreads();
+    // 32 KB of v and 8 KB of a have been read.
+    discard_line(v + slice + threadIdx.x * 64);
+    discard_line(v + slice + (128 + threadIdx.x) * 64);
+    if (threadIdx.x < 64) {
+      discard_line((side == 0 ? a_in : a_out) + own + threadIdx.x * 64);
+    }
     if (side == 1) {
       // The softmax of a_out[k][i] over k. A thread has the squares i = lane
       // and lane + 32 and 16 squares k.
@@ -349,6 +356,7 @@ __global__ __launch_bounds__(128) void bt6_triplet_kernel(
         copyAs<uint4>(&sm.raw[(k * 128 + threadIdx.x) * 8], &g[k]);
       }
       __syncthreads();
+      if (threadIdx.x < 64) discard_line(gate_out + own + threadIdx.x * 64);
 #pragma unroll
       for (int c = 0; c < 2; ++c) {
         float all = 0.0f;
@@ -503,6 +511,16 @@ __global__ __launch_bounds__(256, 1) void bt6_edge_out_kernel(
     bias[k] = *reinterpret_cast<const float2*>(w.ffn_bias + k * 8 + q * 2);
   }
   __syncthreads();
+  // The block's part of t has been read: of each slice and square i 32 squares
+  // j, two lines.
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int line = k * 256 + threadIdx.x;
+    const int i = line / 2 % 64;
+    discard_line(t + (static_cast<size_t>(line / 128) * 4096 + i * 64 +
+                      (i / 32 ^ off) * 32 + line % 2 * 16) *
+                         4);
+  }
 
   float top[4] = {};
 #pragma unroll
