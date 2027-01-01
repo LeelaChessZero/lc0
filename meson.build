@@ -1214,6 +1214,12 @@ if get_option('gtest')
     include_directories: includes, link_with: lc0_lib, dependencies: gtest
   ), args: '--gtest_output=xml:fp16.xml', timeout: 90)
 
+  test('Fp4File',
+    executable('fp4_file_test', 'src/neural/backends/cuda/fp4_file_test.cc',
+               'src/neural/backends/cuda/fp4_file.cc',
+    include_directories: includes, link_with: lc0_lib, dependencies: gtest
+  ), args: '--gtest_output=xml:fp4_file.xml', timeout: 90)
+
   test('HashCat',
     executable('hashcat_test', 'src/utils/hashcat_test.cc',
     include_directories: includes, link_with: lc0_lib, dependencies: gtest
