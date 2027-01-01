@@ -1956,11 +1956,13 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   // shape(k)[-1] = depth
   float factor = 1.0f / sqrt((float)depth);
 
+  DataType* attn_out = buffer2;
 #ifdef USE_CUTLASS
   if (use_fused_mha_) {
-    // TODO: check if we need skip in a different tensor than same tensor as
-    // output!
-    fusedMHA<DataType>(buffer2, mha_q, mha_k, mha_v,
+    // Write attention output to buffer1 so it never aliases the smolgen
+    // bias (skip) held in buffer2.
+    attn_out = buffer1;
+    fusedMHA<DataType>(attn_out, mha_q, mha_k, mha_v,
                        has_smolgen_ ? buffer2 : nullptr, N, encoder_heads_,
                        depth, stream);
   } else
@@ -2034,21 +2036,22 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
         N * encoder_heads_);
   }
 
-  // #final dense layer (mha_dense), buffer2 -> buffer1
+  // #final dense layer (mha_dense), attn_out -> dense_out
+  DataType* dense_out = (attn_out == buffer2) ? buffer1 : buffer2;
   {
     const int num_inputs = d_model;
     const int num_outputs = embedding_op_size_;
     const int batch = N * 64;
     cublasXgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
                 num_inputs, 1.0f, (const DataType*)mha_dense_w, num_inputs,
-                buffer2, num_inputs, 0.0f, buffer1, num_outputs);
+                attn_out, num_inputs, 0.0f, dense_out, num_outputs);
   }
 
   // LN1: skip connection and layer normalization (also bias add of prev gemm)
-  // buffer1/in_out_tensor -> scratch
-  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, buffer1, mha_dense_b,
-                      in_out_tensor, ln1_gammas, ln1_betas, default_eps_,
-                      alpha_, ACTIVATION_NONE, stream);
+  // dense_out/in_out_tensor -> scratch
+  LayerNorm<DataType>(N * 64, embedding_op_size_, scratch, dense_out,
+                      mha_dense_b, in_out_tensor, ln1_gammas, ln1_betas,
+                      default_eps_, alpha_, ACTIVATION_NONE, stream);
 
   // #FFN dense 1, scratch -> in_out_tensor
   {
@@ -2288,11 +2291,13 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
     embedding_ffn_size_ = weights.ip_emb_ffn.dense2_b.size();
     embedding_ffn_dff_ = weights.ip_emb_ffn.dense1_b.size();
   } else {
-    size_t size = 64 * kNumPosEncodingChannels * sizeof(float);
-    ReportCUDAErrors(cudaMalloc(&pos_encoding_, size));
+    constexpr int kNumElements = 64 * kNumPosEncodingChannels;
     ReportCUDAErrors(
-        cudaMemcpy(scratch, kPosEncoding, size, cudaMemcpyHostToDevice));
-    copyTypeConverted(pos_encoding_, (float*)scratch, size, 0);
+        cudaMalloc(&pos_encoding_, kNumElements * sizeof(DataType)));
+    ReportCUDAErrors(cudaMemcpy(scratch, kPosEncoding,
+                                kNumElements * sizeof(float),
+                                cudaMemcpyHostToDevice));
+    copyTypeConverted(pos_encoding_, (float*)scratch, kNumElements, 0);
   }
 
   if (has_gating_) {
@@ -2503,13 +2508,14 @@ template <typename DataType>
 ValueHead<DataType>::ValueHead(BaseLayer<DataType>* ip,
                                const MultiHeadWeights::ValueHead& weights,
                                void* scratch, bool attention_body, bool wdl,
-                               ActivationFunction act, int /*max_batch_size*/,
-                               bool use_gemm_ex)
+                               bool wdl_err, ActivationFunction act,
+                               int /*max_batch_size*/, bool use_gemm_ex)
     : BaseLayer<DataType>(weights.ip_val_b.size(), 8, 8, ip),
       embedding_size_(attention_body ? weights.ip_val_b.size()
                                      : weights.value.biases.size()),
       value_hidden_size_(weights.ip1_val_b.size()),
       wdl_(wdl),
+      wdl_err_(wdl_err),
       attention_body_(attention_body),
       act_(act) {
   if (attention_body_) {
@@ -2526,8 +2532,13 @@ ValueHead<DataType>::ValueHead(BaseLayer<DataType>* ip,
   allocAndUpload<DataType>(&ip1_val_w_, weights.ip1_val_w, scratch);
   allocAndUpload<DataType>(&ip1_val_b_, weights.ip1_val_b, scratch);
 
-  allocAndUpload<DataType>(&ip2_val_w_, weights.ip2_val_w, scratch);
-  allocAndUpload<DataType>(&ip2_val_b_, weights.ip2_val_b, scratch);
+  if (!wdl_err_) {
+    allocAndUpload<DataType>(&ip2_val_w_, weights.ip2_val_w, scratch);
+    allocAndUpload<DataType>(&ip2_val_b_, weights.ip2_val_b, scratch);
+  } else {
+    allocAndUpload<DataType>(&ip_val_err_w_, weights.ip_val_err_w, scratch);
+    allocAndUpload<DataType>(&ip_val_err_b_, weights.ip_val_err_b, scratch);
+  }
 }
 
 template <typename DataType>
@@ -2538,8 +2549,13 @@ ValueHead<DataType>::~ValueHead() {
   }
   ReportCUDAErrors(cudaFree(ip1_val_w_));
   ReportCUDAErrors(cudaFree(ip1_val_b_));
-  ReportCUDAErrors(cudaFree(ip2_val_w_));
-  ReportCUDAErrors(cudaFree(ip2_val_b_));
+  if (!wdl_err_) {
+    ReportCUDAErrors(cudaFree(ip2_val_w_));
+    ReportCUDAErrors(cudaFree(ip2_val_b_));
+  } else {
+    ReportCUDAErrors(cudaFree(ip_val_err_w_));
+    ReportCUDAErrors(cudaFree(ip_val_err_b_));
+  }
 }
 
 template <typename DataType>
@@ -2581,7 +2597,7 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
                              num_outputs, act_, stream);
   }
 
-  {
+  if (!wdl_err_) {
     // Value dense 2
     const int num_inputs = value_hidden_size_;
     const int num_outputs = wdl_ ? 3 : 1;
@@ -2594,6 +2610,17 @@ void ValueHead<DataType>::Eval(int N, DataType* output, const DataType* input,
     addVectors(layer_out, layer_out, ip2_val_b_, num_outputs * batch,
                num_outputs * batch, num_outputs,
                wdl_ ? ACTIVATION_NONE : ACTIVATION_TANH, stream);
+  } else {
+    // Value error dense
+    const int num_inputs = value_hidden_size_;
+    const int num_outputs = 1;
+    const int batch = N;
+    cublasXgemm<DataType>(cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch,
+                          num_inputs, 1.0f, (const DataType*)ip_val_err_w_,
+                          num_inputs, (DataType*)scratch, num_inputs, 0.0f,
+                          output, num_outputs);
+    addVectors(output, output, ip_val_err_b_, N, N, 1, ACTIVATION_SIGMOID,
+               stream);
   }
 }
 

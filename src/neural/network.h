@@ -64,6 +64,7 @@ class NetworkComputation {
   // Returns Q value of @sample.
   virtual float GetQVal(int sample) const = 0;
   virtual float GetDVal(int sample) const = 0;
+  virtual float GetEVal(int /*sample*/) const { return 0; }
   // Returns P value @move_id of @sample.
   virtual float GetPVal(int sample, int move_id) const = 0;
   virtual float GetMVal(int sample) const = 0;
@@ -86,6 +87,7 @@ struct NetworkCapabilities {
   pblczero::NetworkFormat::InputFormat input_format;
   pblczero::NetworkFormat::OutputFormat output_format;
   pblczero::NetworkFormat::MovesLeftFormat moves_left;
+  bool has_err = false;
   // TODO expose information of whether GetDVal() is usable or always zero.
 
   // Combines capabilities by setting the most restrictive ones. May throw
@@ -102,6 +104,7 @@ struct NetworkCapabilities {
                       std::to_string(other.output_format));
     }
     if (!other.has_mlh()) moves_left = pblczero::NetworkFormat::MOVES_LEFT_NONE;
+    has_err &= other.has_err;
   }
 
   bool has_mlh() const {

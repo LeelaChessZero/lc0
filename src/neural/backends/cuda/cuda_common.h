@@ -88,5 +88,25 @@ void CudaError(cudaError_t status, const char* file, const int& line);
 
 inline int DivUp(int a, int b) { return (a + b - 1) / b; }
 
+#if !defined(USE_HIP)
+// Turing GPUs all report compute capability 7.5, but only the TU102/TU104/
+// TU106 based ones have tensor cores. The TU116/TU117 based ones (GTX 16xx,
+// MX450/MX550, Quadro T1000/T2000, T400-T1200) don't, and tensor op math on
+// them works but is very very slow (likely because the system emulates it).
+// CUDA can't be queried for tensor cores, but the L2 cache size tells them
+// apart: full TU116 and TU117 dies have 1.5 MB and 1 MB, while TU10x products
+// have at least 3 MB (512 KB per 32-bit memory channel, 192-bit bus or wider).
+// The SM count would work too, but under CUDA MPS it reports the client's
+// limit rather than the physical count. Other GPUs with compute capability
+// 7.0+ are assumed to have tensor cores, as before.
+inline bool GpuHasTensorCores(const cudaDeviceProp& prop) {
+  if (prop.major < 7) return false;
+  if (prop.major == 7 && prop.minor == 5 && prop.l2CacheSize <= 1536 * 1024) {
+    return false;
+  }
+  return true;
+}
+#endif
+
 }  // namespace cudnn_backend
 }  // namespace lczero

@@ -2446,10 +2446,12 @@ AttentionBody<DataType>::AttentionBody(const MultiHeadWeights& weights,
     embedding_ffn_size_ = weights.ip_emb_ffn.dense2_b.size();
     embedding_ffn_dff_ = weights.ip_emb_ffn.dense1_b.size();
   } else {
-    size_t size = 64 * kNumPosEncodingChannels * sizeof(float);
-    pos_encoding_ = (DataType *)sycl::malloc_device(size, sycl_queue_);
-    sycl_queue_.memcpy(scratch, kPosEncoding, size);
-    copyTypeConverted(pos_encoding_, (float*)scratch, size, sycl_queue_);
+    constexpr int kNumElements = 64 * kNumPosEncodingChannels;
+    pos_encoding_ = (DataType*)sycl::malloc_device(
+        kNumElements * sizeof(DataType), sycl_queue_);
+    sycl_queue_.memcpy(scratch, kPosEncoding, kNumElements * sizeof(float));
+    copyTypeConverted(pos_encoding_, (float*)scratch, kNumElements,
+                      sycl_queue_);
   }
 
   if (has_gating_) {
