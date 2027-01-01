@@ -25,950 +25,729 @@
 #  terms of the respective license agreement, the licensors of this
 #  Program grant you additional permission to convey the resulting work.
 
+from __future__ import annotations
+
 import argparse
+import contextlib
 import os
 import re
 import sys
-from typing import Any
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterator, NoReturn, TextIO
 
-VARINT_TYPES = {
-    "int32": "std::int32_t",
-    "int64": "std::int64_t",
-    "uint32": "std::uint32_t",
-    "uint64": "std::uint64_t",
-    "sint32": "std::uint32_t",
-    "sint64": "std::uint64_t",
-    "bool": "bool",
+
+# --- Scalar & wire-type metadata -------------------------------------------
+
+
+@dataclass(frozen=True)
+class ScalarInfo:
+    cpp_type: str
+    wire_type: int
+    is_float: bool = False
+    is_zigzag: bool = False
+    is_bytes: bool = False
+
+    @property
+    def var_type(self) -> str:
+        return "std::string" if self.is_bytes else self.cpp_type
+
+
+SCALARS: dict[str, ScalarInfo] = {
+    "int32": ScalarInfo("std::int32_t", 0),
+    "int64": ScalarInfo("std::int64_t", 0),
+    "uint32": ScalarInfo("std::uint32_t", 0),
+    "uint64": ScalarInfo("std::uint64_t", 0),
+    "sint32": ScalarInfo("std::uint32_t", 0, is_zigzag=True),
+    "sint64": ScalarInfo("std::uint64_t", 0, is_zigzag=True),
+    "bool": ScalarInfo("bool", 0),
+    "fixed64": ScalarInfo("std::uint64_t", 1),
+    "sfixed64": ScalarInfo("std::int64_t", 1),
+    "double": ScalarInfo("double", 1, is_float=True),
+    "fixed32": ScalarInfo("std::uint32_t", 5),
+    "sfixed32": ScalarInfo("std::int32_t", 5),
+    "float": ScalarInfo("float", 5, is_float=True),
+    "string": ScalarInfo("std::string_view", 2, is_bytes=True),
+    "bytes": ScalarInfo("std::string_view", 2, is_bytes=True),
 }
 
-FIXED64_TYPES = {
-    "fixed64": "std::uint64_t",
-    "sfixed64": "std::int64_t",
-    "double": "double",
+WIRE_TYPES: dict[int, tuple[str, str, str]] = {
+    0: ("SetVarInt", "AppendVarInt", "std::uint64_t"),
+    1: ("SetInt64", "AppendInt64", "std::uint64_t"),
+    2: ("SetString", "AppendString", "std::string_view"),
+    5: ("SetInt32", "AppendInt32", "std::uint32_t"),
 }
-FIXED32_TYPES = {
-    "fixed32": "std::uint32_t",
-    "sfixed32": "std::int32_t",
-    "float": "float",
-}
-BYTES_TYPES = {
-    "string": "std::string_view",
-    "bytes": "std::string_view",
-}
-ZIGZAG_TYPES = set(["sint32", "sint64"])
-FLOAT_TYPES = set(["float", "double"])
 
-TYPES = {**VARINT_TYPES, **FIXED32_TYPES, **FIXED64_TYPES, **BYTES_TYPES}
+FIELD_LABELS = frozenset({"optional", "required", "repeated"})
+MAX_FIELD_NUMBER = 536870911
 
-RESERVED_WORDS = [
-    "enum",
-    "message",
-    "optional",
-    "package",
-    "repeated",
-    "required",
-    "reserved",
-    "syntax",
-    "to",
-] + list(TYPES.keys())
 
-GRAMMAR = (
-    [(r"%s\b" % x, x) for x in RESERVED_WORDS]
-    + [("\\" + x, x) for x in "=;{}.,[]"]
-    + [
-        (r"/\*.*?\*/", None),  # /* Comment */
-        (r"//.*?$", None),  # // Comment
-        (r"\s+", None),  # Whitespace
-        (r"$", "EOF"),
-        (r'"((?:[^"\\]|\\.)*)"', "string"),
-        (
-            r"[-+]?(?:[0-9]*\.[0-9]+(?:[eE][-+]?[0-9]+)?|[0-9]+[eE][-+]?[0-9]+)",
-            "fnumber",
-        ),
-        (r"[-+]?\d+", "number"),
-        (r"(\w+)", "identifier"),
-    ]
+# --- Lexer -----------------------------------------------------------------
+
+TOKEN_RE = re.compile(
+    r"(?P<SKIP>/\*.*?\*/|//[^\n]*|\s+)"
+    r'|(?P<STRING>"(?:[^"\\]|\\.)*")'
+    r"|(?P<FLOAT>[-+]?(?:\d*\.\d+(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+))"
+    r"|(?P<INT>[-+]?\d+)"
+    r"|(?P<IDENT>[A-Za-z_]\w*)"
+    r"|(?P<SYM>[=;{}.,\[\]])"
+    r"|(?P<MISMATCH>.)",
+    re.DOTALL,
 )
 
-ALLOWED_ATTRIBUTES = {
-    "default",
-}
+
+@dataclass(frozen=True)
+class Token:
+    kind: str
+    value: str
+    pos: int
 
 
 class Lexer:
-    def __init__(self, text):
-        self.text = text
-        self.grammar = [(re.compile(x, re.S + re.M), y) for x, y in GRAMMAR]
-        self.cur_token = None
-        self.cur_offset = 0
+    def __init__(self, text: str, filename: str = "<input>") -> None:
+        self.text, self.filename, self._idx = text, filename, 0
+        self._tokens: list[Token] = []
+        for m in TOKEN_RE.finditer(text):
+            kind = m.lastgroup or ""
+            if kind == "SKIP":
+                continue
+            if kind == "MISMATCH":
+                self.error(f"Unparseable token [{text[m.start():m.start() + 10]}...]", m.start())
+            val = m.group()
+            self._tokens.append(Token(val if kind == "SYM" else kind, val, m.start()))
+        self._tokens.append(Token("EOF", "", len(text)))
 
-    def Pick(self):
-        """Picks the last token in queue. Doesn't advance the queue."""
-        if self.cur_token is None:
-            self.cur_token = self.NextToken()
-        return self.cur_token
+    def peek(self) -> Token:
+        return self._tokens[self._idx]
 
-    def Consume(self, expected_token, value=None, group=0):
-        """Gets the token from the queue and advances the queue.
+    def consume(self, kind: str, value: str | None = None) -> Token:
+        tok = self._tokens[self._idx]
+        if tok.kind != kind or (value is not None and tok.value != value):
+            expected = value if value is not None else kind
+            self.error(f"Expected [{expected}], got [{tok.kind}] ({tok.value!r})", tok.pos)
+        self._idx += 1
+        return tok
 
-        If @expected_token if of wrong type, or @value is not equal to regexes
-        @group, throws an error.
-        """
-        token, match = self.Pick()
-        if expected_token != token:
-            self.Error(f"Expected token type [{expected_token}], got [{token}]")
-        if value is not None and value != match.group(group):
-            self.Error("Expected value [%s]" % value)
-        self.cur_offset = match.span()[1]
-        self.cur_token = None
-        return match
-
-    def NextToken(self):
-        """Reads the stream and returns the next token.
-
-        (which is not whitespace or comment)
-        """
-        while True:
-            token, match = self.NextTokenOrWhitespace()
-            if token is None:
-                self.cur_offset = match.span()[1]
-            else:
-                return token, match
-
-    def NextTokenOrWhitespace(self):
-        """Reads the stream and returns the next token (possibly whitespace)."""
-        for r, token in self.grammar:
-            m = r.match(self.text, self.cur_offset)
-            if m:
-                return (token, m)
-        token_snippet = self.text[self.cur_offset : self.cur_offset + 10]
-        self.Error(f"Unparseable token [{token_snippet}...]")
-
-    def Error(self, text):
-        """Throws an error with context in the file read."""
-        line = self.text[: self.cur_offset].count("\n") + 1
-        line_start = self.text.rfind("\n", 0, self.cur_offset) + 1
-        line_end = self.text.find("\n", line_start)
-        if line_end == -1:
-            line_end = len(self.text)
-        sys.stderr.write("%s:\n" % text)
-        sys.stderr.write(self.text[line_start:line_end] + "\n")
-        sys.stderr.write(" " * (self.cur_offset - line_start) + "^^^\n")
-        raise ValueError(
-            "Parse error: %s at line %d column %d."
-            % (text, line, (self.cur_offset - line_start))
-        )
-
-
-def ReadIdentifierPath(lexer):
-    """Reads qualified identifier a.b.d into ['a', 'b', 'd'] list"""
-    path = []
-    while True:
-        path.append(lexer.Consume("identifier").group(0))
-        if lexer.Pick()[0] != ".":
-            return path
-        lexer.Consume(".")
-
-
-def LookupType(name, stack):
-    """Looks up the (possibly qualified) from the innermost scope first."""
-    for y in stack:
-        for x in y:
-            if x.GetName() == name[0]:
-                if len(name) == 1:
-                    return x
-                else:
-                    return LookupType(name[1:], [x.GetTypes()])
-    raise ValueError("Cannot find type: %s." % ".".join(name))
-
-
-# All *Parser classes have the following semantics:
-# * They are called with lexer as input to parse grammar from .proto file.
-# * The Generate() function writes relevant portion of .pb.h file.
-
-
-class ProtoTypeParser:
-    def __init__(self, lexer, object_stack):
-        token, match = lexer.Pick()
-        if token in TYPES:
-            self.typetype = "basic"
-            self.name = token
-            lexer.Consume(token)
-        elif token == "identifier":
-            self.name = ReadIdentifierPath(lexer)
-            self.typetype = "forward"
-        else:
-            lexer.Error("Type expected")
-
-    def LookupForwardFieldType(self, object_stack):
-        if self.IsForward():
-            typ = LookupType(self.name, object_stack)
-            self.typetype = typ.GetType()
-            self.name = [typ.GetFullName()]
-
-    def IsZigzag(self):
-        if self.typetype == "basic":
-            return self.name in ZIGZAG_TYPES
-        return False
-
-    def GetCppType(self):
-        if self.typetype == "basic":
-            return TYPES[self.name]
-        else:
-            return "_".join(self.name)
-
-    def GetVariableCppType(self):
-        if self.IsBytesType():
-            return "std::string"
-        else:
-            return self.GetCppType()
-
-    def IsEnumType(self):
-        return self.typetype == "enum"
-
-    def IsVarintType(self):
-        return self.typetype == "enum" or (
-            self.typetype == "basic" and self.name in VARINT_TYPES
-        )
-
-    def IsFixedType(self):
-        return self.typetype == "basic" and (
-            self.name in FIXED64_TYPES or self.name in FIXED32_TYPES
-        )
-
-    def IsBytesType(self):
-        return self.typetype == "basic" and self.name in BYTES_TYPES
-
-    def IsFloatType(self):
-        return self.typetype == "basic" and self.name in FLOAT_TYPES
-
-    def GetWireType(self):
-        if self.typetype == "basic":
-            if self.name in VARINT_TYPES:
-                return 0
-            if self.name in FIXED64_TYPES:
-                return 1
-            if self.name in BYTES_TYPES:
-                return 2
-            if self.name in FIXED32_TYPES:
-                return 5
-            raise ValueError("Unknown type %s" % self.name)
-        elif self.typetype == "enum":
-            return 0
-        elif self.typetype == "message":
-            return 2
-        else:
-            raise ValueError("Unknown typetype %s" % self.typetype)
-
-    def IsMessage(self):
-        return self.typetype == "message"
-
-    def IsForward(self):
-        return self.typetype == "forward"
-
-    def IsIntegralType(self):
-        if self.typetype == "basic":
-            if self.name == "double":
-                return False
-            if self.name == "float":
-                return False
-            if self.name in BYTES_TYPES:
-                return False
-            if self.name in TYPES:
-                return True
-            raise ValueError("Unknown type %s" % self.name)
-        elif self.typetype == "enum":
+    def match(self, kind: str, value: str | None = None) -> bool:
+        tok = self.peek()
+        if tok.kind == kind and (value is None or tok.value == value):
+            self._idx += 1
             return True
-        elif self.typetype == "message":
-            return False
-        else:
-            raise ValueError("Unknown typetype %s" % self.typetype)
-
-
-class ProtoFieldParser:
-    def __init__(self, lexer, object_stack):
-        token, match = lexer.Pick()
-        if token not in ["repeated", "optional", "required"]:
-            lexer.Error("repeated, optional or required expected")
-        self.category = token
-        lexer.Consume(token)
-        self.type = ProtoTypeParser(lexer, object_stack)
-        self.name = lexer.Consume("identifier")
-        lexer.Consume("=")
-        self.number = int(lexer.Consume("number").group(0))
-        self.attributes = ProtoFieldParser.ParseAttributes(lexer)
-        lexer.Consume(";")
-
-    @staticmethod
-    def ParseAttributes(lexer):
-        attributes = {}
-        token, match = lexer.Pick()
-        if token != "[":
-            return attributes
-        lexer.Consume("[")
-        while True:
-            name = lexer.Consume("identifier").group(0)
-            if name not in ALLOWED_ATTRIBUTES:
-                lexer.Error("Unknown attribute %s" % name)
-            lexer.Consume("=")
-            token, match = lexer.Pick()
-            value = None
-            if token == "string":
-                value = lexer.Consume("string").group(0)
-            elif token == "fnumber":
-                value = float(lexer.Consume("fnumber").group(0))
-            elif token == "number":
-                value = int(lexer.Consume("number").group(0))
-            else:
-                lexer.Error("Expected string or number as default value")
-            attributes[name] = value
-            token, _ = lexer.Pick()
-            if token == "]":
-                lexer.Consume("]")
-                return attributes
-            elif token == ",":
-                lexer.Consume(",")
-            else:
-                lexer.Error("Expected ']' or ','")
-
-    def IsType(self):
         return False
 
-    def LookupForwardFieldType(self, object_stack):
-        self.type.LookupForwardFieldType(object_stack)
+    def error(self, msg: str, pos: int | None = None) -> NoReturn:
+        offset = self.peek().pos if pos is None else pos
+        line = self.text.count("\n", 0, offset) + 1
+        start = self.text.rfind("\n", 0, offset) + 1
+        end = self.text.find("\n", start)
+        col = offset - start
+        src = self.text[start : len(self.text) if end == -1 else end]
+        sys.stderr.write(f"{self.filename}:{line}:{col}: {msg}:\n{src}\n{' ' * col}^^^\n")
+        raise ValueError(f"Parse error in {self.filename}: {msg} at line {line} column {col}.")
 
-    def GetParser(self):
-        name = self.name.group(0)
-        if self.type.IsMessage():
-            if self.category == "repeated":
-                return "add_%s()->MergeFromString(val)" % name
+
+# --- AST -------------------------------------------------------------------
+
+
+@dataclass
+class EnumDef:
+    name: str
+    values: list[tuple[str, int]]
+    full_name: str = ""
+    package: tuple[str, ...] = ()
+
+
+@dataclass
+class FieldDef:
+    label: str
+    type_name: str
+    name: str
+    number: int
+    default: str | None = None
+    scalar: ScalarInfo | None = None
+    resolved: MessageDef | EnumDef | None = None
+
+    @property
+    def is_message(self) -> bool:
+        return isinstance(self.resolved, MessageDef)
+
+    @property
+    def is_enum(self) -> bool:
+        return isinstance(self.resolved, EnumDef)
+
+    @property
+    def wire_type(self) -> int:
+        return self.scalar.wire_type if self.scalar is not None else (0 if self.is_enum else 2)
+
+
+@dataclass
+class MessageDef:
+    name: str
+    fields: list[FieldDef] = field(default_factory=list)
+    messages: list[MessageDef] = field(default_factory=list)
+    enums: list[EnumDef] = field(default_factory=list)
+    reserved_nums: list[int | range] = field(default_factory=list)
+    reserved_names: set[str] = field(default_factory=set)
+    full_name: str = ""
+    package: tuple[str, ...] = ()
+
+
+@dataclass
+class ProtoFile:
+    path: Path
+    package: tuple[str, ...] = ()
+    imports: list[str] = field(default_factory=list)
+    messages: list[MessageDef] = field(default_factory=list)
+    enums: list[EnumDef] = field(default_factory=list)
+    imported_files: list[ProtoFile] = field(default_factory=list)
+
+
+# --- Parser ----------------------------------------------------------------
+
+
+class Parser:
+    def __init__(self, lex: Lexer) -> None:
+        self.lex = lex
+
+    def parse_file(self, path: Path) -> ProtoFile:
+        proto, has_pkg = ProtoFile(path=path), False
+        while self.lex.peek().kind != "EOF":
+            tok = self.lex.peek()
+            if tok.kind != "IDENT":
+                self.lex.error("Expected top-level declaration")
+            if tok.value == "syntax":
+                self.lex.consume("IDENT", "syntax")
+                self.lex.consume("=")
+                if (ver := self.lex.consume("STRING").value[1:-1]) != "proto2":
+                    self.lex.error(f"Unsupported syntax {ver!r}; only 'proto2' is supported")
+                self.lex.consume(";")
+            elif tok.value == "package":
+                self.lex.consume("IDENT", "package")
+                if has_pkg:
+                    self.lex.error("Package was already defined")
+                proto.package, has_pkg = tuple(self._ident_path()), True
+                self.lex.consume(";")
+            elif tok.value == "import":
+                self.lex.consume("IDENT", "import")
+                if self.lex.peek().kind == "IDENT" and self.lex.peek().value in ("public", "weak"):
+                    self.lex.consume("IDENT")
+                proto.imports.append(self.lex.consume("STRING").value[1:-1])
+                self.lex.consume(";")
+            elif tok.value == "message":
+                proto.messages.append(self._message())
+            elif tok.value == "enum":
+                proto.enums.append(self._enum())
             else:
-                return "mutable_%s()->MergeFromString(val)" % name
+                self.lex.error(f"Unexpected top-level keyword [{tok.value}]")
+        return proto
 
-        cpp_type = self.type.GetCppType()
-        val = "NOT IMPLEMENTED!"
-        if self.type.IsVarintType():
-            val_val = "UnZigZag(val)" if self.type.IsZigzag() else "val"
-            val = "static_cast<%s>(%s)" % (cpp_type, val_val)
-        elif self.type.IsFixedType():
-            if self.type.IsFloatType():
-                val = "bit_cast<%s>(val)" % cpp_type
+    def _ident_path(self) -> list[str]:
+        parts = [self.lex.consume("IDENT").value]
+        while self.lex.match("."):
+            parts.append(self.lex.consume("IDENT").value)
+        return parts
+
+    def _enum(self) -> EnumDef:
+        self.lex.consume("IDENT", "enum")
+        name = self.lex.consume("IDENT").value
+        self.lex.consume("{")
+        values: list[tuple[str, int]] = []
+        while not self.lex.match("}"):
+            key = self.lex.consume("IDENT").value
+            self.lex.consume("=")
+            values.append((key, int(self.lex.consume("INT").value)))
+            self.lex.consume(";")
+        return EnumDef(name=name, values=values)
+
+    def _message(self) -> MessageDef:
+        self.lex.consume("IDENT", "message")
+        msg = MessageDef(name=self.lex.consume("IDENT").value)
+        self.lex.consume("{")
+        while not self.lex.match("}"):
+            tok = self.lex.peek()
+            if tok.kind != "IDENT":
+                self.lex.error("Expected field, nested type, or reserved")
+            if tok.value == "message":
+                msg.messages.append(self._message())
+            elif tok.value == "enum":
+                msg.enums.append(self._enum())
+            elif tok.value == "reserved":
+                self._reserved(msg)
+            elif tok.value in FIELD_LABELS:
+                msg.fields.append(self._field())
             else:
-                val = "static_cast<%s>(val)" % cpp_type
-        elif self.type.IsBytesType():
-            val = "val"
+                self.lex.error(f"Expected field or type, got [{tok.value}]")
+        for f in msg.fields:
+            for r in msg.reserved_nums:
+                if (isinstance(r, int) and f.number == r) or (
+                    isinstance(r, range) and f.number in r
+                ):
+                    raise ValueError(f"Field number [{f.number}] is reserved in {msg.name}.")
+            if f.name in msg.reserved_names:
+                raise ValueError(f"Field name [{f.name}] is reserved in {msg.name}.")
+        return msg
 
-        if self.category == "repeated":
-            return "%s_.emplace_back(%s)" % (name, val)
-        else:
-            return "set_%s(%s)" % (name, val)
+    def _field(self) -> FieldDef:
+        label = self.lex.consume("IDENT").value
+        type_name = ("." if self.lex.match(".") else "") + ".".join(self._ident_path())
+        name = self.lex.consume("IDENT").value
+        self.lex.consume("=")
+        number = int(self.lex.consume("INT").value)
+        default: str | None = None
+        if self.lex.match("["):
+            while True:
+                if (key := self.lex.consume("IDENT").value) != "default":
+                    self.lex.error(f"Unknown attribute [{key}]")
+                self.lex.consume("=")
+                tok = self.lex.peek()
+                if tok.kind not in ("STRING", "FLOAT", "INT", "IDENT"):
+                    self.lex.error("Expected literal as default value")
+                default = self.lex.consume(tok.kind).value
+                if self.lex.match("]"):
+                    break
+                self.lex.consume(",")
+        self.lex.consume(";")
+        return FieldDef(label=label, type_name=type_name, name=name, number=number, default=default)
 
-    def GenerateCaseClause(self, w):
-        w.Write("case %d: %s; break;" % (self.number, self.GetParser()))
-
-    def GenerateClear(self, w):
-        name = self.name.group(0)
-        if self.category == "repeated":
-            w.Write("%s_.clear();" % name)
-        else:
-            w.Write("has_%s_ = false;" % name)
-            if "default" in self.attributes:
-                w.Write("%s_ = %s;" % (name, self.attributes["default"]))
-            else:
-                w.Write("%s_ = {};" % name)
-
-    def GenerateOutput(self, w):
-        fname = {
-            0: "AppendVarInt",
-            1: "AppendInt64",
-            2: "AppendString",
-            5: "AppendInt32",
-        }
-        tname = {
-            0: "std::uint64_t",
-            1: "std::uint64_t",
-            2: "std::string_view",
-            5: "std::uint32_t",
-        }
-        wire_id = self.type.GetWireType()
-        if self.category == "repeated":
-            prefix = "for (const auto& x : %s)" % (self.name.group(0) + "_")
-            name = "x"
-        else:
-            name = self.name.group(0) + "_"
-            prefix = "if (has_%s)" % (name)
-        if self.type.IsMessage():
-            name += ".OutputAsString()"
-        elif self.type.IsFloatType():
-            name = "bit_cast<%s>(%s)" % (tname[wire_id], name)
-
-        w.Write("%s %s(%d, %s, &out);" % (prefix, fname[wire_id], self.number, name))
-
-    def GenerateJsonOutput(self, w):
-        name = self.name.group(0)
-        if self.category == "repeated":
-            prefix = "if (!%s_.empty())" % name
-            funcname = "AppendJsonRepeatedField"
-        else:
-            prefix = "if (has_%s_)" % name
-            funcname = "AppendJsonField"
-        if self.type.IsEnumType() and self.category == "repeated":
-            w.Write("%s {" % prefix)
-            w.Indent()
-            w.Write("std::vector<std::string> values;")
-            w.Write("values.reserve(%s_.size());" % name)
-            w.Write(
-                "for (const auto x : %s_) values.emplace_back(%s_Name(x));"
-                % (name, self.type.GetCppType())
-            )
-            w.Write('%s("%s", values, &first, &out);' % (funcname, name))
-            w.Unindent()
-            w.Write("}")
-            return
-        elif self.type.IsEnumType():
-            value = "%s_Name(%s_)" % (self.type.GetCppType(), name)
-        else:
-            value = name + "_"
-        w.Write('%s %s("%s", %s, &first, &out);' % (prefix, funcname, name, value))
-
-    def GenerateFunctionDeclarations(self, w):
-        name = self.name.group(0)
-        cpp_type = self.type.GetCppType()
-        var_cpp_type = self.type.GetVariableCppType()
-        if self.category == "repeated":
-            if self.type.IsMessage():
-                w.Write("%s* add_%s();" % (cpp_type, name))
-            else:
-                w.Write("void add_%s(%s val);" % (name, cpp_type))
-            # Using a vector here breaks API compatibility with the standard
-            # protobuf library, but it is more convenient.
-            w.Write("const std::vector<%s>& %s() const;" % (var_cpp_type, name))
-            w.Write("std::vector<%s>* mutable_%s();" % (var_cpp_type, name))
-            if self.type.IsMessage():
-                w.Write("const %s& %s(size_t idx) const;" % (cpp_type, name))
-                w.Write("%s* mutable_%s(size_t idx);" % (cpp_type, name))
-            else:
-                w.Write("%s %s(size_t idx) const;" % (cpp_type, name))
-            w.Write("size_t %s_size() const;" % (name))
-        else:
-            w.Write("bool has_%s() const;" % (name))
-            if self.type.IsMessage():
-                w.Write("const %s& %s() const;" % (cpp_type, name))
-            if self.type.IsMessage() or self.type.IsBytesType():
-                w.Write("%s* mutable_%s();" % (var_cpp_type, name))
-            if not self.type.IsMessage():
-                w.Write("%s %s() const;" % (cpp_type, name))
-                w.Write("void set_%s(%s val);" % (name, cpp_type))
-
-    def GenerateFunctionDefinitions(self, w, class_name):
-        name = self.name.group(0)
-        cpp_type = self.type.GetCppType()
-        var_cpp_type = self.type.GetVariableCppType()
-        if self.category == "repeated":
-            if self.type.IsMessage():
-                w.Write(
-                    "inline %s* %s::add_%s() { return &%s_.emplace_back(); }"
-                    % (cpp_type, class_name, name, name)
-                )
-            else:
-                w.Write(
-                    "inline void %s::add_%s(%s val) { %s_.emplace_back(val); }"
-                    % (class_name, name, cpp_type, name)
-                )
-            w.Write(
-                "inline const std::vector<%s>& %s::%s() const { return %s_; }"
-                % (var_cpp_type, class_name, name, name)
-            )
-            w.Write(
-                "inline std::vector<%s>* %s::mutable_%s() { return &%s_; }"
-                % (var_cpp_type, class_name, name, name)
-            )
-            if self.type.IsMessage():
-                w.Write(
-                    "inline const %s& %s::%s(size_t idx) const { return %s_[idx]; }"
-                    % (cpp_type, class_name, name, name)
-                )
-                w.Write(
-                    "inline %s* %s::mutable_%s(size_t idx) { return &%s_[idx]; }"
-                    % (cpp_type, class_name, name, name)
-                )
-            else:
-                w.Write(
-                    "inline %s %s::%s(size_t idx) const { return %s_[idx]; }"
-                    % (cpp_type, class_name, name, name)
-                )
-            w.Write(
-                "inline size_t %s::%s_size() const { return %s_.size(); }"
-                % (class_name, name, name)
-            )
-        else:
-            w.Write(
-                "inline bool %s::has_%s() const { return has_%s_; }"
-                % (class_name, name, name)
-            )
-            if self.type.IsMessage():
-                w.Write(
-                    "inline const %s& %s::%s() const { return %s_; }"
-                    % (cpp_type, class_name, name, name)
-                )
-            if self.type.IsMessage() or self.type.IsBytesType():
-                w.Write(
-                    "inline %s* %s::mutable_%s() {" % (var_cpp_type, class_name, name)
-                )
-                w.Indent()
-                w.Write("has_%s_ = true;" % (name))
-                w.Write("return &%s_;" % name)
-                w.Unindent()
-                w.Write("}")
-            if not self.type.IsMessage():
-                w.Write(
-                    "inline %s %s::%s() const { return %s_; }"
-                    % (cpp_type, class_name, name, name)
-                )
-                w.Write(
-                    "inline void %s::set_%s(%s val) {" % (class_name, name, cpp_type)
-                )
-                w.Indent()
-                w.Write("has_%s_ = true;" % name)
-                w.Write("%s_ = val;" % name)
-                w.Unindent()
-                w.Write("}")
-
-    def GenerateVariable(self, w):
-        name = self.name.group(0)
-        cpp_type = self.type.GetVariableCppType()
-        if self.category == "repeated":
-            w.Write("std::vector<%s> %s_;" % (cpp_type, name))
-        else:
-            w.Write("bool has_%s_{};" % (name))
-            if "default" in self.attributes:
-                w.Write("%s %s_{%s};" % (cpp_type, name, self.attributes["default"]))
-            else:
-                w.Write("%s %s_{};" % (cpp_type, name))
-        return
-
-
-class ProtoEnumParser:
-    def __init__(self, lexer, scope):
-        lexer.Consume("enum")
-        self.name = lexer.Consume("identifier").group(0)
-        self.values = []
-        self.scope = scope[:]
-        lexer.Consume("{")
+    def _reserved(self, msg: MessageDef) -> None:
+        self.lex.consume("IDENT", "reserved")
         while True:
-            token, match = lexer.Pick()
-            if token == "}":
-                break
-            key = lexer.Consume("identifier").group(0)
-            lexer.Consume("=")
-            value = int(lexer.Consume("number").group(0))
-            lexer.Consume(";")
-            self.values.append((key, value))
-        lexer.Consume("}")
-
-    def GetName(self):
-        return self.name
-
-    def GetFullName(self):
-        return "_".join([x.GetName() for x in self.scope] + [self.name])
-
-    def GetType(self):
-        return "enum"
-
-    def IsType(self):
-        return True
-
-    def ResolveForwardDeclarations(self, _):
-        pass
-
-    def GenerateMessageDeclarations(self, w):
-        pass
-
-    def GenerateMessageDefinitions(self, w):
-        pass
-
-    def GenerateFunctionDefinitions(self, w):
-        pass
-
-    def GenerateEnumDefinitions(self, w):
-        # Protobuf enum is mapped directly to C++ enum.
-        w.Write("enum %s : int {" % self.GetFullName())
-        w.Indent()
-        for key, value in self.values:
-            w.Write("%s_%s = %d," % (self.GetFullName(), key, value))
-        w.Unindent()
-        w.Write("};")
-        w.Write(
-            "inline std::string %s_Name(%s val) {"
-            % (self.GetFullName(), self.GetFullName())
-        )
-        w.Indent()
-        w.Write("switch (val) {")
-        w.Indent()
-        for key, _ in self.values:
-            w.Write("case %s_%s:" % (self.GetFullName(), key))
-            w.Write('  return "%s";' % key)
-        w.Unindent()
-        w.Write("};")
-        w.Write('return "%s(" + std::to_string(val) + ")";' % self.name)
-        w.Unindent()
-        w.Write("}")
-
-    def GenerateUsingDirectives(self, w):
-        w.Write("using %s = %s;" % (self.name, self.GetFullName()))
-        for key, _ in self.values:
-            w.Write("static constexpr %s %s =" % (self.name, key))
-            w.Write("    %s_%s;" % (self.GetFullName(), key))
-        w.Write(
-            "static constexpr std::array<%s,%d> %s_AllValues = {"
-            % (self.name, len(self.values), self.name)
-        )
-        w.Indent()
-        for key, _ in self.values:
-            w.Write("%s," % key)
-        w.Unindent()
-        w.Write("};")
-        # Static function to convert an enum value to its name.
-        w.Write("static std::string %s_Name(%s val) {" % (self.name, self.name))
-        w.Indent()
-        w.Write("return %s_Name(val);" % (self.GetFullName()))
-        w.Unindent()
-        w.Write("}")
-
-
-def ParseReservedFields(lexer):
-    res = set()
-    lexer.Consume("reserved")
-    while True:
-        token, match = lexer.Pick()
-        if token == "number":
-            num = int(lexer.Consume("number").group(0))
-            if lexer.Pick()[0] == "to":
-                lexer.Consume("to")
-                end = int(lexer.Consume("number").group(0))
-                res.add(range(num, end + 1))
-            else:
-                res.add(num)
-        elif token in ["identifier", "string"]:
-            res.add(lexer.Consume(token).group(1))
-        else:
-            lexer.Error("Expected number or identifier")
-        token, _ = lexer.Pick()
-        if token == ";":
-            lexer.Consume(";")
-            break
-        lexer.Consume(",")
-    return res
-
-
-class ProtoMessageParser:
-    def __init__(self, lexer, type_stack, scope):
-        type_stack[0].append(self)
-        self.reserved = set()
-        self.types = []
-        self.fields = []
-        self.scope = scope[:]
-        lexer.Consume("message")
-        self.name = lexer.Consume("identifier").group(0)
-        lexer.Consume("{")
-        while True:
-            token, match = lexer.Pick()
-            if token == "}":
-                break
-            elif token == "message":
-                ProtoMessageParser(
-                    lexer, [self.types, *type_stack], self.scope + [self]
-                )
-            elif token == "enum":
-                self.types.append(ProtoEnumParser(lexer, self.scope + [self]))
-            elif token in ["repeated", "optional", "required"]:
-                self.fields.append(ProtoFieldParser(lexer, [self.types, *type_stack]))
-            elif token == "reserved":
-                self.reserved.update(ParseReservedFields(lexer))
-            else:
-                lexer.Error("Expected field or type")
-        lexer.Consume("}")
-        self.CheckReserved()
-
-    def GetName(self):
-        return self.name
-
-    def GetFullName(self):
-        return "_".join([x.GetName() for x in self.scope] + [self.name])
-
-    def GetType(self):
-        return "message"
-
-    def IsType(self):
-        return True
-
-    def GetTypes(self):
-        return self.types
-
-    def GetFieldsGruppedByWireType(self):
-        type_to_fields = {}
-        for x in self.fields:
-            type_to_fields.setdefault(x.type.GetWireType(), []).append(x)
-        return type_to_fields
-
-    def CheckReserved(self):
-        for r in self.reserved:
-            if isinstance(r, int):
-                if any(x.number == r for x in self.fields):
-                    raise ValueError(f"Field number [{r}] is reserved.")
-            elif isinstance(r, range):
-                if any(x.number in r for x in self.fields):
-                    raise ValueError(
-                        f"Field range [{r.start} to {r.stop - 1}] is reserved."
+            tok = self.lex.peek()
+            if tok.kind == "INT":
+                start = int(self.lex.consume("INT").value)
+                if self.lex.match("IDENT", "to"):
+                    end = (
+                        MAX_FIELD_NUMBER
+                        if self.lex.match("IDENT", "max")
+                        else int(self.lex.consume("INT").value)
                     )
+                    msg.reserved_nums.append(range(start, end + 1))
+                else:
+                    msg.reserved_nums.append(start)
+            elif tok.kind in ("STRING", "IDENT"):
+                raw = self.lex.consume(tok.kind).value
+                msg.reserved_names.add(raw[1:-1] if tok.kind == "STRING" else raw)
             else:
-                if any(x.name.group(0) == r for x in self.fields):
-                    raise ValueError(f"Field name [{r}] is reserved.")
-
-    def ResolveForwardDeclarations(self, type_stack):
-        type_stack.append(self.types)
-        for x in self.types:
-            x.ResolveForwardDeclarations(type_stack)
-        for x in self.fields:
-            x.LookupForwardFieldType(type_stack)
-        type_stack.pop()
-
-    def WriteFieldParserDeclaration(self, w, wire_id, fields):
-        fname = {0: "SetVarInt", 1: "SetInt64", 2: "SetString", 5: "SetInt32"}
-        tname = {
-            0: "std::uint64_t",
-            1: "std::uint64_t",
-            2: "std::string_view",
-            5: "std::uint32_t",
-        }
-        w.Write(
-            "void %s(int field_id, %s val) final;" % (fname[wire_id], tname[wire_id])
-        )
-
-    def WriteFieldParserDefinition(self, w, wire_id, fields):
-        fname = {0: "SetVarInt", 1: "SetInt64", 2: "SetString", 5: "SetInt32"}
-        tname = {
-            0: "std::uint64_t",
-            1: "std::uint64_t",
-            2: "std::string_view",
-            5: "std::uint32_t",
-        }
-        w.Write(
-            "inline void %s::%s(int field_id, %s val) {"
-            % (self.GetFullName(), fname[wire_id], tname[wire_id])
-        )
-        w.Indent()
-        w.Write("switch (field_id) {")
-        w.Indent()
-        for field in fields:
-            field.GenerateCaseClause(w)
-        w.Unindent()
-        w.Write("}")
-        w.Unindent()
-        w.Write("}")
-
-    def GenerateUsingDirectives(self, w):
-        w.Write("using %s = %s;" % (self.name, self.GetFullName()))
-
-    def GenerateMessageDeclarations(self, w):
-        w.Write(f"class %s;" % self.GetFullName())
-        for x in self.types:
-            x.GenerateMessageDeclarations(w)
-
-    def GenerateEnumDefinitions(self, w):
-        for x in self.types:
-            x.GenerateEnumDefinitions(w)
-
-    def GenerateMessageDefinitions(self, w):
-        # Writing nested messages.
-        for x in self.types:
-            if x.GetType() == "message":
-                x.GenerateMessageDefinitions(w)
-        # Protobuf message is a C++ class.
-        w.Write("class %s final : public lczero::ProtoMessage {" % self.GetFullName())
-        w.Write(" public:")
-        w.Indent()
-        # Writing using directives.
-        for x in self.types:
-            x.GenerateUsingDirectives(w)
-        # Writing function declarations.
-        for x in self.fields:
-            w.Write("")
-            x.GenerateFunctionDeclarations(w)
-        w.Write("")
-        w.Write("std::string OutputAsString() const final;")
-        w.Write("std::string OutputAsJson() const final;")
-        w.Write("void Clear() final;")
-
-        w.Unindent()
-        w.Write("")
-        w.Write(" private:")
-        w.Indent()
-        for k, v in self.GetFieldsGruppedByWireType().items():
-            self.WriteFieldParserDeclaration(w, k, v)
-        w.Write("")
-        for x in self.fields:
-            x.GenerateVariable(w)
-        w.Unindent()
-        w.Write("};")
-        w.Write("")
-
-    def GenerateFunctionDefinitions(self, w):
-        # Writing nested messages.
-        for x in self.types:
-            if x.GetType() == "message":
-                x.GenerateFunctionDefinitions(w)
-        self.GenerateOutputAsStringFunc(w)
-        self.GenerateOutputAsJsonFunc(w)
-        self.GenerateClearFunc(w)
-        self.GenerateParserFuncs(w)
-        self.GenerateFieldAccessorFuncs(w)
-
-    def GenerateOutputAsStringFunc(self, w):
-        w.Write("inline std::string %s::OutputAsString() const {" % self.GetFullName())
-        w.Indent()
-        w.Write("std::string out;")
-        for x in sorted(self.fields, key=lambda x: x.number):
-            x.GenerateOutput(w)
-        w.Write("return out;")
-        w.Unindent()
-        w.Write("}")
-
-    def GenerateOutputAsJsonFunc(self, w):
-        w.Write("inline std::string %s::OutputAsJson() const {" % self.GetFullName())
-        w.Indent()
-        if self.fields:
-            w.Write("bool first = true;")
-        w.Write('std::string out = "{";')
-        for x in self.fields:
-            x.GenerateJsonOutput(w)
-        w.Write('out += "}";')
-        w.Write("return out;")
-        w.Unindent()
-        w.Write("}")
-
-    def GenerateClearFunc(self, w):
-        w.Write("inline void %s::Clear() {" % self.GetFullName())
-        w.Indent()
-        for x in self.fields:
-            x.GenerateClear(w)
-        w.Unindent()
-        w.Write("}")
-
-    def GenerateParserFuncs(self, w):
-        for k, v in self.GetFieldsGruppedByWireType().items():
-            self.WriteFieldParserDefinition(w, k, v)
-
-    def GenerateFieldAccessorFuncs(self, w):
-        for x in self.fields:
-            x.GenerateFunctionDefinitions(w, self.GetFullName())
-
-
-class ProtoFileParser:
-    """Root grammar of .proto file"""
-
-    def __init__(self, lexer):
-        self.package = None
-        self.types = []
-        while True:
-            token, match = lexer.Pick()
-            if token == "EOF":
+                self.lex.error("Expected number or identifier in reserved")
+            if self.lex.match(";"):
                 return
-            elif token == "syntax":
-                self.ParseSyntax(lexer)
-            elif token == "package":
-                self.ParsePackage(lexer)
-            elif token == "message":
-                self.ParseMessage(lexer)
-            elif token == "enum":
-                self.ParseEnum(lexer)
+            self.lex.consume(",")
+
+
+# --- Loader, Resolver & Topological Sort -----------------------------------
+
+
+def load_proto(
+    path: Path,
+    proto_path: Path,
+    cache: dict[Path, ProtoFile] | None = None,
+    loading: list[Path] | None = None,
+) -> ProtoFile:
+    cache, loading = ({} if cache is None else cache), ([] if loading is None else loading)
+    resolved = path.resolve()
+    if resolved in loading:
+        cycle = " -> ".join(str(p) for p in [*loading[loading.index(resolved) :], resolved])
+        raise ValueError(f"Circular import detected: {cycle}")
+    if resolved in cache:
+        return cache[resolved]
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Proto file not found: {path}")
+
+    loading.append(resolved)
+    try:
+        proto = Parser(Lexer(resolved.read_text(encoding="utf-8"), str(path))).parse_file(resolved)
+        for imp in proto.imports:
+            imp_path = proto_path / imp
+            if not imp_path.is_file():
+                raise FileNotFoundError(
+                    f"Imported proto file not found: {imp!r} (searched {imp_path})"
+                )
+            proto.imported_files.append(load_proto(imp_path, proto_path, cache, loading))
+    finally:
+        loading.pop()
+    cache[resolved] = proto
+    return proto
+
+
+def resolve_symbols(root: ProtoFile) -> None:
+    symbols: dict[tuple[str, ...], MessageDef | EnumDef] = {}
+    seen: set[Path] = set()
+
+    def reg_msg(msg: MessageDef, pkg: tuple[str, ...], prefix: tuple[str, ...]) -> None:
+        msg.package, msg.full_name = pkg, "_".join((*prefix, msg.name))
+        scope = (*pkg, *prefix, msg.name)
+        symbols[scope] = msg
+        for enum in msg.enums:
+            enum.package, enum.full_name = pkg, "_".join((*prefix, msg.name, enum.name))
+            symbols[(*scope, enum.name)] = enum
+        for sub in msg.messages:
+            reg_msg(sub, pkg, (*prefix, msg.name))
+
+    def reg_file(pf: ProtoFile) -> None:
+        if pf.path in seen:
+            return
+        seen.add(pf.path)
+        for imp in pf.imported_files:
+            reg_file(imp)
+        for enum in pf.enums:
+            enum.package, enum.full_name = pf.package, enum.name
+            symbols[(*pf.package, enum.name)] = enum
+        for msg in pf.messages:
+            reg_msg(msg, pf.package, ())
+
+    def lookup(type_name: str, scope: tuple[str, ...]) -> MessageDef | EnumDef:
+        if type_name.startswith("."):
+            if (key := tuple(type_name[1:].split("."))) in symbols:
+                return symbols[key]
+        else:
+            parts = tuple(type_name.split("."))
+            for i in range(len(scope), -1, -1):
+                if (cand := (*scope[:i], *parts)) in symbols:
+                    return symbols[cand]
+        raise ValueError(f"Cannot find type: {type_name}")
+
+    def resolve_msg(msg: MessageDef, scope: tuple[str, ...]) -> None:
+        msg_scope = (*scope, msg.name)
+        for sub in msg.messages:
+            resolve_msg(sub, msg_scope)
+        for f in msg.fields:
+            if f.type_name in SCALARS:
+                f.scalar = SCALARS[f.type_name]
             else:
-                lexer.Error("Expected message or something similar")
+                f.resolved = lookup(f.type_name, msg_scope)
 
-    def ParseSyntax(self, lexer):
-        lexer.Consume("syntax")
-        lexer.Consume("=")
-        lexer.Consume("string", "proto2", 1)
-        lexer.Consume(";")
+    reg_file(root)
+    for msg in root.messages:
+        resolve_msg(msg, root.package)
 
-    def ParsePackage(self, lexer):
-        lexer.Consume("package")
-        if self.package is not None:
-            lexer.Error("Package was already defined")
-        self.package = ReadIdentifierPath(lexer)
-        lexer.Consume(";")
 
-    def ParseMessage(self, lexer):
-        ProtoMessageParser(lexer, [self.types], [])
+def iter_messages(msgs: list[MessageDef], postorder: bool = False) -> Iterator[MessageDef]:
+    for m in msgs:
+        if not postorder:
+            yield m
+        yield from iter_messages(m.messages, postorder)
+        if postorder:
+            yield m
 
-    def ParseEnum(self, lexer):
-        self.types.append(ProtoEnumParser(lexer, []))
 
-    def Generate(self, w):
-        w.Write("// This file is AUTOGENERATED, do not edit.")
-        w.Write("#pragma once")
-        w.Write('#include "utils/protomessage.h"')
-        for x in self.package:
-            w.Write("namespace %s {" % x)
-        w.Write("")
-        w.Write("// Forward declarations.")
-        for object in self.types:
-            object.GenerateMessageDeclarations(w)
-        for object in self.types:
-            object.GenerateEnumDefinitions(w)
-        w.Write("")
-        w.Write("// Class declarations.")
-        for object in self.types:
-            object.GenerateMessageDefinitions(w)
-        w.Write("")
-        w.Write("// Function definitions.")
-        for object in self.types:
-            object.GenerateFunctionDefinitions(w)
-        for x in reversed(self.package):
-            w.Write("}  // namespace %s" % x)
+def topo_sort_messages(root: ProtoFile) -> list[MessageDef]:
+    local = list(iter_messages(root.messages, postorder=True))
+    local_ids = {id(m) for m in local}
+    state: dict[int, int] = {}
+    stack: list[MessageDef] = []
+    ordered: list[MessageDef] = []
 
-    def ResolveForwardDeclarations(self):
-        type_stack = [self.types]
-        for object in self.types:
-            object.ResolveForwardDeclarations(type_stack)
+    def visit(msg: MessageDef) -> None:
+        mid = id(msg)
+        if state.get(mid) == 2:
+            return
+        if state.get(mid) == 1:
+            idx = next(i for i, m in enumerate(stack) if id(m) == mid)
+            cycle = " -> ".join(m.full_name for m in [*stack[idx:], msg])
+            raise ValueError(f"Circular value-type message dependency: {cycle}")
+        state[mid] = 1
+        stack.append(msg)
+        for f in msg.fields:
+            if (
+                f.label != "repeated"
+                and isinstance(f.resolved, MessageDef)
+                and id(f.resolved) in local_ids
+            ):
+                visit(f.resolved)
+        stack.pop()
+        state[mid] = 2
+        ordered.append(msg)
+
+    for m in local:
+        visit(m)
+    return ordered
+
+
+# --- C++ Code Generator ----------------------------------------------------
 
 
 class Writer:
-    """A helper class for writing file line by line with indent."""
+    def __init__(self, out: TextIO) -> None:
+        self._out, self._indent = out, 0
 
-    def __init__(self, fo):
-        self.fo = fo
-        self.indent = 0
+    def line(self, *texts: str) -> None:
+        for text in texts or ("",):
+            self._out.write(f"{' ' * self._indent}{text}\n" if text else "\n")
 
-    def Indent(self):
-        self.indent += 2
+    @contextlib.contextmanager
+    def block(self, header: str = "", footer: str = "}") -> Iterator[None]:
+        if header:
+            self.line(header)
+        self._indent += 2
+        try:
+            yield
+        finally:
+            self._indent -= 2
+            if footer:
+                self.line(footer)
 
-    def Unindent(self):
-        self.indent -= 2
 
-    def Write(self, text):
-        if text:
-            self.fo.write(" " * self.indent + text + "\n")
+class CppGenerator:
+    def __init__(self, proto: ProtoFile, w: Writer) -> None:
+        self.proto, self.w = proto, w
+
+    @staticmethod
+    def _shadowed_names(msg: MessageDef) -> set[str]:
+        names = {sub.name for sub in msg.messages} | {e.name for e in msg.enums}
+        names.update(k for e in msg.enums for k, _ in e.values)
+        return names
+
+    def _cpp_type(self, f: FieldDef, msg: MessageDef) -> str:
+        if f.scalar is not None:
+            return f.scalar.cpp_type
+        assert f.resolved is not None
+        if f.resolved.package == self.proto.package and f.resolved.full_name not in self._shadowed_names(msg):
+            return f.resolved.full_name
+        prefix = f"::{'::'.join(f.resolved.package)}" if f.resolved.package else ""
+        return f"{prefix}::{f.resolved.full_name}"
+
+    def _var_type(self, f: FieldDef, msg: MessageDef) -> str:
+        return f.scalar.var_type if f.scalar is not None else self._cpp_type(f, msg)
+
+    def _default_expr(self, f: FieldDef, msg: MessageDef) -> str | None:
+        if f.default is None:
+            return None
+        return f"{self._cpp_type(f, msg)}_{f.default}" if f.is_enum else f.default
+
+    def generate(self) -> None:
+        w = self.w
+        w.line(
+            "// This file is AUTOGENERATED, do not edit.",
+            "#pragma once",
+            '#include "utils/protomessage.h"',
+        )
+        for imp in self.proto.imports:
+            w.line(f'#include "{os.path.splitext(imp)[0]}.pb.h"')
+        for ns in self.proto.package:
+            w.line(f"namespace {ns} {{")
+        w.line("", "// Forward declarations.")
+        for msg in iter_messages(self.proto.messages):
+            w.line(f"class {msg.full_name};")
+        all_enums = [*self.proto.enums]
+        for msg in iter_messages(self.proto.messages):
+            all_enums.extend(msg.enums)
+        for enum in all_enums:
+            self._emit_enum(enum)
+
+        ordered = topo_sort_messages(self.proto)
+        w.line("", "// Class declarations.")
+        for msg in ordered:
+            self._emit_class(msg)
+        w.line("", "// Function definitions.")
+        for msg in ordered:
+            self._emit_defs(msg)
+        for ns in reversed(self.proto.package):
+            w.line(f"}}  // namespace {ns}")
+
+    def _emit_enum(self, enum: EnumDef) -> None:
+        w, fn = self.w, enum.full_name
+        with w.block(f"enum {fn} : int {{", "};"):
+            for k, v in enum.values:
+                w.line(f"{fn}_{k} = {v},")
+        with w.block(f"inline std::string {fn}_Name({fn} val) {{"):
+            with w.block("switch (val) {", "};"):
+                for k, _ in enum.values:
+                    w.line(f"case {fn}_{k}:", f'  return "{k}";')
+            w.line(f'return "{enum.name}(" + std::to_string(val) + ")";')
+
+    def _emit_class(self, msg: MessageDef) -> None:
+        w = self.w
+        w.line(f"class {msg.full_name} final : public lczero::ProtoMessage {{", " public:")
+        with w.block(footer=""):
+            for sub in msg.messages:
+                w.line(f"using {sub.name} = {sub.full_name};")
+            for enum in msg.enums:
+                w.line(f"using {enum.name} = {enum.full_name};")
+                for k, _ in enum.values:
+                    w.line(f"static constexpr {enum.name} {k} =", f"    {enum.full_name}_{k};")
+                arr_hdr = (
+                    f"static constexpr std::array<{enum.name},{len(enum.values)}> "
+                    f"{enum.name}_AllValues = {{"
+                )
+                with w.block(arr_hdr, "};"):
+                    for k, _ in enum.values:
+                        w.line(f"{k},")
+                with w.block(f"static std::string {enum.name}_Name({enum.name} val) {{"):
+                    w.line(f"return {enum.full_name}_Name(val);")
+            for f in msg.fields:
+                w.line()
+                self._emit_field_decls(msg, f)
+            w.line(
+                "",
+                "std::string OutputAsString() const final;",
+                "std::string OutputAsJson() const final;",
+                "void Clear() final;",
+            )
+
+        w.line("", " private:")
+        with w.block(footer=""):
+            for wire_id in self._by_wire(msg):
+                setter, _, wtype = WIRE_TYPES[wire_id]
+                w.line(f"void {setter}(int field_id, {wtype} val) final;")
+            w.line()
+            for f in msg.fields:
+                vt = self._var_type(f, msg)
+                if f.label == "repeated":
+                    w.line(f"std::vector<{vt}> {f.name}_;")
+                else:
+                    init = self._default_expr(f, msg) or ""
+                    w.line(f"bool has_{f.name}_{{}};", f"{vt} {f.name}_{{{init}}};")
+        w.line("};", "")
+
+    def _emit_field_decls(self, msg: MessageDef, f: FieldDef) -> None:
+        w, ct, vt, n = self.w, self._cpp_type(f, msg), self._var_type(f, msg), f.name
+        if f.label == "repeated":
+            w.line(f"{ct}* add_{n}();" if f.is_message else f"void add_{n}({ct} val);")
+            w.line(f"const std::vector<{vt}>& {n}() const;")
+            w.line(f"std::vector<{vt}>* mutable_{n}();")
+            if f.is_message:
+                w.line(f"const {ct}& {n}(size_t idx) const;", f"{ct}* mutable_{n}(size_t idx);")
+            else:
+                w.line(f"{ct} {n}(size_t idx) const;")
+            w.line(f"size_t {n}_size() const;")
         else:
-            self.fo.write("\n")
+            w.line(f"bool has_{n}() const;")
+            if f.is_message:
+                w.line(f"const {ct}& {n}() const;")
+            if f.is_message or (f.scalar is not None and f.scalar.is_bytes):
+                w.line(f"{vt}* mutable_{n}();")
+            if not f.is_message:
+                w.line(f"{ct} {n}() const;", f"void set_{n}({ct} val);")
+
+    def _emit_defs(self, msg: MessageDef) -> None:
+        w, cls = self.w, msg.full_name
+        with w.block(f"inline std::string {cls}::OutputAsString() const {{"):
+            w.line("std::string out;")
+            for f in sorted(msg.fields, key=lambda x: x.number):
+                _, appender, wtype = WIRE_TYPES[f.wire_type]
+                if f.label == "repeated":
+                    prefix, expr = f"for (const auto& x : {f.name}_)", "x"
+                else:
+                    prefix, expr = f"if (has_{f.name}_)", f"{f.name}_"
+                if f.is_message:
+                    expr = f"{expr}.OutputAsString()"
+                elif f.scalar and f.scalar.is_float:
+                    expr = f"bit_cast<{wtype}>({expr})"
+                w.line(f"{prefix} {appender}({f.number}, {expr}, &out);")
+            w.line("return out;")
+
+        with w.block(f"inline std::string {cls}::OutputAsJson() const {{"):
+            if msg.fields:
+                w.line("bool first = true;")
+            w.line('std::string out = "{";')
+            for f in msg.fields:
+                if f.label == "repeated" and f.is_enum:
+                    with w.block(f"if (!{f.name}_.empty()) {{"):
+                        w.line(
+                            "std::vector<std::string> vals;",
+                            f"vals.reserve({f.name}_.size());",
+                            f"for (const auto& x : {f.name}_) vals.push_back({self._cpp_type(f, msg)}_Name(x));",
+                            f'AppendJsonRepeatedField("{f.name}", vals, &first, &out);',
+                        )
+                elif f.label == "repeated":
+                    w.line(f'if (!{f.name}_.empty()) AppendJsonRepeatedField("{f.name}", {f.name}_, &first, &out);')
+                else:
+                    val = f"{self._cpp_type(f, msg)}_Name({f.name}_)" if f.is_enum else f"{f.name}_"
+                    w.line(f'if (has_{f.name}_) AppendJsonField("{f.name}", {val}, &first, &out);')
+            w.line('out += "}";', "return out;")
+
+        with w.block(f"inline void {cls}::Clear() {{"):
+            for f in msg.fields:
+                if f.label == "repeated":
+                    w.line(f"{f.name}_.clear();")
+                else:
+                    default_val = self._default_expr(f, msg)
+                    w.line(f"has_{f.name}_ = false;", f"{f.name}_ = {default_val if default_val is not None else '{}'};")
+
+        for wire_id, fields in self._by_wire(msg).items():
+            setter, _, wtype = WIRE_TYPES[wire_id]
+            with w.block(f"inline void {cls}::{setter}(int field_id, {wtype} val) {{"):
+                with w.block("switch (field_id) {"):
+                    for f in fields:
+                        w.line(f"case {f.number}: {self._parse_expr(msg, f)}; break;")
+
+        for f in msg.fields:
+            self._emit_field_defs(msg, f)
+
+    def _parse_expr(self, msg: MessageDef, f: FieldDef) -> str:
+        if f.is_message:
+            return f"{'add' if f.label == 'repeated' else 'mutable'}_{f.name}()->MergeFromString(val)"
+        ct = self._cpp_type(f, msg)
+        if f.scalar and f.scalar.is_bytes:
+            val = "val"
+        elif f.scalar and f.scalar.is_float:
+            val = f"bit_cast<{ct}>(val)"
+        elif f.scalar and f.scalar.is_zigzag:
+            val = f"static_cast<{ct}>(UnZigZag(val))"
+        else:
+            val = f"static_cast<{ct}>(val)"
+        return f"{f.name}_.emplace_back({val})" if f.label == "repeated" else f"set_{f.name}({val})"
+
+    def _emit_field_defs(self, msg: MessageDef, f: FieldDef) -> None:
+        w, cls, ct, vt, n = self.w, msg.full_name, self._cpp_type(f, msg), self._var_type(f, msg), f.name
+        if f.label == "repeated":
+            if f.is_message:
+                w.line(f"inline {ct}* {cls}::add_{n}() {{ return &{n}_.emplace_back(); }}")
+            else:
+                w.line(f"inline void {cls}::add_{n}({ct} val) {{ {n}_.emplace_back(val); }}")
+            w.line(
+                f"inline const std::vector<{vt}>& {cls}::{n}() const {{ return {n}_; }}",
+                f"inline std::vector<{vt}>* {cls}::mutable_{n}() {{ return &{n}_; }}",
+            )
+            if f.is_message:
+                w.line(
+                    f"inline const {ct}& {cls}::{n}(size_t idx) const {{ return {n}_[idx]; }}",
+                    f"inline {ct}* {cls}::mutable_{n}(size_t idx) {{ return &{n}_[idx]; }}",
+                )
+            else:
+                w.line(f"inline {ct} {cls}::{n}(size_t idx) const {{ return {n}_[idx]; }}")
+            w.line(f"inline size_t {cls}::{n}_size() const {{ return {n}_.size(); }}")
+        else:
+            w.line(f"inline bool {cls}::has_{n}() const {{ return has_{n}_; }}")
+            if f.is_message:
+                w.line(f"inline const {ct}& {cls}::{n}() const {{ return {n}_; }}")
+            if f.is_message or (f.scalar and f.scalar.is_bytes):
+                with w.block(f"inline {vt}* {cls}::mutable_{n}() {{"):
+                    w.line(f"has_{n}_ = true;", f"return &{n}_;")
+            if not f.is_message:
+                w.line(f"inline {ct} {cls}::{n}() const {{ return {n}_; }}")
+                with w.block(f"inline void {cls}::set_{n}({ct} val) {{"):
+                    w.line(f"has_{n}_ = true;", f"{n}_ = val;")
+
+    @staticmethod
+    def _by_wire(msg: MessageDef) -> dict[int, list[FieldDef]]:
+        grouped: dict[int, list[FieldDef]] = {}
+        for f in msg.fields:
+            grouped.setdefault(f.wire_type, []).append(f)
+        return grouped
+
+
+# --- CLI -------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Compile protobuf files.")
+    parser.add_argument("input", type=str)
+    parser.add_argument("--proto_path", type=str, default=None)
+    parser.add_argument("--cpp_out", type=str, default=".")
+    args = parser.parse_args(argv)
+
+    input_path = Path(args.input)
+    proto_path = Path(args.proto_path) if args.proto_path is not None else input_path.parent
+    rel_path = os.path.relpath(input_path, proto_path)
+    dest_path = Path(args.cpp_out) / (os.path.splitext(rel_path)[0] + ".pb.h")
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    proto = load_proto(input_path, proto_path)
+    resolve_symbols(proto)
+    with dest_path.open("w", encoding="utf-8") as out:
+        CppGenerator(proto, Writer(out)).generate()
 
 
 if __name__ == "__main__":
-    # Have the same flags as protoc has.
-    parser = argparse.ArgumentParser(description="Compile protobuf files.")
-    parser.add_argument("input", type=str)
-    parser.add_argument("--proto_path", type=str)
-    parser.add_argument("--cpp_out", type=str)
-    args = parser.parse_args()
-
-    rel_path = os.path.relpath(args.input, args.proto_path)
-    dest_name = os.path.splitext(rel_path)[0] + ".pb.h"
-    dest_path = os.path.join(args.cpp_out, dest_name)
-    dest_dir = os.path.dirname(dest_path)
-    os.makedirs(dest_dir, exist_ok=True)
-
-    with open(args.input, "r") as input, open(dest_path, "w") as output:
-        proto_file = ProtoFileParser(Lexer(input.read()))
-        proto_file.ResolveForwardDeclarations()
-        writer = Writer(output)
-        proto_file.Generate(writer)
+    main()
