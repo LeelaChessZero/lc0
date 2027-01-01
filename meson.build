@@ -1,5 +1,5 @@
 # This file is part of Leela Chess Zero.
-# Copyright (C) 2018-2022 The LCZero Authors
+# Copyright (C) 2018-2026 The LCZero Authors
 #
 # Leela Chess is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -58,20 +58,6 @@ has_backends = false
 # Third party files.
 includes += include_directories('third_party', is_system: true)
 
-# Compiling protobufs.
-compile_proto = find_program('scripts/compile_proto.py')
-gen = generator(compile_proto, output: ['@BASENAME@.pb.h'],
-  arguments : [
-    '--proto_path=@CURRENT_SOURCE_DIR@',
-    '--cpp_out=@BUILD_DIR@',
-    '@INPUT@'])
-
-pb_files = [
-  'src/utils/protomessage.cc',
-  gen.process('proto/net.proto', preserve_path_from : meson.current_source_dir())
-]
-common_files += pb_files
-
 # Extract git short revision.
 short_rev = 'unknown'
 git = find_program('git', required: false)
@@ -115,19 +101,13 @@ elif get_option('malloc') != ''
   deps += cc.find_library(get_option('malloc'), required: true)
 endif
 
-# ONNX, HLO, and neural executable protobufs.
-onnx_pb = gen.process('proto/onnx.proto',
-  preserve_path_from : meson.current_source_dir())
-files += onnx_pb
-
-files += gen.process('proto/hlo.proto',
-  preserve_path_from : meson.current_source_dir())
+# Compiling protobufs.
+subdir('proto')
+common_files += net_pb
+files += [onnx_pb, hlo_pb]
 
 if get_option('lc0ex-runtime')
-  files += gen.process('proto/lc0ex.proto',
-    preserve_path_from : meson.current_source_dir())
-  files += gen.process('proto/lc0ex_metadata.proto',
-    preserve_path_from : meson.current_source_dir())
+  files += [lc0ex_pb, lc0ex_metadata_pb]
 
   cu_driver = cc.find_library('cuda', dirs: get_option('cudnn_libdirs'),
                               required: true)
@@ -173,6 +153,7 @@ common_files += [
   'src/utils/logging.cc',
   'src/utils/optionsdict.cc',
   'src/utils/optionsparser.cc',
+  'src/utils/protomessage.cc',
   'src/utils/random.cc',
   'src/utils/string.cc',
   'src/version.cc',
@@ -1115,7 +1096,7 @@ configure_file(output : 'default_backend.h',
 backend_objects = []
 
 if is_variable('cuda_files')
-  cudasl = static_library('cuda_backend', cuda_files + pb_files,
+  cudasl = static_library('cuda_backend', cuda_files,
                           cpp_args: cuda_cxxargs,
                           include_directories: cuda_includes + includes,
                           dependencies: cuda_deps, install: false,
@@ -1125,7 +1106,7 @@ if is_variable('cuda_files')
 endif
 
 if is_variable('hip_files')
-  hipsl = static_library('hip_backend', hip_files + pb_files,
+  hipsl = static_library('hip_backend', hip_files,
                          cpp_args: hip_cxxargs,
                          include_directories: hip_includes + includes,
                          dependencies: hip_deps, install: false,
@@ -1135,7 +1116,7 @@ if is_variable('hip_files')
 endif
 
 if is_variable('onnx_files')
-  onnxsl = static_library('onnx_backend', onnx_files + pb_files + onnx_pb,
+  onnxsl = static_library('onnx_backend', onnx_files,
                           include_directories: onnx_includes + includes,
                           dependencies: onnx_deps, install: false,
                           build_by_default: false)
@@ -1201,7 +1182,7 @@ if get_option('gtest')
   ), args: '--gtest_output=xml:syzygy.xml', timeout: 90)
 
   test('EncodePositionForNN',
-    executable('encoder_test', 'src/neural/encoder_test.cc', pb_files,
+    executable('encoder_test', 'src/neural/encoder_test.cc',
     include_directories: includes, link_with: lc0_lib,
     dependencies: [gtest]
   ), args: '--gtest_output=xml:encoder.xml', timeout: 90)
@@ -1209,20 +1190,19 @@ if get_option('gtest')
   test('DemuxTest',
     executable('network_demux_test',
                'src/neural/backends/network_demux_test.cc',
-               'src/neural/backends/network_demux.cc', pb_files,
+               'src/neural/backends/network_demux.cc',
     include_directories: includes, link_with: lc0_lib, dependencies: gtest),
     args: '--gtest_output=xml:network_demux.xml', timeout: 90)
 
   test('EngineTest',
     executable('engine_test', 'src/engine_test.cc', 'src/engine.cc',
-               'src/neural/memcache.cc', pb_files,
+               'src/neural/memcache.cc',
     include_directories: includes, link_with: lc0_lib, dependencies: [gtest, gmock]),
     args: '--gtest_output=xml:engine_test.xml', timeout: 90)
 
   test('InstamoveTest',
     executable('instamove_test', 'src/search/instamove/instamove_test.cc',
                'src/search/instamove/instamove.cc', 'src/search/register.cc',
-               pb_files,
     include_directories: includes, link_with: lc0_lib, dependencies: gtest),
     args: '--gtest_output=xml:instamove_test.xml', timeout: 90)
 endif
