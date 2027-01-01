@@ -665,6 +665,8 @@ if get_option('build_backends')
       )
       # nvfp4_file: BT6 with 4-bit products, for compute capability 12.0 alone.
       if nvcc_help.contains('sm_120a') and (cuda_cc == '' or cuda_cc.startswith('120'))
+        cuda_cxxargs += '-DUSE_CUDA_NVFP4'
+        cuda_files += ['src/neural/backends/cuda/network_bt6.cc', 'src/neural/backends/cuda/fp4_file.cc', 'src/neural/backends/cuda/bt6_inputs_layers.cc', 'src/neural/backends/cuda/bt6_blocks_layers.cc', 'src/neural/backends/cuda/bt6_outputs_layers.cc']
         foreach f : ['bt6_inputs', 'fp4_bt6_kernels', 'bt6_outputs']
           cuda_files += custom_target('cuda ' + f + ' code',
             input : 'src/neural/backends/cuda/' + f + '.cu',

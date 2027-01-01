@@ -39,6 +39,7 @@
 #include "int8_layers.h"
 #include "kernels.h"
 #include "layers.h"
+#include "network_bt6.h"
 #include "neural/factory.h"
 #include "neural/network_legacy.h"
 #include "neural/tables/attention_policy_map.h"
@@ -1854,6 +1855,18 @@ std::unique_ptr<Network> MakeCudaNetwork(const std::optional<WeightsFile>& w,
       throw Exception("Input embedding " +
                       NF::InputEmbeddingFormat_Name(nf.input_embedding()) +
                       " is not supported by the " BACKEND_NAME " backend.");
+  }
+  // nvfp4_file=<file>: BT6 with 4-bit products, a network of its own (INT8.md).
+  if (options.Exists<std::string>("nvfp4_file")) {
+#ifdef USE_CUDA_NVFP4
+    if (nf.network() == NF::NETWORK_ATTENTIONBODY_V2) {
+      CheckBt6Format(weights);
+      return MakeBt6Network(weights, options);
+    }
+#endif
+    throw Exception(
+        "nvfp4_file needs a BT6 network and a build for compute capability "
+        "12.0.");
   }
   return std::make_unique<CudaNetwork<DataType>>(weights, options);
 }

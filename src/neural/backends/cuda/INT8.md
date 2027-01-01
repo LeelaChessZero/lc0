@@ -166,3 +166,107 @@ block then stay in the L2 cache.
 
 Against FP32 on 2,000 positions the KL divergence of the policy is 3.5e-4 (median
 1.4e-4), and the mean error of the value 0.003.
+
+# BT6 networks with 4 bits
+
+`--backend-opts=nvfp4_file=<file>` evaluates a BT6 network with products of 4
+bits. The file has the rounded weights of just this network; without the option
+the network is evaluated in FP16 or with `int8=true` as above. A path with other
+characters than letters, digits and `/ . _ -` stands in quotes:
+`nvfp4_file="C:/nets/BT6.nvfp4"`. It needs a GPU with compute capability 12.0
+(RTX 50 series, RTX PRO Blackwell) and a build with CUDA 12.8 or newer for it.
+
+It is a network of its own (`network_bt6.cc`), which shares with `int8=true` the
+attention, the edge stream and the feed-forward network of the input embedding.
+Everything else has other kernels. The result of a position does not depend on
+its batch.
+
+**The format.** A value is code x scale x factor. The codes (E2M1) are 0, 1/2, 1,
+3/2, 2, 3, 4 and 6 with a sign. Each block of 16 neighbouring channels has a
+scale (UE4M3), which the tensor cores apply themselves, and each output of a layer
+a factor, which the end of the kernel applies. An instruction makes twice as many
+products as in INT8 for 15% more energy, and the operands are 0.56 of the bytes.
+Of a block of activations the largest value becomes 6.
+
+**The file.** The rounding error of such a value is 8 to 9%, against 1 to 2% in
+INT8. So the rounding of the weights decides how much of the network is left. In
+the file (`Fp4File`) are weights whose errors make up for each other where the
+outputs would feel them, and a factor for each output that restores its size:
+rounding makes values smaller on average, and the network minds a common factor
+more than noise.
+
+| BT6-1024x24x32h-swa-7000000 against FP16, 2,000 positions | KL of the policy | value, rms error |
+|---|---|---|
+| `int8=true` | 3.5e-4 | 0.008 |
+| `nvfp4_file` | 6.0e-3 | 0.025 |
+
+`backendbench` with this network on the RTX PRO 6000 Blackwell, nodes per second:
+
+| batch | 8 | 16 | 24 | 32 | 48 | 64 | 128 |
+|---|---|---|---|---|---|---|---|
+| `int8=true` | | | | 13,400 | | 16,000 | 16,400 |
+| `nvfp4_file` | | | | 18,100 | | 22,900 | 24,000 |
+| `nvfp4_file`, `--threads=4` | 21,000 | 25,400 | 26,600 | 26,900 | 26,700 | 26,200 | 23,500 |
+
+**No kernels for the norms.** Before a large product stands the norm of the
+residual stream r. A kernel for it would read r once more and make the GPU wait.
+Instead the kernel that adds to r packs the input of the next product at once. It
+sees only 128 of the 1024 channels, so it does not know the mean m and the
+standard deviation s of a row. But
+
+    norm(r) = (r - m) / s = mu + something small,
+
+where mu, the mean over many positions, is by far the larger part. What is packed is
+r - m' - s' mu with guesses m' and s' from the row before the addition (the file
+has two numbers for each norm), and the kernel leaves its parts of the sums of the
+row behind. The product then knows s, multiplies its sums by 1 / s and adds
+(s' / s - 1) W mu. The error of m' is not made up for: it costs a KL of 3e-5.
+
+## Before and after the blocks
+
+With the usual kernels these are 50 small ones, most of them one after the other.
+
+**The first two layers of the embedding** are linear, and the first, 768 inputs
+and 32,768 outputs, reads only which piece is where. So both together are a sum of
+rows of a table, one for each piece on the board, and of the second layer's own
+rows for the planes that are set on a square. The table has 768 + 104 rows of 64 x
+1024 values, in INT8 with a scale for each output: 57 MB. A batch of a search has
+about 120 different pieces on squares, and each row is read once for 64 positions:
+as the product of a matrix of zeros and ones, which a warp makes from bits, with
+the rows.
+
+**The board.** The attack graph, the list of the pairs with channels, the seed of
+the edge stream in FP16 and INT8 and the pair stream's part of the policy come
+from one kernel, which reads the bits of the planes. It runs beside the embedding,
+on the SMs that this leaves.
+
+**The heads** share one layer: their embeddings are one product. The policy's
+logits for the squares i and j are a bilinear form of their embeddings,
+
+    (Q e_i + p) . (K e_j + k) / sqrt(d) = e_i M e_j + a . e_j + b . e_i + c,
+
+and the weighted sum of several policy heads (`policy_blend_*`) is one such form
+too. So any blend costs one product with a 512 x 512 matrix. The value, its error
+(`GetEVal()`, if the network has it) and moves left are computed beside it.
+Without options for the heads the policy is that of `grill` with 0.5685 of
+`optimistic`, which plays best with the network above.
+
+## Batches at the same time
+
+Computations that run at the same time have a lane each: memory, streams and CUDA
+graphs of their own. The first step of a batch starts at once; its blocks begin
+when the batch that was launched before has done four of its own. So one batch
+hides the small kernels before and after the blocks of another, and the GPU stays
+full with small batches: four of 24 are as fast as two of 64.
+
+**The L2 cache** keeps only about a third of its size as data that differ from the
+memory, and writes back what is beyond, also what nobody needs any more. So the
+kernels tell it which lines have been read for the last time, and the arrays of
+the blocks lie side by side in the part of the cache that keeps what it is told to
+(up to 80 positions; larger batches do without).
+
+**Small batches.** Tiles of 256 x 128 leave SMs without work when only few
+positions are on the GPU. Then the products have tiles of 128 x 128 or 128 x 64.
+
+**Copies** from and to the host are kernels that read and write its memory, so all
+of a graph stays on one engine of the GPU.
