@@ -44,6 +44,7 @@
 // channels add comes from a list of them (Bt6PairList).
 #pragma once
 
+#include "neural/backends/cuda/fp4_math.cuh"
 #include "neural/backends/cuda/int8_attention.cuh"
 #include "neural/backends/cuda/int8_bt6.h"
 #include "neural/backends/cuda/int8_bt6_math.cuh"
@@ -173,10 +174,34 @@ struct Doors {
   }
 };
 
+// The 32 channels of a head for a row as NVFP4: two blocks d, of which each
+// lane of the row's four has v[4 d] to v[4 d + 3], the channels 4 (lane % 4) to
+// 4 (lane % 4) + 3, and the largest magnitude of these in top. st: 16 bytes for
+// the codes of the row.
+__device__ __forceinline__ void store_fp4_blocks(const float (&v)[8],
+                                                 const float (&top)[2],
+                                                 int head, size_t row, int M,
+                                                 uint8_t* scales, int8_t* st) {
+  const int quad = threadIdx.x % 4;
+  const uint32_t two =
+      fp4::scale_pair(fp4::scale_of_quad(top[0]), fp4::scale_of_quad(top[1]));
+  if (quad == 0) {
+    *reinterpret_cast<uint16_t*>(scales + fp4::scale_place(M, row, head * 2)) =
+        static_cast<uint16_t>(two);
+  }
+#pragma unroll
+  for (int d = 0; d < 2; ++d) {
+    const float inv = fast_rcp(fp4::scale_value(two >> d * 8 & 255u));
+    const float* x = &v[d * 4];
+    *reinterpret_cast<uint16_t*>(st + d * 8 + quad * 2) =
+        fp4::code_pairs({x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv});
+  }
+}
+
 // codes [M, 1024], scale [8, M]: the block-scaled INT8 form of out - mu, the
 // input of the output projection. logits, if not null: L as FP16 [positions,
-// heads, 64, 64].
-template <bool kLogits>
+// heads, 64, 64]. kFp4: codes and scale are those of an Fp4Tensor (fp4_bt6.h).
+template <bool kLogits, bool kFp4 = false>
 __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
     const Bt6Heads heads, const Bt6PairList list,
     const uint32_t* __restrict__ edge, const float* __restrict__ edge_scale,
@@ -562,8 +587,10 @@ __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
       const float f = p_scale[t][e] * s.z;
       const float f0 = f * -kMagic;
       float top = 0.0f;
+      float block_top[2];
 #pragma unroll
       for (int d = 0; d < 2; ++d) {
+        if constexpr (kFp4) top = 0.0f;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
           const int8_t code = static_cast<int8_t>(g[d * 2 + e] >> k * 8);
@@ -574,6 +601,14 @@ __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
           v[t][e][d * 4 + k] = z;
           top = fmaxf(top, fabsf(z));
         }
+        block_top[d] = top;
+      }
+      if constexpr (kFp4) {
+        store_fp4_blocks(v[t][e], block_top, head,
+                         position * kTokens + (side + 2 * t) * 16 + e * 8 + r,
+                         M, reinterpret_cast<uint8_t*>(scale),
+                         &sm.codes[warp][(t * 16 + e * 8 + r) * 16]);
+        continue;
       }
       top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 1));
       top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 2));
@@ -582,6 +617,13 @@ __global__ __launch_bounds__(kBt6Warps * 32, 1) void bt6_attention_kernel(
                   __float_as_uint(top));
       }
     }
+  }
+  if constexpr (kFp4) {
+    __syncwarp();
+    const int row = (side + 2 * (lane / 16)) * 16 + lane % 16;
+    copyAs<uint4>(codes + Fp4CodePlace(M, position * kTokens + row, head * 32),
+                  sm.codes[warp] + lane * 16);
+    return;
   }
   __syncthreads();
   int8_t* st = sm.codes[warp];

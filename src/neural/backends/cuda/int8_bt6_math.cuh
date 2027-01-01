@@ -146,6 +146,14 @@ __device__ __forceinline__ void put_word(uint8_t* st, int v, int q,
   reinterpret_cast<uint32_t*>(st)[v / 32 * 128 + q * 32 + (v % 32 ^ q * 8)] =
       word;
 }
+// The same for v = first * 8 + e * 32 + n with first and n below 8. So the
+// address is a number of the lane and a constant.
+__device__ __forceinline__ void put_word(uint8_t* st, int first, int e, int n,
+                                         int q, uint32_t word) {
+  reinterpret_cast<uint32_t*>(
+      st)[first / 4 * 128 + q * 32 + (first % 4 ^ q) * 8 + (e * 128 + n)] =
+      word;
+}
 __device__ __forceinline__ void take_vector(const uint8_t* st, int i,
                                             uint32_t (&x)[4]) {
   const int w = threadIdx.x % 32 / 8;

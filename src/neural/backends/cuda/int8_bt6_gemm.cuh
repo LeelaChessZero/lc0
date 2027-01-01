@@ -234,7 +234,7 @@ __device__ __forceinline__ void store_head(const Part& v, int row0, int col0,
 
 // The heads = x @ w^T + bias for row-scaled x, with tiles of 256 rows and 128
 // columns, two heads for each warp.
-__global__ __launch_bounds__(256, 1) void gemm_heads_large_kernel(
+static __global__ __launch_bounds__(256, 1) void gemm_heads_large_kernel(
     const int8_t* __restrict__ A, const int8_t* __restrict__ B,
     const float* __restrict__ scale_A, const float* __restrict__ scale_B,
     const half* __restrict__ bias, int M, int N, int K, const Bt6Heads out) {
@@ -359,7 +359,7 @@ __device__ __forceinline__ void stage_gated_int8(const Part& v, int row0,
   }
 }
 
-__global__ __launch_bounds__(256, 1) void gemm_gated_int8_kernel(
+static __global__ __launch_bounds__(256, 1) void gemm_gated_int8_kernel(
     const int8_t* __restrict__ A, const int8_t* __restrict__ B,
     const float* __restrict__ scale_A, const float* __restrict__ scale_B,
     const half* __restrict__ bias, int M, int N, int K,
