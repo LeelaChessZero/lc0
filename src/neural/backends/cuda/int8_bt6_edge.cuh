@@ -593,27 +593,6 @@ __global__ __launch_bounds__(256, 1) void bt6_edge_out_kernel(
 }
 constexpr int kEdgeOutSmem = 2 * 1024 * 16 * sizeof(half) + 8 * 16 * 4;
 
-// The pair of squares `at` of 4,096, and with it all that the lanes of a warp
-// store into the 256 words of Bt6Edge from at / 64 * 256.
-__device__ __forceinline__ void edge_pair(int at, int& i, int& j) {
-  i = at / 512 * 8 + at / 4 % 8;
-  j = at / 64 % 8 * 8 + at % 4 * 2 + at / 32 % 2;
-}
-// The 16 channels x of pair `at` of a position's codes as INT8.
-__device__ __forceinline__ void store_edge_codes(const half* x,
-                                                 const float* inv, int at,
-                                                 uint32_t* codes) {
-  uint32_t* dst = codes + at / 64 * 256 + at % 64;
-#pragma unroll
-  for (int c = 0; c < 16; c += 4) {
-    dst[(c / 8 * 2 + c / 4 % 2) * 64] =
-        pack4(code_bits(__half2float(x[c]), inv[c]),
-              code_bits(__half2float(x[c + 1]), inv[c + 1]),
-              code_bits(__half2float(x[c + 2]), inv[c + 2]),
-              code_bits(__half2float(x[c + 3]), inv[c + 3]));
-  }
-}
-
 // codes, scale = INT8 form of e [N, 64, 64, 16], with the peaks of the two
 // halves of a position.
 __global__ __launch_bounds__(256) void bt6_edge_quantize_kernel(

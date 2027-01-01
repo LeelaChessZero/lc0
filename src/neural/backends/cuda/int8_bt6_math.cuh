@@ -194,6 +194,27 @@ __device__ __forceinline__ void discard_line(const void* p) {
   }
 }
 
+// The pair of squares `at` of 4,096, and with it all that the lanes of a warp
+// store into the 256 words of Bt6Edge from at / 64 * 256.
+__device__ __forceinline__ void edge_pair(int at, int& i, int& j) {
+  i = at / 512 * 8 + at / 4 % 8;
+  j = at / 64 % 8 * 8 + at % 4 * 2 + at / 32 % 2;
+}
+// The 16 channels x of pair `at` of a position's codes as INT8.
+__device__ __forceinline__ void store_edge_codes(const half* x,
+                                                 const float* inv, int at,
+                                                 uint32_t* codes) {
+  uint32_t* dst = codes + at / 64 * 256 + at % 64;
+#pragma unroll
+  for (int c = 0; c < 16; c += 4) {
+    dst[(c / 8 * 2 + c / 4 % 2) * 64] =
+        pack4(code_bits(__half2float(x[c]), inv[c]),
+              code_bits(__half2float(x[c + 1]), inv[c + 1]),
+              code_bits(__half2float(x[c + 2]), inv[c + 2]),
+              code_bits(__half2float(x[c + 3]), inv[c + 3]));
+  }
+}
+
 }  // namespace int8
 }  // namespace NS_BACKEND
 }  // namespace lczero
