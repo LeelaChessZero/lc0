@@ -37,6 +37,7 @@ BackendAttributes MergeAttributes(const BackendAttributes& in,
   BackendAttributes out = in;
   out.has_mlh &= other.has_mlh;
   out.has_wdl &= other.has_wdl;
+  out.has_err &= other.has_err;
   out.runs_on_cpu |= other.runs_on_cpu;
   out.suggested_num_search_threads += other.suggested_num_search_threads;
   out.recommended_batch_size =
