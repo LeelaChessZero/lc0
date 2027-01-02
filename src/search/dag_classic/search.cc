@@ -698,11 +698,22 @@ void Search::MaybeTriggerStop(const classic::IterationStats& stats,
     const float delay = params_.GetGarbageCollectionDelay() / 100.0f;
     if (stopper_->ShouldStop(stats, hints)) {
       FireStopInternal();
-    } else if (!gc_started_ &&
-        stats.time_since_movestart > delay *
-        (stats.time_since_movestart + hints->GetEstimatedRemainingTimeMs())) {
-      NodeGarbageCollector::Instance().Start();
-      gc_started_ = true;
+    } else if (!gc_started_ && delay < 1.0f) {
+      const auto rem_time = hints->GetEstimatedRemainingTimeMs();
+      const auto rem_playouts = hints->GetEstimatedRemainingPlayouts();
+      const bool start_gc =
+          rem_time < 100000000000
+              ? stats.time_since_movestart >
+                    delay * (stats.time_since_movestart + rem_time)
+          : rem_playouts < 4000000000
+              ? stats.nodes_since_movestart >
+                        delay * (stats.nodes_since_movestart + rem_playouts) ||
+                    stats.time_since_movestart > delay * 1000
+              : true;
+      if (start_gc) {
+        NodeGarbageCollector::Instance().Start();
+        gc_started_ = true;
+      }
     }
   }
 
