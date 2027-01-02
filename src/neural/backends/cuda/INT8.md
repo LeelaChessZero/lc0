@@ -183,18 +183,21 @@ its batch, and is the same on an RTX 6000D and an RTX PRO 6000. This option is
 experimental.
 
 **Making the file** takes five minutes and 22 GB of memory on a GPU that PyTorch
-supports. It needs Python with `torch` and `numpy` (tried: 2.16 and 2.6):
+supports. It needs Python with `torch` and `numpy` (tried: torch 2.7, 2.13 and
+2.16; an RTX 50 needs 2.7 or newer). In lc0's folder:
 
+    pip install torch numpy
     python scripts/make_nvfp4.py BT6-1024x24x32h-swa-7000000.pb.gz BT6.nvfp4 \
-        <training data>
+        training-run1-test80-20250924-0317.tar
 
-The training data is one of the larger `.tar` files of
-https://storage.lczero.org/files/training_data/test80/ (some are empty). The
-script takes 4,096 positions from it, two of a game. lc0 still needs the file of
-the network, too. Other positions give other weights and errors that differ by
-some percent. The file of our own test matches was not made by this script but
-in the same way, from positions that are not public. The numbers below are those
-of the script.
+The network (937 MB) is in
+https://data.lczero.org/files/networks/contrib/BT6/, the training data (684 MB)
+in https://storage.lczero.org/files/training_data/test80/; any of the larger
+`.tar` files there will do. The script takes 4,096 positions from it, two of a
+game. lc0 still needs the file of the network, too. Other positions give other
+weights and errors that differ by some percent. The file of our own test matches
+was not made by this script but in the same way, from positions that are not
+public. The numbers below are those of the script.
 
 **The format.** A value is code x scale x factor. The codes (E2M1) are 0, 1/2, 1,
 3/2, 2, 3, 4 and 6 with a sign. Each block of 16 neighbouring channels has a
@@ -212,16 +215,16 @@ more than noise.
 
 | BT6-1024x24x32h-swa-7000000 against FP16, 2,000 positions | KL of the policy | value, rms error |
 |---|---|---|
-| `int8=true` | 3.5e-4 | 0.008 |
-| `nvfp4_file` | 6.0e-3 | 0.027 |
+| `int8=true` | 3.9e-4 | 0.008 |
+| `nvfp4_file` | 6.1e-3 | 0.028 |
 
 `backendbench` with this network on the RTX PRO 6000 Blackwell, nodes per second:
 
 | batch | 8 | 16 | 24 | 32 | 48 | 64 | 96 | 128 |
 |---|---|---|---|---|---|---|---|---|
-| `int8=true` | | | | 12,000 | | 15,900 | 16,700 | 16,500 |
-| `nvfp4_file` | | | | 15,900 | | 20,500 | 21,000 | 23,400 |
-| `nvfp4_file`, `--threads=4` | 20,900 | 26,700 | 29,100 | 29,500 | 29,600 | | | |
+| `int8=true` | | | | 11,900 | | 15,800 | 16,600 | 16,400 |
+| `nvfp4_file` | | | | 15,800 | | 20,400 | 20,900 | 23,300 |
+| `nvfp4_file`, `--threads=4` | 21,000 | 26,700 | 28,900 | 29,300 | 29,500 | | | |
 
 **No kernels for the norms.** Before a large product stands the norm of the
 residual stream r. A kernel for it would read r once more and make the GPU wait.

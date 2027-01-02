@@ -435,7 +435,7 @@ class Statistics:
     G for each 1024 outputs; some inputs; what the backend has to know of the norms."""
 
     def __init__(self, net, positions, batch=32, kept=512):
-        torch.manual_seed(1)
+        rng = np.random.default_rng(1)
         keys = [(i, n) for i in range(len(net.blocks)) for n in PRODUCTS]
         zeros = lambda *shape: torch.zeros(*shape, device="cuda")
         self.mean, self.C = {k: zeros(D) for k in keys}, {k: zeros(D, D) for k in keys}
@@ -447,18 +447,24 @@ class Statistics:
         weight = 0.0
         for bits, rule50, legal in batches:
             policy, value = net(bits, rule50)
-            # The outputs' own distributions say which answers are drawn: so G is the Fisher
-            # matrix, and half of e^T G e the KL divergence for a small error e of y.
             policy = (policy / POLICY_TEMPERATURE).masked_fill(~legal, -math.inf).log_softmax(1)
             value = value.log_softmax(1)
-            draw = lambda p: p.gather(1, torch.multinomial(p.detach().exp(), 1)).sum()
-            (draw(policy) + math.sqrt(VALUE_WEIGHT) * draw(value)).backward()
+            # The outputs' own distributions say which answers are drawn: so G is the Fisher
+            # matrix, and half of e^T G e the KL divergence for a small error e of y.
+            # numpy draws the same in every version, PyTorch does not.
+            chosen = 0
+            for p, factor in ((policy, 1.0), (value, math.sqrt(VALUE_WEIGHT))):
+                sums = p.detach().double().exp().cumsum(1)
+                u = torch.from_numpy(rng.random((len(p), 1))).cuda() * sums[:, -1:]
+                chosen = chosen + factor * p.gather(1, (sums <= u).sum(1, keepdim=True)).sum()
+            chosen.backward()
             # A few positions with very large gradients would decide everything otherwise.
             size = sum(b[n].y.grad.pow(2).sum((1, 2)) for b in net.blocks
                        for n in ("attention_out", "gated_out"))
             f = (4 * size.median() / size).clamp_max(1)
             weight += f.sum().item() * 64
-            pick = torch.randint(len(bits) * 64, (math.ceil(kept / len(batches)),), device="cuda")
+            pick = rng.integers(len(bits) * 64, size=math.ceil(kept / len(batches)))
+            pick = torch.from_numpy(pick).cuda()
             for i, n in keys:
                 p = net.blocks[i][n]
                 x = p.x.flatten(0, 1)
