@@ -162,6 +162,11 @@ class BaseSearchParams {
   float GetGarbageCollectionDelay() const {
     return kGarbageCollectionDelay;
   }
+  float GetPriorDampBeta() const { return kPriorDampBeta; }
+  float GetPriorDampMargin() const { return kPriorDampMargin; }
+  int GetPriorDampMinVisits() const { return kPriorDampMinVisits; }
+  float GetPriorDampRampK() const { return kPriorDampRampK; }
+  float GetPriorDampFloor() const { return kPriorDampFloor; }
 
   // Search parameter IDs.
   static const OptionId kMiniBatchSizeId;
@@ -231,6 +236,11 @@ class BaseSearchParams {
   static const OptionId kUCIRatingAdvId;
   static const OptionId kSearchSpinBackoffId;
   static const OptionId kGarbageCollectionDelayId;
+  static const OptionId kPriorDampBetaId;
+  static const OptionId kPriorDampMarginId;
+  static const OptionId kPriorDampMinVisitsId;
+  static const OptionId kPriorDampRampKId;
+  static const OptionId kPriorDampFloorId;
 
  protected:
   const OptionsDict& options_;
@@ -290,6 +300,11 @@ class BaseSearchParams {
   const float kMaxCollisionVisitsScalingPower;
   const bool kSearchSpinBackoff;
   const float kGarbageCollectionDelay;
+  const float kPriorDampBeta;
+  const float kPriorDampMargin;
+  const int kPriorDampMinVisits;
+  const float kPriorDampRampK;
+  const float kPriorDampFloor;
 };
 
 class SearchParams : public BaseSearchParams {

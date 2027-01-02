@@ -60,7 +60,7 @@
 namespace lczero {
 namespace onnx {
 
-enum class OnnxProvider { CPU, CUDA, DML, ROCM, TRT, MIGRAPHX };
+enum class OnnxProvider { CPU, CUDA, DML, ROCM, TRT, MIGRAPHX, COREML };
 
 class OnnxNetwork;
 
@@ -123,6 +123,7 @@ class OnnxComputation final : public NetworkComputation {
   void ComputeBlocking() override;
   float GetQVal(int sample) const override;
   float GetDVal(int sample) const override;
+  float GetEVal(int sample) const override;
   float GetPVal(int sample, int move_id) const override;
   float GetMVal(int sample) const override;
 
@@ -170,7 +171,7 @@ class OnnxNetwork final : public Network {
   }
   bool IsCpu() const override { return provider_ == OnnxProvider::CPU; }
 
-  Ort::SessionOptions GetOptions(int threads, int batch_size, uint64_t hash);
+  Ort::SessionOptions GetOptions(int threads, int batch_size, uint64_t hash, int optimize);
 
   std::unique_ptr<InputsOutputs> GetInputsOutputs() {
     std::lock_guard<std::mutex> lock(inputs_outputs_lock_);
@@ -200,6 +201,7 @@ class OnnxNetwork final : public Network {
   int wdl_head_ = -1;
   int value_head_ = -1;
   int mlh_head_ = -1;
+  int error_head_ = -1;
   NetworkCapabilities capabilities_;
   bool fp16_;
   bool bf16_;
@@ -232,9 +234,10 @@ InputsOutputs::InputsOutputs(OnnxNetwork* network)
   int wdl_head = network->wdl_head_;
   int policy_head = network->policy_head_;
   int mlh_head = network->mlh_head_;
+  int err_head = network->error_head_;
   int data_size = (network->fp16_ | network->bf16_) ? 2 : 4;
   int outputs_size =
-      std::max({value_head, wdl_head, policy_head, mlh_head}) + 1;
+      std::max({value_head, wdl_head, policy_head, mlh_head, err_head}) + 1;
   output_tensors_data_.resize(outputs_size);
   output_tensors_data_device_.resize(outputs_size);
   output_tensors_step_.resize(outputs_size);
@@ -250,6 +253,9 @@ InputsOutputs::InputsOutputs(OnnxNetwork* network)
   }
   if (mlh_head != -1) {
     output_tensors_step_[mlh_head] = 1;
+  }
+  if (err_head != -1) {
+    output_tensors_step_[err_head] = 1;
   }
 
   switch (provider_) {
@@ -308,9 +314,9 @@ InputsOutputs::InputsOutputs(OnnxNetwork* network)
 OnnxNetwork::~OnnxNetwork() {
 #ifdef USE_ONNX_CUDART
   if (provider_ == OnnxProvider::TRT || provider_ == OnnxProvider::CUDA) {
-    ReportCUDAErrors(cudaStreamDestroy(compute_stream_));
-    ReportCUDAErrors(cudaStreamDestroy(upload_stream_));
-    ReportCUDAErrors(cudaStreamDestroy(download_stream_));
+    if (compute_stream_) ReportCUDAErrors(cudaStreamDestroy(compute_stream_));
+    if (upload_stream_) ReportCUDAErrors(cudaStreamDestroy(upload_stream_));
+    if (download_stream_) ReportCUDAErrors(cudaStreamDestroy(download_stream_));
   }
 #endif
 }
@@ -407,6 +413,14 @@ float OnnxComputation<DataType>::GetDVal(int sample) const {
 }
 
 template <typename DataType>
+float OnnxComputation<DataType>::GetEVal(int sample) const {
+  if (network_->error_head_ == -1) return 0.0f;
+  DataType* data = static_cast<DataType*>(
+      inputs_outputs_->output_tensors_data_[network_->error_head_]);
+  return AsFloat(data[sample]);
+}
+
+template <typename DataType>
 float OnnxComputation<DataType>::GetPVal(int sample, int move_id) const {
   DataType* data = static_cast<DataType*>(
       inputs_outputs_->output_tensors_data_[network_->policy_head_]);
@@ -476,6 +490,7 @@ Ort::IoBinding OnnxComputation<DataType>::PrepareInputs(int start,
 template <typename DataType>
 void OnnxComputation<DataType>::ComputeBlocking() {
   LCTRACE_FUNCTION_SCOPE;
+  if (GetBatchSize() == 0) return;
   int batch_size = network_->batch_size_;
   if (batch_size < 0) {
     batch_size =
@@ -563,14 +578,12 @@ void OnnxComputation<DataType>::ComputeBlocking() {
 #ifdef USE_ONNX_CUDART
     if (network_->provider_ == OnnxProvider::TRT ||
         network_->provider_ == OnnxProvider::CUDA) {
+      ReportCUDAErrors(cudaEventRecord(inputs_outputs_->evaluation_done_event_,
+                                       network_->compute_stream_));
+      ReportCUDAErrors(cudaStreamWaitEvent(
+          network_->download_stream_, inputs_outputs_->evaluation_done_event_));
       for (size_t j = 0; j < inputs_outputs_->output_tensors_step_.size();
            j++) {
-        ReportCUDAErrors(
-            cudaEventRecord(inputs_outputs_->evaluation_done_event_,
-                            network_->compute_stream_));
-        ReportCUDAErrors(
-            cudaStreamWaitEvent(network_->download_stream_,
-                                inputs_outputs_->evaluation_done_event_));
         size_t offset = i * inputs_outputs_->output_tensors_step_[j];
         ReportCUDAErrors(cudaMemcpyAsync(
             static_cast<DataType*>(inputs_outputs_->output_tensors_data_[j]) +
@@ -580,10 +593,9 @@ void OnnxComputation<DataType>::ComputeBlocking() {
                 offset,
             batch * inputs_outputs_->output_tensors_step_[j] * sizeof(DataType),
             cudaMemcpyDeviceToHost, network_->download_stream_));
-        ReportCUDAErrors(
-            cudaEventRecord(inputs_outputs_->outputs_download_event_,
-                            network_->download_stream_));
       }
+      ReportCUDAErrors(cudaEventRecord(inputs_outputs_->outputs_download_event_,
+                                       network_->download_stream_));
     } else
 #endif
     {
@@ -627,10 +639,25 @@ void OnnxComputation<DataType>::ComputeBlocking() {
 }
 
 Ort::SessionOptions OnnxNetwork::GetOptions(int threads, int batch_size,
-                                            uint64_t hash) {
+                                            uint64_t hash, int optimize) {
   Ort::SessionOptions options;
   options.SetIntraOpNumThreads(threads);
-  options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+  GraphOptimizationLevel level = GraphOptimizationLevel::ORT_DISABLE_ALL;
+  switch (optimize) {
+    case 0:
+      level = GraphOptimizationLevel::ORT_DISABLE_ALL;
+      break;
+    case 1:
+      level = GraphOptimizationLevel::ORT_ENABLE_BASIC;
+      break;
+    case 2:
+      level = GraphOptimizationLevel::ORT_ENABLE_EXTENDED;
+      break;
+    default:
+      level = GraphOptimizationLevel::ORT_ENABLE_ALL;
+      break;
+  }
+  options.SetGraphOptimizationLevel(level);
 
   if (batch_size > 0 && provider_ != OnnxProvider::TRT) {
     // Override the default (variable) batch size.
@@ -644,21 +671,43 @@ Ort::SessionOptions OnnxNetwork::GetOptions(int threads, int batch_size,
     case OnnxProvider::DML: {
       std::unordered_map<std::string, std::string> dml_options;
       dml_options["device_id"] = std::to_string(gpu_);
-      dml_options["performance_preference"] = "high_performance";
       options.AppendExecutionProvider("DML", dml_options);
       break;
     }
+    case OnnxProvider::COREML: {
+      // gpu=0 (default)=CPUAndGPU, gpu=1=CPUAndNeuralEngine, other=ALL.
+      std::string compute_units = "ALL";
+      if (gpu_ == 0) compute_units = "CPUAndGPU";
+      else if (gpu_ == 1) compute_units = "CPUAndNeuralEngine";
+      std::unordered_map<std::string, std::string> provider_options;
+      provider_options["ModelFormat"] = "MLProgram";
+      provider_options["MLComputeUnits"] = compute_units;
+      provider_options["AllowLowPrecisionAccumulationOnGPU"] = "1";
+      options.AppendExecutionProvider("CoreML", provider_options);
+      break;
+    }
     case OnnxProvider::TRT: {
+      auto version = OrtGetApiBase()->GetVersionString();
+      std::istringstream iss(version);
+      char dot;
+      int major, minor, patch;
+      iss >> major >> dot >> minor >> dot >> patch;
+      if (major == 1 && minor >= 27) {
+        CERR << "WARNING: onnxruntime 1.27 or newer has a bug with TensorRT "
+                "10 and uses FP32 compute instead of FP16. If you notice bad "
+                "performance, downgrade to onnxruntime 1.26 or earlier.";
+      }
       options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
 
       std::string cache_dir = CommandLine::BinaryDirectory() + "/trt_cache";
       std::map<std::string, std::string> trt_options;
       trt_options["device_id"] = std::to_string(gpu_);
-      trt_options["trt_fp16_enable"] = fp16_ ? "1" : "0";
+      trt_options["trt_builder_optimization_level"] = std::to_string(std::clamp(optimize, 0, 5));
+      trt_options["trt_fp16_enable"] = optimize >= 6 ? "1" : "0";
 #if ORT_API_VERSION >= 23
-      trt_options["trt_bf16_enable"] = bf16_ ? "1" : "0";
+      trt_options["trt_bf16_enable"] = optimize >= 7 ? "1" : "0";
 #endif
-      trt_options["trt_int8_enable"] = "0";
+      trt_options["trt_int8_enable"] = optimize >= 8 ? "1" : "0";
       trt_options["trt_max_partition_iterations"] = "1000";
       trt_options["trt_min_subgraph_size"] = "1";
       trt_options["trt_engine_cache_enable"] = "1";
@@ -670,7 +719,7 @@ Ort::SessionOptions OnnxNetwork::GetOptions(int threads, int batch_size,
           (batch_size < 0 ? std::to_string(batch_size)
                           : std::to_string(batch_size - batch_size_ + 1) + "-" +
                                 std::to_string(batch_size)) +
-          "_" + oss.str() + "_";
+          "_" + std::to_string(optimize) + "_" + oss.str() + "_";
       trt_options["trt_engine_cache_path"] = cache_dir;
       trt_options["trt_timing_cache_enable"] = "1";
       trt_options["trt_timing_cache_path"] = cache_dir;
@@ -726,8 +775,10 @@ Ort::SessionOptions OnnxNetwork::GetOptions(int threads, int batch_size,
     case OnnxProvider::MIGRAPHX: {
       std::unordered_map<std::string, std::string> migraphx_options;
       migraphx_options["device_id"] = std::to_string(gpu_);
-      migraphx_options["migraphx_fp16_enable"] = fp16_ ? "1" : "0";
-      migraphx_options["migraphx_bf16_enable"] = bf16_ ? "1" : "0";
+      migraphx_options["migraphx_exhaustive_tune"] = optimize >= 5 ? "1" : "0";
+      migraphx_options["migraphx_fp16_enable"] = optimize >= 6 ? "1" : "0";
+      migraphx_options["migraphx_bf16_enable"] = optimize >= 7 ? "1" : "0";
+      migraphx_options["migraphx_fp8_enable"] = optimize >= 8 ? "1" : "0";
       std::filesystem::path cache_dir = CommandLine::BinaryDirectory();
       cache_dir /= "migraphx_cache";
 
@@ -767,11 +818,30 @@ OnnxNetwork::OnnxNetwork(const WeightsFile& file, const OptionsDict& opts,
       cpu_wdl_(cpu_wdl),
       provider_(provider) {
   onnx_env_.DisableTelemetryEvents();
-
   gpu_ = opts.GetOrDefault<int>("gpu", 0);
 
 #ifdef USE_ONNX_CUDART
   if (provider_ == OnnxProvider::CUDA || provider_ == OnnxProvider::TRT) {
+    auto nv_version = [](int v) {
+      return std::to_string(v / 1000) + "." + std::to_string((v % 1000) / 10) +
+             "." + std::to_string(v % 10);
+    };
+    int runtime_version;
+    ReportCUDAErrors(cudaRuntimeGetVersion(&runtime_version));
+    int driver_version;
+    ReportCUDAErrors(cudaDriverGetVersion(&driver_version));
+    CERR << "CUDA runtime version: " << nv_version(runtime_version);
+    CERR << "Latest version of CUDA supported by the driver: "
+         << nv_version(driver_version);
+    if (driver_version < runtime_version) {
+      if (provider_ == OnnxProvider::TRT) {
+        throw Exception(
+            "ERROR: The CUDA driver version is older than the runtime version. "
+            "TensorRT requires an up-to-date driver.");
+      } else {
+        CERR << "WARNING: The CUDA driver version is older than the runtime version.";
+      }
+    }
     cudaDeviceProp deviceProp = {};
     if (!cudaGetDeviceProperties(&deviceProp, gpu_)) {
       CERR << "GPU: " << deviceProp.name;
@@ -783,8 +853,6 @@ OnnxNetwork::OnnxNetwork(const WeightsFile& file, const OptionsDict& opts,
       CERR << "GPU clock frequency: " << clockRate / 1e3f << " MHz";
     }
 #if CUDART_VERSION >= 12080
-    int runtime_version;
-    ReportCUDAErrors(cudaRuntimeGetVersion(&runtime_version));
     if (runtime_version >= 12080) {
       int attr;
       ReportCUDAErrors(
@@ -810,6 +878,7 @@ OnnxNetwork::OnnxNetwork(const WeightsFile& file, const OptionsDict& opts,
   switch (provider) {
     case OnnxProvider::DML:
     case OnnxProvider::MIGRAPHX:
+    case OnnxProvider::COREML:
       default_batch = 16;
       default_steps = 4;
       break;
@@ -819,6 +888,7 @@ OnnxNetwork::OnnxNetwork(const WeightsFile& file, const OptionsDict& opts,
       break;
   }
 
+  int optimize = opts.GetOrDefault<int>("optimize", 3);
   batch_size_ = opts.GetOrDefault<int>("batch", default_batch);
   steps_ = opts.GetOrDefault<int>("steps", default_steps);
   min_batch_size_ = opts.GetOrDefault<int>("min_batch", default_min_batch);
@@ -855,6 +925,11 @@ OnnxNetwork::OnnxNetwork(const WeightsFile& file, const OptionsDict& opts,
     mlh_head_ = outputs_.size();
     outputs_.emplace_back(md.output_mlh());
   }
+  if (md.has_output_err()) {
+    error_head_ = outputs_.size();
+    outputs_.emplace_back(md.output_err());
+    capabilities_.has_err = true;
+  }
   uint64_t hash = 0;
   if (provider == OnnxProvider::TRT) {
     hash = std::hash<std::string_view>()(md.model());
@@ -878,7 +953,7 @@ OnnxNetwork::OnnxNetwork(const WeightsFile& file, const OptionsDict& opts,
   for (int step = 1; step <= steps_; step++)
     session_.emplace_back(onnx_env_, file.onnx_model().model().data(),
                           file.onnx_model().model().size(),
-                          GetOptions(threads, batch_size_ * step, hash));
+                          GetOptions(threads, batch_size_ * step, hash, optimize));
 }
 
 template <OnnxProvider kProvider>
@@ -892,7 +967,10 @@ std::unique_ptr<Network> MakeOnnxNetwork(const std::optional<WeightsFile>& w,
     WeightsToOnnxConverterOptions converter_options;
     converter_options.ir = opts.GetOrDefault<int>("ir", -1);
     converter_options.alt_mish = opts.GetOrDefault<bool>(
-        "alt_mish", kProvider == OnnxProvider::CPU ? true : false);
+        "alt_mish",
+        kProvider == OnnxProvider::CPU || kProvider == OnnxProvider::COREML
+            ? true
+            : false);
     converter_options.alt_layernorm = opts.GetOrDefault<bool>(
         "alt_layernorm",
         kProvider == OnnxProvider::DML &&
@@ -905,7 +983,11 @@ std::unique_ptr<Network> MakeOnnxNetwork(const std::optional<WeightsFile>& w,
         opts.GetOrDefault<std::string>("policy_head", "vanilla");
     converter_options.value_head =
         opts.GetOrDefault<std::string>("value_head", "winner");
+    converter_options.error_head =
+        opts.GetOrDefault<std::string>("error_head", "st");
     converter_options.no_wdl_softmax = true;
+    converter_options.alt_selu =
+        kProvider == OnnxProvider::COREML ? true : false;
     // No execution provider has a better mish version, some don't even have it.
     converter_options.real_mish = false;
 
@@ -913,8 +995,14 @@ std::unique_ptr<Network> MakeOnnxNetwork(const std::optional<WeightsFile>& w,
     if (opts.Exists<std::string>("datatype")) {
       datatype = opts.Get<std::string>("datatype");
     } else {
-      bool fp16 = opts.GetOrDefault<bool>(
-          "fp16", kProvider == OnnxProvider::CPU ? false : true);
+      bool fp16 = kProvider == OnnxProvider::CPU ? false : true;
+#if ORT_API_VERSION < 24
+      if (kProvider == OnnxProvider::COREML) {
+        CERR << "WARNING: CoreML with onnxruntime before v1.24 is very slow.";
+        fp16 = false;
+      }
+#endif
+      fp16 = opts.GetOrDefault<bool>("fp16", fp16);
       datatype = fp16 ? "f16" : "f32";
     }
     converter_options.data_type =
@@ -939,6 +1027,7 @@ REGISTER_NETWORK("onnx-rocm", MakeOnnxNetwork<OnnxProvider::ROCM>, 64)
 #ifdef USE_DML
 REGISTER_NETWORK("onnx-dml", MakeOnnxNetwork<OnnxProvider::DML>, 63)
 #endif
+REGISTER_NETWORK("onnx-coreml", MakeOnnxNetwork<OnnxProvider::COREML>, 59)
 REGISTER_NETWORK("onnx-trt", MakeOnnxNetwork<OnnxProvider::TRT>, 60)
 REGISTER_NETWORK("onnx-cuda", MakeOnnxNetwork<OnnxProvider::CUDA>, 61)
 REGISTER_NETWORK("onnx-cpu", MakeOnnxNetwork<OnnxProvider::CPU>, 62)

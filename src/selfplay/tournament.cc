@@ -27,6 +27,8 @@
 
 #include "selfplay/tournament.h"
 
+#include <algorithm>
+#include <climits>
 #include <fstream>
 
 #include "chess/pgn.h"
@@ -92,11 +94,21 @@ const OptionId kOpeningsMirroredId{
     "Not really compatible with openings mode random."};
 const OptionId kOpeningsModeId{"openings-mode", "OpeningsMode",
                                "A choice of sequential, shuffled, or random."};
+const OptionId kOpeningSeedId{
+    "opening-seed", "OpeningSeed",
+    "Seed for shuffled and random openings mode."};
 const OptionId kSyzygyTablebaseId{
     "syzygy-paths", "SyzygyPath",
     "List of Syzygy tablebase directories, list entries separated by system "
     "separator (\";\" for Windows, \":\" for Linux).",
     's'};
+
+uint64_t GetOpeningSeed(const OptionsDict& options) {
+  if (options.Exists<int>(kOpeningSeedId)) {
+    return static_cast<unsigned>(options.Get<int>(kOpeningSeedId));
+  }
+  return std::random_device()();
+}
 
 }  // namespace
 
@@ -134,6 +146,7 @@ void SelfPlayTournament::PopulateOptions(OptionsParser* options) {
   std::vector<std::string> openings_modes = {"sequential", "shuffled",
                                              "random"};
   options->Add<ChoiceOption>(kOpeningsModeId, openings_modes) = "sequential";
+  options->Add<IntOption>(kOpeningSeedId, INT_MIN, INT_MAX);
 
   options->Add<StringOption>(kSyzygyTablebaseId);
   SelfPlayGame::PopulateUciParams(options);
@@ -161,7 +174,8 @@ SelfPlayTournament::SelfPlayTournament(const OptionsDict& options,
                                        UciResponder* uci_responder,
                                        GameInfo::Callback game_info,
                                        TournamentInfo::Callback tournament_info)
-    : player_options_{{options.GetSubdict("player1").GetSubdict("white"),
+    : opening_random_(GetOpeningSeed(options)),
+      player_options_{{options.GetSubdict("player1").GetSubdict("white"),
                        options.GetSubdict("player1").GetSubdict("black")},
                       {options.GetSubdict("player2").GetSubdict("white"),
                        options.GetSubdict("player2").GetSubdict("black")}},
@@ -185,7 +199,7 @@ SelfPlayTournament::SelfPlayTournament(const OptionsDict& options,
     book_reader.AddPgnFile(book);
     openings_ = book_reader.ReleaseGames();
     if (options.Get<std::string>(kOpeningsModeId) == "shuffled") {
-      Random::Get().Shuffle(openings_.begin(), openings_.end());
+      std::shuffle(openings_.begin(), openings_.end(), opening_random_);
     }
   }
   if (kPolicyGamesSize > 0 && kValueGamesSize > 0) {
@@ -283,7 +297,8 @@ void SelfPlayTournament::PlayOneGame(int game_number) {
         opening = openings_[(game_number / 2) % openings_.size()];
       } else if (player_options_[0][0].Get<std::string>(kOpeningsModeId) ==
                  "random") {
-        opening = openings_[Random::Get().GetInt(0, openings_.size() - 1)];
+        std::uniform_int_distribution<size_t> dist(0, openings_.size() - 1);
+        opening = openings_[dist(opening_random_)];
       } else {
         opening = openings_[game_number % openings_.size()];
       }
@@ -393,17 +408,19 @@ void SelfPlayTournament::PlayOneGame(int game_number) {
   game.Play(player1_threads, player2_threads, kTraining, syzygy_tb,
             enable_resign);
 
-  // If game was aborted, it's still undecided.
-  if (game.GetGameResult() != GameResult::UNDECIDED) {
+  // If game was aborted, it's still undecided. A game stopped at the ply limit
+  // is undecided too, but it is reported without a result.
+  const GameResult game_result = game.GetGameResult();
+  if (game_result != GameResult::UNDECIDED || game.MaxGameLengthExceeded()) {
     // Game callback.
     GameInfo game_info;
-    game_info.game_result = game.GetGameResult();
+    game_info.game_result = game_result;
     game_info.is_black = player1_black;
     game_info.game_id = game_number;
     game_info.initial_fen = opening.start_fen;
     game_info.moves = game.GetMoves();
     game_info.play_start_ply = game.GetStartPly();
-    if (!enable_resign) {
+    if (!enable_resign && game_result != GameResult::UNDECIDED) {
       game_info.min_false_positive_threshold =
           game.GetWorstEvalForWinnerOrDraw();
     }
@@ -419,11 +436,13 @@ void SelfPlayTournament::PlayOneGame(int game_number) {
     // Update tournament stats.
     {
       Mutex::Lock lock(mutex_);
-      int result = game.GetGameResult() == GameResult::DRAW        ? 1
-                   : game.GetGameResult() == GameResult::WHITE_WON ? 0
-                                                                   : 2;
-      if (player1_black) result = 2 - result;
-      ++tournament_info_.results[result][player1_black ? 1 : 0];
+      if (game_result != GameResult::UNDECIDED) {
+        int result = game_result == GameResult::DRAW        ? 1
+                     : game_result == GameResult::WHITE_WON ? 0
+                                                            : 2;
+        if (player1_black) result = 2 - result;
+        ++tournament_info_.results[result][player1_black ? 1 : 0];
+      }
       tournament_info_.move_count_ += game.move_count_;
       tournament_info_.nodes_total_ += game.nodes_total_;
       tournament_callback_(tournament_info_);

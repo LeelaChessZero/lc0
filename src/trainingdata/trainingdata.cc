@@ -95,9 +95,14 @@ void V6TrainingDataArray::Write(TrainingDataWriter* writer, GameResult result,
     } else if (result == GameResult::BLACK_WON) {
       chunk.result_q = black_to_move ? 1 : -1;
       chunk.result_d = 0;
-    } else {
+    } else if (result == GameResult::DRAW) {
       chunk.result_q = 0;
       chunk.result_d = 1;
+    } else {
+      // The game is undecided, there is no result to store. The rescorer
+      // assigns one.
+      chunk.result_q = 0;
+      chunk.result_d = 0;
     }
     if (adjudicated) {
       chunk.invariance_info |= 1u << 5;  // Game adjudicated.
@@ -111,14 +116,11 @@ void V6TrainingDataArray::Write(TrainingDataWriter* writer, GameResult result,
   }
 }
 
-void V6TrainingDataArray::Add(const classic::Node* node,
-                              const PositionHistory& history,
-                              classic::Eval best_eval,
-                              classic::Eval played_eval, bool best_is_proven,
-                              Move best_move, Move played_move,
-                              std::span<Move> legal_moves,
-                              const std::optional<EvalResult>& nneval,
-                              float policy_softmax_temp) {
+void V6TrainingDataArray::Add(
+    const classic::Node* node, const PositionHistory& history,
+    classic::Eval best_eval, classic::Eval played_eval, bool best_is_proven,
+    Move best_move, Move played_move, std::span<Move> legal_moves,
+    const std::optional<EvalResult>& nneval, float policy_softmax_temp) {
   V6TrainingData result;
   const auto& position = history.Last();
 
@@ -262,7 +264,7 @@ void V6TrainingDataArray::Add(const classic::Node* node,
   }
   result.best_idx = MoveToNNIndex(best_move, transform);
   result.played_idx = MoveToNNIndex(played_move, transform);
-  result.reserved = 0;
+  result.q_st = 0.0f;
 
   // Unknown here - will be filled in once the full data has been collected.
   result.plies_left = 0;

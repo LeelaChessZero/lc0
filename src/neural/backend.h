@@ -43,6 +43,7 @@ namespace lczero {
 struct BackendAttributes {
   bool has_mlh;
   bool has_wdl;
+  bool has_err = false;
   bool runs_on_cpu;
   int suggested_num_search_threads;
   int recommended_batch_size;
@@ -53,6 +54,7 @@ struct EvalResultPtr {
   float* q = nullptr;
   float* d = nullptr;
   float* m = nullptr;
+  float* e = nullptr;
   std::span<float> p = {};
 };
 
@@ -60,10 +62,11 @@ struct EvalResult {
   float q;
   float d;
   float m;
+  float e;
   std::vector<float> p;
 
   EvalResultPtr AsPtr() {
-    return EvalResultPtr{.q = &q, .d = &d, .m = &m, .p = p};
+    return EvalResultPtr{.q = &q, .d = &d, .m = &m, .e = &e, .p = p};
   }
 };
 

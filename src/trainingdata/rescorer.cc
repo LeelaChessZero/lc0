@@ -108,8 +108,8 @@ std::atomic<int> delta(0);
 std::atomic<int> rescored2(0);
 std::atomic<int> rescored3(0);
 std::atomic<int> blunders(0);
-std::atomic<int> orig_counts[3];
-std::atomic<int> fixed_counts[3];
+std::atomic<int> orig_counts[4];
+std::atomic<int> fixed_counts[4];
 std::atomic<int> policy_bump(0);
 std::atomic<int> policy_nobump_total_hist[11];
 std::atomic<int> policy_bump_total_hist[11];
@@ -129,7 +129,8 @@ void DataAssert(bool check_result,
   }
 }
 
-void Validate(std::span<const V6TrainingData> fileContents) {
+template <typename FrameType>
+void Validate(std::span<const FrameType> fileContents) {
   if (fileContents.empty()) throw Exception("Empty File");
 
   for (size_t i = 0; i < fileContents.size(); i++) {
@@ -181,7 +182,7 @@ void Validate(std::span<const V6TrainingData> fileContents) {
       DataAssert(data.side_to_move_or_enpassant <= 1);
     }
     DataAssert(data.result_q >= -1 && data.result_q <= 1);
-    DataAssert(data.result_d >= 0 && data.result_q <= 1);
+    DataAssert(data.result_d >= 0 && data.result_d <= 1);
     DataAssert(data.rule50_count <= 100);
     float sum = 0.0f;
     for (size_t j = 0; j < sizeof(data.probabilities) / sizeof(float); j++) {
@@ -217,8 +218,8 @@ void Validate(std::span<const V6TrainingData> fileContents) {
   }
 }
 
-void Validate(std::span<const V6TrainingData> fileContents,
-              const MoveList& moves) {
+template <typename FrameType>
+void Validate(std::span<const FrameType> fileContents, const MoveList& moves) {
   PositionHistory history;
   int rule50ply;
   int gameply;
@@ -429,7 +430,16 @@ void ChangeInputFormat(int newInputFormat, V6TrainingData* data,
   data->invariance_info |= invariance_mask;
 }
 
+// Whether the game was stopped at the ply limit and this position still has no
+// result. Such games are written with both result fields zeroed.
+bool IsUndecided(const V6TrainingData& data) {
+  return (data.invariance_info & (1u << 4)) && data.result_q == 0.0f &&
+         data.result_d == 0.0f;
+}
+
+// Returns -1, 0 or 1 for a loss, draw or win, and 2 for an undecided position.
 int ResultForData(const V6TrainingData& data) {
+  if (IsUndecided(data)) return 2;
   // Ensure we aren't reprocessing some data that has had custom adjustments to
   // result training target applied.
   DataAssert(data.result_q == -1.0f || data.result_q == 1.0f ||
@@ -460,13 +470,15 @@ struct ProcessFileFlags {
   bool nnue_best_move : 1;
 };
 
+template <typename FrameType>
 struct FileData {
-  std::vector<V6TrainingData> fileContents;
+  std::vector<FrameType> fileContents;
   MoveList moves;
   pblczero::NetworkFormat::InputFormat input_format;
 };
 
-bool IsAllDraws(const FileData& data) {
+template <typename FrameType>
+bool IsAllDraws(const FileData<FrameType>& data) {
   for (const auto& chunk : data.fileContents) {
     if (ResultForData(chunk) != 0) {
       return false;
@@ -487,11 +499,12 @@ std::vector<V6TrainingData> ReadFile(const std::string& file) {
   return fileContents;
 }
 
-FileData ProcessAndValidateFileData(std::vector<V6TrainingData> fileContents) {
-  FileData data;
+template <typename FrameType>
+FileData<FrameType> ProcessAndValidateFileData(std::vector<FrameType> fileContents) {
+  FileData<FrameType> data;
   data.fileContents = std::move(fileContents);
 
-  Validate(data.fileContents);
+  Validate(std::span<const FrameType>(data.fileContents));
   games += 1;
   positions += data.fileContents.size();
   // Decode moves from input data
@@ -504,7 +517,7 @@ FileData ProcessAndValidateFileData(std::vector<V6TrainingData> fileContents) {
     // position before.
     data.moves.back().Flip();
   }
-  Validate(data.fileContents, data.moves);
+  Validate(std::span<const FrameType>(data.fileContents), data.moves);
 
   data.input_format = static_cast<pblczero::NetworkFormat::InputFormat>(
       data.fileContents[0].input_format);
@@ -512,7 +525,8 @@ FileData ProcessAndValidateFileData(std::vector<V6TrainingData> fileContents) {
   return data;
 }
 
-void ApplyPolicySubstitutions(FileData& data) {
+template <typename FrameType>
+void ApplyPolicySubstitutions(FileData<FrameType>& data) {
   if (policy_subs.empty()) return;
   PositionHistory history;
   int rule50ply;
@@ -545,7 +559,8 @@ void ApplyPolicySubstitutions(FileData& data) {
   }
 }
 
-void ApplySyzygyRescoring(FileData& data, SyzygyTablebase* tablebase) {
+template <typename FrameType>
+void ApplySyzygyRescoring(FileData<FrameType>& data, SyzygyTablebase* tablebase) {
   PositionHistory history;
   int rule50ply;
   int gameply;
@@ -585,7 +600,10 @@ void ApplySyzygyRescoring(FileData& data, SyzygyTablebase* tablebase) {
               fixed_counts[(flip ? -score_to_apply : score_to_apply) + 1]++;
             }
             rescored += 1;
-            delta += abs(ResultForData(data.fileContents[j]) - score_to_apply);
+            if (ResultForData(data.fileContents[j]) != 2) {
+              delta +=
+                  abs(ResultForData(data.fileContents[j]) - score_to_apply);
+            }
           }
 
           if (score_to_apply == 0) {
@@ -634,6 +652,10 @@ void ApplySyzygyRescoring(FileData& data, SyzygyTablebase* tablebase) {
             ResultForData(data.fileContents[i + 1]) != score_to_apply
                 ? 0
                 : ResultForData(data.fileContents[i + 1]);
+        // An undecided position has no outcome to disagree with.
+        if (ResultForData(data.fileContents[i + 1]) == 2) {
+          new_score = score_to_apply;
+        }
         bool dtz_rescored = false;
         // if score is not already right, and the score to apply isn't 0,
         // dtz can let us know its definitely correct.
@@ -704,7 +726,8 @@ void ApplySyzygyRescoring(FileData& data, SyzygyTablebase* tablebase) {
   }
 }
 
-void ApplyPolicyAdjustments(FileData& data, SyzygyTablebase* tablebase,
+template <typename FrameType>
+void ApplyPolicyAdjustments(FileData<FrameType>& data, SyzygyTablebase* tablebase,
                             float distTemp, float distOffset, float dtzBoost) {
   if (distTemp == 1.0f && distOffset == 0.0f && dtzBoost == 0.0f) {
     return;  // No adjustments needed
@@ -812,7 +835,8 @@ void ApplyPolicyAdjustments(FileData& data, SyzygyTablebase* tablebase,
   }
 }
 
-void EstimateAndCorrectPliesLeft(FileData& data) {
+template <typename FrameType>
+void EstimateAndCorrectPliesLeft(FileData<FrameType>& data) {
   // Make move_count field plies_left for moves left head.
   int offset = 0;
   for (auto& chunk : data.fileContents) {
@@ -826,7 +850,8 @@ void EstimateAndCorrectPliesLeft(FileData& data) {
   }
 }
 
-void ApplyGaviotaCorrections(FileData& data) {
+template <typename FrameType>
+void ApplyGaviotaCorrections(FileData<FrameType>& data) {
   if (!gaviotaEnabled) return;
 
   if (IsAllDraws(data)) return;
@@ -899,7 +924,8 @@ void ApplyGaviotaCorrections(FileData& data) {
   }
 }
 
-void ApplyDTZCorrections(FileData& data, SyzygyTablebase* tablebase) {
+template <typename FrameType>
+void ApplyDTZCorrections(FileData<FrameType>& data, SyzygyTablebase* tablebase) {
   // Correct move_count using DTZ for 3 piece no-pawn positions only.
   // If Gaviota TBs are enabled no need to use syzygy.
   if (gaviotaEnabled) return;
@@ -919,7 +945,8 @@ void ApplyDTZCorrections(FileData& data, SyzygyTablebase* tablebase) {
     history.Append(data.moves[i]);
     const auto& board = history.Last().GetBoard();
     if (board.castlings().no_legal_castle() &&
-        (board.ours() | board.theirs()).count() <= 3 && board.pawns().empty()) {
+        (board.ours() | board.theirs()).count() <= 3 && board.pawns().empty() &&
+        (board.ours() | board.theirs()).count() <= tablebase->max_cardinality()) {
       ProbeState state;
       WDLScore wdl = tablebase->probe_wdl(history.Last(), &state);
       // Only fail state means the WDL is wrong, probe_wdl may produce
@@ -976,7 +1003,8 @@ void ApplyDTZCorrections(FileData& data, SyzygyTablebase* tablebase) {
   }
 }
 
-void ApplyDeblunder(FileData& data, SyzygyTablebase* tablebase) {
+template <typename FrameType>
+void ApplyDeblunder(FileData<FrameType>& data, SyzygyTablebase* tablebase) {
   // Deblunder only works from v6 data onwards. We therefore check
   // the visits field which is 0 if we're dealing with upgraded data.
   if (!deblunderEnabled || data.fileContents.back().visits == 0) {
@@ -1003,10 +1031,38 @@ void ApplyDeblunder(FileData& data, SyzygyTablebase* tablebase) {
     }
   }
 
-  float activeZ[3] = {data.fileContents.back().result_q,
-                      data.fileContents.back().result_d,
-                      data.fileContents.back().plies_left};
+  float activeZ[3];
+  // If the scan stopped before the end of the game, a tablebase position was
+  // reached and the pass is seeded from that position.
+  if (history.GetLength() - 1 < data.moves.size()) {
+    // Seed from the tablebase position one ply ahead, flipped to the
+    // perspective of the current position.
+    activeZ[0] = -data.fileContents[history.GetLength()].result_q;
+    activeZ[1] = data.fileContents[history.GetLength()].result_d;
+    activeZ[2] = data.fileContents[history.GetLength()].plies_left + 1.0f;
+  } else {
+    activeZ[0] = data.fileContents.back().result_q;
+    activeZ[1] = data.fileContents.back().result_d;
+    activeZ[2] = data.fileContents.back().plies_left;
+  }
   bool deblunderingStarted = false;
+  {
+    const size_t last_idx = history.GetLength() - 1;
+    const auto& last = data.fileContents[last_idx];
+    if (IsUndecided(last)) {
+      // Game stopped at the ply limit. Keep the tablebase seed if the position
+      // one ply ahead has a result, otherwise use the best eval as the result.
+      const bool tablebase_seed =
+          last_idx < data.moves.size() &&
+          !IsUndecided(data.fileContents[last_idx + 1]);
+      if (!tablebase_seed) {
+        activeZ[0] = last.best_q;
+        activeZ[1] = last.best_d;
+        activeZ[2] = last.plies_left;
+      }
+      deblunderingStarted = true;
+    }
+  }
 
   while (true) {
     auto& cur = data.fileContents[history.GetLength() - 1];
@@ -1052,7 +1108,8 @@ void ApplyDeblunder(FileData& data, SyzygyTablebase* tablebase) {
   }
 }
 
-void ConvertInputFormat(FileData& data, int newInputFormat) {
+template <typename FrameType>
+void ConvertInputFormat(FileData<FrameType>& data, int newInputFormat) {
   if (newInputFormat == -1) return;
 
   PositionHistory history;
@@ -1071,7 +1128,8 @@ void ConvertInputFormat(FileData& data, int newInputFormat) {
   }
 }
 
-void WriteNnueOutput(const FileData& data, const std::string& nnue_plain_file,
+template <typename FrameType>
+void WriteNnueOutput(const FileData<FrameType>& data, const std::string& nnue_plain_file,
                      ProcessFileFlags flags) {
   // Output data in Stockfish plain format.
   if (!nnue_plain_file.empty()) {
@@ -1116,7 +1174,8 @@ void WriteNnueOutput(const FileData& data, const std::string& nnue_plain_file,
   }
 }
 
-void WriteOutputs(const FileData& data, const std::string& file,
+template <typename FrameType>
+void WriteOutputs(const FileData<FrameType>& data, const std::string& file,
                   const std::string& outputDir) {
   // Write processed training data
   if (!outputDir.empty()) {
@@ -1131,12 +1190,13 @@ void WriteOutputs(const FileData& data, const std::string& file,
   }
 }
 
-FileData ProcessFileInternal(std::vector<V6TrainingData> fileContents,
-                             SyzygyTablebase* tablebase, float distTemp,
-                             float distOffset, float dtzBoost,
-                             int newInputFormat) {
+template <typename FrameType>
+FileData<FrameType> ProcessFileInternal(std::vector<FrameType> fileContents,
+                                        SyzygyTablebase* tablebase, float distTemp,
+                                        float distOffset, float dtzBoost,
+                                        int newInputFormat) {
   // Process and validate file data
-  FileData data = ProcessAndValidateFileData(std::move(fileContents));
+  FileData<FrameType> data = ProcessAndValidateFileData(std::move(fileContents));
 
   // Apply policy substitutions if available
   ApplyPolicySubstitutions(data);
@@ -1219,7 +1279,7 @@ void BuildSubs(const std::vector<std::string>& files) {
     while (reader.ReadChunk(&data)) {
       fileContents.push_back(data);
     }
-    Validate(fileContents);
+    Validate(std::span<const V6TrainingData>(fileContents));
     MoveList moves;
     for (size_t i = 1; i < fileContents.size(); i++) {
       moves.push_back(
@@ -1230,7 +1290,7 @@ void BuildSubs(const std::vector<std::string>& files) {
       // position before.
       moves.back().Flip();
     }
-    Validate(fileContents, moves);
+    Validate(std::span<const V6TrainingData>(fileContents), moves);
 
     // Subs are 'valid'.
     PositionHistory history;
@@ -1277,9 +1337,11 @@ void RunRescorer() {
   orig_counts[0] = 0;
   orig_counts[1] = 0;
   orig_counts[2] = 0;
+  orig_counts[3] = 0;
   fixed_counts[0] = 0;
   fixed_counts[1] = 0;
   fixed_counts[2] = 0;
+  fixed_counts[3] = 0;
   for (int i = 0; i < 11; i++) policy_bump_total_hist[i] = 0;
   for (int i = 0; i < 11; i++) policy_nobump_total_hist[i] = 0;
   options.Add<StringOption>(kSyzygyTablebaseId);
@@ -1410,17 +1472,21 @@ void RunRescorer() {
   }
   std::cout << std::endl;
   std::cout << "Original L: " << orig_counts[0] << " D: " << orig_counts[1]
-            << " W: " << orig_counts[2] << std::endl;
+            << " W: " << orig_counts[2] << " Adj: " << orig_counts[3]
+            << std::endl;
   std::cout << "After L: " << fixed_counts[0] << " D: " << fixed_counts[1]
-            << " W: " << fixed_counts[2] << std::endl;
+            << " W: " << fixed_counts[2] << " Adj: " << fixed_counts[3]
+            << std::endl;
   std::cout << "Gaviota DTM move_count rescores: " << gaviota_dtm_rescores
             << std::endl;
 }
 
-std::vector<V6TrainingData> RescoreTrainingData(
-    std::vector<V6TrainingData> fileContents, SyzygyTablebase* tablebase,
-    float distTemp, float distOffset, float dtzBoost, int newInputFormat) {
-  FileData data =
+template <typename FrameType>
+std::vector<FrameType> RescoreTrainingData(std::vector<FrameType> fileContents,
+                                           SyzygyTablebase* tablebase, float distTemp,
+                                           float distOffset, float dtzBoost,
+                                           int newInputFormat) {
+  FileData<FrameType> data =
       ProcessFileInternal(std::move(fileContents), tablebase, distTemp,
                           distOffset, dtzBoost, newInputFormat);
   return data.fileContents;
@@ -1466,5 +1532,11 @@ bool RescorerPolicySubstitutionSetup(std::string policySubsDir) {
   }
   return !policy_subs.empty();
 }
+
+// Explicit template instantiations.
+template std::vector<V6TrainingData> RescoreTrainingData(
+    std::vector<V6TrainingData>, SyzygyTablebase*, float, float, float, int);
+template std::vector<V7TrainingData> RescoreTrainingData(
+    std::vector<V7TrainingData>, SyzygyTablebase*, float, float, float, int);
 
 }  // namespace lczero

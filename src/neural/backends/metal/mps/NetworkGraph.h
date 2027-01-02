@@ -30,6 +30,8 @@
 #import <Metal/Metal.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 
+#import <vector>
+
 #import "neural/network_legacy.h"
 
 @interface MPSGraphTensor(Lc0Extensions)
@@ -54,21 +56,18 @@ static MPSImageFeatureChannelFormat fcFormat = MPSImageFeatureChannelFormatFloat
 
     // Variables to track results of graph inference.
     NSArray<MPSGraphTensor *> * _resultTensors;
-    NSArray<MPSGraphTensor *> * _targetTensors;
-    NSMutableDictionary<NSNumber *, MPSGraphTensorDataDictionary *> * _resultDataDicts;
-    NSMutableDictionary<NSString *, MPSGraphTensor *> * _readVariables;
-
-    // Variables for triple buffering
-    dispatch_semaphore_t _doubleBufferingSemaphore;
 
     // Global smolgen weights.
     float * __nullable _globalSmolgenWeights;
+    MPSGraphTensor * __nullable _globalSmolgenTensor;
+
+    // Batch sizes are padded up to one of these, so MPSGraph compiles a
+    // bounded number of executables.
+    std::vector<NSUInteger> _batchBuckets;
+
+    // Compiled executables, one per padded batch size.
+    NSMutableDictionary<NSNumber *, MPSGraphExecutable *> * _executables;
 }
-
-+(Lc0NetworkGraph * _Nonnull) getGraphAt:(NSNumber * _Nonnull)index;
-
-+(void) graphWithDevice:(id<MTLDevice> __nonnull)device
-                  index:(NSNumber * _Nonnull)index;
 
 -(nonnull instancetype) initWithDevice:(id<MTLDevice> __nonnull)device;
 
@@ -147,7 +146,7 @@ static MPSImageFeatureChannelFormat fcFormat = MPSImageFeatureChannelFormatFloat
                                               withKeys:(MPSGraphTensor * __nonnull)keys
                                             withValues:(MPSGraphTensor * __nonnull)values
                                                  heads:(NSUInteger)heads
-                                                parent:(MPSGraphTensor * __nonnull)parent
+                                     smolgenCompressed:(MPSGraphTensor * __nullable)smolgenCompressed
                                                smolgen:(lczero::MultiHeadWeights::Smolgen * __nullable)smolgen
                                      smolgenActivation:(NSString * __nullable)smolgenActivation
                                                  label:(NSString * __nonnull)label;
@@ -213,12 +212,12 @@ static MPSImageFeatureChannelFormat fcFormat = MPSImageFeatureChannelFormatFloat
                                                            masks:(uint64_t * __nonnull)masks
                                                          outputs:(float * __nonnull * __nonnull)outputBuffers;
 
--(nonnull MPSCommandBuffer *) runCommandSubBatchWithInputs:(float * __nonnull)inputs
-                                                     masks:(uint64_t * __nonnull)masks
-                                                  subBatch:(NSUInteger)subBatch
-                                              subBatchSize:(NSUInteger)subBatchSize;
+-(void) setMaxBatchSize:(NSUInteger)maxBatchSize;
 
--(void) copyResultsToBuffers:(float * __nonnull * __nonnull)outputBuffers
-                subBatchSize:(NSUInteger)subBatchSize;
+-(NSUInteger) paddedBatchSize:(NSUInteger)batchSize;
+
+-(nonnull MPSGraphTensor *) castTensor:(MPSGraphTensor * __nonnull)tensor
+                                toType:(MPSDataType)dataType
+                                 label:(NSString * __nonnull)label;
 
 @end
