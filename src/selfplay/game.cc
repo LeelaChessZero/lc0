@@ -65,6 +65,31 @@ const OptionId kOpeningStopProbId{
     "opening-stop-prob", "OpeningStopProb",
     "From each opening move, start a self-play game with probability max(p, "
     "1/n), where p is the value given and n the opening moves remaining."};
+const OptionId kSoftTargetBetaId{
+    "soft-target-beta", "SoftTargetBeta",
+    "1-ply post-hoc Boltzmann SoftTarget inverse temperature beta_t for "
+    "root_q/root_d/root_m training targets (0.0 = disabled, recommended: 3.0)."};
+const OptionId kSoftTargetBestQId{
+    "soft-target-best-q", "SoftTargetBestQ",
+    "When soft-target-beta > 0, also write SoftTarget to best_q/best_d/best_m "
+    "for non-proven positions (for rescorer ApplyDeblunder)."};
+const OptionId kPolicyDeblunderStrengthId{
+    "policy-deblunder-strength", "PolicyDeblunderStrength",
+    "P6 post-hoc Policy Deblundering Gaussian refutation penalty strength "
+    "(0.0 = disabled, recommended: 0.45 with floor 0.04 or 0.55 with floor "
+    "0.0)."};
+const OptionId kPolicyDeblunderZThreshId{
+    "policy-deblunder-z-thresh", "PolicyDeblunderZThresh",
+    "Statistical refutation z-score threshold above which P6 Policy "
+    "Deblundering suppresses refuted moves."};
+const OptionId kPolicyDeblunderFloorId{
+    "policy-deblunder-floor", "PolicyDeblunderFloor",
+    "Minimum residual visit multiplier for refuted moves under P6 Policy "
+    "Deblundering (0.0 = hard zeroing, 0.04 = soft floor)."};
+const OptionId kPolicyDeblunderSeFloorId{
+    "policy-deblunder-se-floor", "PolicyDeblunderSeFloor",
+    "Base Q standard-error floor for P6 Policy Deblundering z-score "
+    "calculation."};
 }  // namespace
 
 void SelfPlayGame::PopulateUciParams(OptionsParser* options) {
@@ -77,6 +102,12 @@ void SelfPlayGame::PopulateUciParams(OptionsParser* options) {
   PopulateTimeManagementOptions(classic::RunType::kSelfplay, options);
   options->Add<StringOption>(kSyzygyTablebaseId);
   options->Add<FloatOption>(kOpeningStopProbId, 0.0f, 1.0f) = 0.0f;
+  options->Add<FloatOption>(kSoftTargetBetaId, 0.0f, 20.0f) = 0.0f;
+  options->Add<BoolOption>(kSoftTargetBestQId) = false;
+  options->Add<FloatOption>(kPolicyDeblunderStrengthId, 0.0f, 10.0f) = 0.0f;
+  options->Add<FloatOption>(kPolicyDeblunderZThreshId, 0.0f, 10.0f) = 2.0f;
+  options->Add<FloatOption>(kPolicyDeblunderFloorId, 0.0f, 1.0f) = 0.04f;
+  options->Add<FloatOption>(kPolicyDeblunderSeFloorId, 0.001f, 0.5f) = 0.03f;
 }
 
 SelfPlayGame::SelfPlayGame(PlayerOptions white, PlayerOptions black,
@@ -257,11 +288,25 @@ void SelfPlayGame::Play(int white_threads, int black_threads, bool training,
       std::optional<EvalResult> nneval =
           options_[idx].backend->GetCachedEvaluation(EvalPosition{
               tree_[idx]->GetPositionHistory().GetPositions(), legal_moves});
+      TrainingTargetParams target_params;
+      target_params.soft_target_beta =
+          options_[idx].uci_options->Get<float>(kSoftTargetBetaId);
+      target_params.soft_target_best_q =
+          options_[idx].uci_options->Get<bool>(kSoftTargetBestQId);
+      target_params.policy_deblunder_strength =
+          options_[idx].uci_options->Get<float>(kPolicyDeblunderStrengthId);
+      target_params.policy_deblunder_z_thresh =
+          options_[idx].uci_options->Get<float>(kPolicyDeblunderZThreshId);
+      target_params.policy_deblunder_floor =
+          options_[idx].uci_options->Get<float>(kPolicyDeblunderFloorId);
+      target_params.policy_deblunder_se_floor =
+          options_[idx].uci_options->Get<float>(kPolicyDeblunderSeFloorId);
       training_data_.Add(tree_[idx]->GetCurrentHead(),
                          tree_[idx]->GetPositionHistory(), best_eval,
                          played_eval, best_is_proof, best_move, move,
                          legal_moves, nneval,
-                         search_->GetParams().GetPolicySoftmaxTemp());
+                         search_->GetParams().GetPolicySoftmaxTemp(),
+                         target_params);
     }
 
     if (enable_resign && move_number >= options_[idx].uci_options->Get<int>(
