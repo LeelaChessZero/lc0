@@ -800,6 +800,23 @@ if get_option('build_backends')
   endif
 
   ## ~~~~~~~~~~
+  ## RKNN
+  ## ~~~~~~~~~~
+  if get_option('rknn')
+    rknn_includes = []
+    if get_option('rknn_include') != ''
+      rknn_includes += include_directories(get_option('rknn_include'), is_system: true)
+    endif
+    if not cc.has_header('rknn_api.h', include_directories: rknn_includes)
+      error('RKNN requires rknn_api.h from the Rockchip SDK')
+    endif
+    includes += rknn_includes
+    deps += cc.find_library('rknnrt', dirs: get_option('rknn_libdirs'), required: true)
+    files += ['src/neural/backends/network_rknn.cc']
+    has_backends = true
+  endif
+
+  ## ~~~~~~~~~~
   ## ONNX
   ## ~~~~~~~~~~
   onnxruntime = cc.find_library('onnxruntime', dirs: get_option('onnx_libdir'),

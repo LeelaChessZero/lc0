@@ -123,6 +123,66 @@ CUDA can be downloaded and installed following the instructions in from <https:/
 
 *Note* that CUDA uses the system compiler and stops if it doesn't recognize the version, even if newer. This is more of an issue with new Linux versions, but you can get around with the `nvcc_ccbin` build option to specify a different compiler just for cuda. As an example, adding `-Dnvcc_ccbin=g++-11` to the build command line will use g++-11 with cuda instead of the system compiler.
 
+### Rockchip RKNN
+
+The optional RKNN backend targets Rockchip NPUs with a compatible RKNN
+Runtime. It was tested on a Firefly RK3588S. Supply the Rockchip
+[SDK header](https://github.com/airockchip/rknn-toolkit2/blob/master/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h)
+and matching `librknnrt.so` for the target architecture. Omit the two path
+options if the compiler and linker already find the SDK.
+
+```sh
+meson setup build/rknn -Drknn=true --buildtype=release \
+  -Drknn_include=/path/to/sdk/include -Drknn_libdirs=/path/to/sdk/lib
+meson compile -C build/rknn lc0
+LD_LIBRARY_PATH=/path/to/sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} \
+  build/rknn/lc0 --backend=rknn --weights=model.rknn
+```
+
+#### Model requirements
+
+Supply a model compiled for your SoC. To prepare an ONNX input for
+[RKNN-Toolkit2](https://github.com/airockchip/rknn-toolkit2), export a
+fixed batch of one on your host machine.
+
+```sh
+lc0 leela2onnx --input=original.pb.gz --output=model.onnx \
+  --onnx-batch-size=1 --onnx-data-type=f32
+```
+
+Compile the ONNX model separately for your target with RKNN-Toolkit2.
+The compiled model must expose a floating-point NHWC input of shape
+[1, 8, 8, 112]. Operator support and model compatibility depend on the
+target, toolkit, runtime and NPU driver. The expected outputs
+are `/output/policy` (1858 logits), `/output/wdl` (three probabilities after
+softmax), and `/output/mlh` (one moves-left estimate). Tensor dimensions
+alone cannot identify the encoding or whether WDL includes softmax.
+
+The default encoding is `INPUT_CLASSICAL_112_PLANE`. Run
+`lc0 describenet --weights=original.pb.gz` on the original Lc0 network.
+If the Input field differs, pass its exact name in the backend options,
+for example `--backend-opts=input_format=INPUT_112_WITH_CASTLING_PLANE`.
+For demux, place the shared option before the child definitions.
+
+#### Core selection
+
+On a single-core NPU, use one RKNN backend and omit `core`. Explicit
+core selection requires a multi-core runtime. The runtime chooses the
+core by default. To pin one context, set
+`--backend-opts=core=0` (or 1 or 2 where supported). On a three-core
+RK3588, use demux to evaluate independent positions concurrently. Each
+child loads its own copy of the model, increasing memory use.
+
+```sh
+build/rknn/lc0 --weights=/path/to/model.rknn --threads=1 --minibatch-size=3 \
+  --backend=demux \
+  --backend-opts='a(backend=rknn,core=0),b(backend=rknn,core=1),c(backend=rknn,core=2)'
+```
+
+Omit the `core` entries to let the runtime schedule each child. Use
+`lc0 backendbench` with the same backend options and batch size to
+compare throughput on your device.
+
 ### ONNX
 
 Lc0 offers several ONNX based backends, namely onnx-cpu, onnx-cuda, onnx-trt, onnx-rocm and on Windows onnx-dml, utilizing the execution providers offered by onnxruntime.
