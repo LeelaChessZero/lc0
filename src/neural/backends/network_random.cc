@@ -94,6 +94,15 @@ class RandomNetworkComputation : public NetworkComputation {
            (a / 10000.0f);
   }
 
+  float GetEVal(int sample) const override {
+    if (uniform_mode_) return 0.0f;
+    // Error head outputs squared error in [0.0, 1.0], heavily concentrated
+    // near zero; u^4 spans [0.0, 1.0) with median sqrt(e) = 0.25.
+    float u = (HashCat({inputs_[sample], 5678}) % 10000) / 10000.0f;
+    float u2 = u * u;
+    return u2 * u2;
+  }
+
  private:
   std::vector<std::uint64_t> inputs_;
   int delay_ms_ = 0;
@@ -113,7 +122,7 @@ class RandomNetwork : public Network {
                     "input_mode",
                     pblczero::NetworkFormat::INPUT_CLASSICAL_112_PLANE)),
             pblczero::NetworkFormat::OUTPUT_WDL,
-            pblczero::NetworkFormat::MOVES_LEFT_NONE} {}
+            pblczero::NetworkFormat::MOVES_LEFT_NONE, !uniform_mode_} {}
   std::unique_ptr<NetworkComputation> NewComputation() override {
     return std::make_unique<RandomNetworkComputation>(delay_ms_, seed_,
                                                       uniform_mode_);

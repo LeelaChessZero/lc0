@@ -227,7 +227,9 @@ class SearchWorker {
       : search_(search),
         history_(search_->played_history_),
         params_(params),
-        moves_left_support_(search_->backend_attributes_.has_mlh) {
+        moves_left_support_(search_->backend_attributes_.has_mlh),
+        use_uncertainty_weighting_(params_.GetUseUncertaintyWeighting() &&
+                                   search_->backend_attributes_.has_err) {
     task_workers_ = params.GetTaskWorkersPerSearchWorker();
     if (task_workers_ < 0) {
       if (search_->backend_attributes_.runs_on_cpu) {
@@ -484,15 +486,13 @@ class SearchWorker {
   // terminal or its child low node is a transposition. Also update bounds and
   // terminal status of node @n using information from its child low node.
   // Return true if adjustment happened.
-  bool MaybeAdjustForTerminalOrTransposition(Node* n,
-                                             const std::shared_ptr<LowNode>& nl,
-                                             float& v, float& d, float& m,
-                                             uint32_t& n_to_fix, float& v_delta,
-                                             float& d_delta, float& m_delta,
-                                             bool& update_parent_bounds) const;
+  bool MaybeAdjustForTerminalOrTransposition(
+      Node* n, const std::shared_ptr<LowNode>& nl, float& v, float& d, float& m,
+      float avg_weight, double& weight_to_fix, float& v_delta, float& d_delta,
+      float& m_delta, bool& update_parent_bounds) const;
   void DoBackupUpdateSingleNode(const NodeToProcess& node_to_process);
   // Returns whether a node's bounds were set based on its children.
-  bool MaybeSetBounds(Node* p, float m, uint32_t* n_to_fix, float* v_delta,
+  bool MaybeSetBounds(Node* p, float m, double* weight_to_fix, float* v_delta,
                       float* d_delta, float* m_delta) const;
   void PickNodesToExtend(int collision_limit);
   void PickNodesToExtendTask(const BackupPath& path, int collision_limit,
@@ -531,6 +531,7 @@ class SearchWorker {
   int number_out_of_order_ = 0;
   const SearchParams& params_;
   const bool moves_left_support_;
+  const bool use_uncertainty_weighting_;
   classic::IterationStats iteration_stats_;
   classic::StoppersHints latest_time_manager_hints_;
 

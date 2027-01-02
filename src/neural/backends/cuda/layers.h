@@ -67,7 +67,7 @@ inline constexpr bool kHasInt8 =
 // memory for input and output tensors is provided by caller of Eval.
 
 // Per-position state of nets whose attention reads the board's attack graph
-// (NETWORK_ATTENTIONBODY_BT6): the attack-graph bits [N, 64, 64] (one uint64
+// (NETWORK_ATTENTIONBODY_V2): the attack-graph bits [N, 64, 64] (one uint64
 // per square pair, see kernels.h) and the static pair stream Z
 // [N, 64 * 64, pair_d_e]. AttentionBody computes them once per evaluation;
 // the encoder blocks and the policy head read them. They live after the
@@ -500,7 +500,7 @@ class EncoderBlock {
   DataType *ln1_gammas, *ln1_betas;
 
   DataType *ffn_dense1_w, *ffn_dense1_b;
-  DataType *ffn_dense_gate_w = nullptr;  // ACTIVATION_SWIGLU
+  DataType *ffn_dense_gate_w = nullptr;  // ACTIVATION_GLU
   DataType *ffn_dense2_w, *ffn_dense2_b;
 
   DataType *ln2_gammas, *ln2_betas;
@@ -726,7 +726,7 @@ class ValueHead : public BaseLayer<DataType> {
 
  public:
   ValueHead(BaseLayer<DataType>* ip, const MultiHeadWeights::ValueHead& weights,
-            void* scratch, bool attention_body, bool wdl,
+            void* scratch, bool attention_body, bool wdl, bool wdl_err,
             ActivationFunction act, int max_batch_size, bool use_gemm_ex);
   ~ValueHead();
   void Eval(int N, DataType* output, const DataType* input,
@@ -747,6 +747,7 @@ class ValueHead : public BaseLayer<DataType> {
   int embedding_size_;
   int value_hidden_size_;
   bool wdl_;
+  bool wdl_err_;
   bool attention_body_;
   ActivationFunction act_;
 };

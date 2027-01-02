@@ -847,18 +847,16 @@ __global__ void softmax_opt_64_kernel(T* output, const T* input,
     x[0] = clamp(x[0], -kTwiceHalfMax, kTwiceHalfMax);
     x[1] = clamp(x[1], -kTwiceHalfMax, kTwiceHalfMax);
   }
-  float threadMax = max(x[0], x[1]);
+  float threadMax = fmaxf(x[0], x[1]);
   float maxval = warpMax(threadMax);
-  maxval = subgroupBroadcast0(maxval);
 
-  ex[0] = exp(x[0] - maxval);
-  ex[1] = exp(x[1] - maxval);
+  ex[0] = __expf(x[0] - maxval);
+  ex[1] = __expf(x[1] - maxval);
 
   float threadSum = ex[0] + ex[1];
   float Sum = warpReduce(threadSum);
-  Sum = subgroupBroadcast0(Sum);
 
-  const float inv_sum = 1.0f / Sum;
+  const float inv_sum = __frcp_rn(Sum);
   ex[0] = ex[0] * inv_sum;
   ex[1] = ex[1] * inv_sum;
 
@@ -939,30 +937,47 @@ void Softmax(int N, int C, T* output, const T* input, const T* input2,
   ReportCUDAErrors(cudaGetLastError());
 }
 
-__device__ __forceinline__ float shared_sum_for_layer_norm(float x) {
-  // compute warp-wide sum
-  float s = warpReduce(x);
+// Block-wide reduction of a (sum, sum-of-squares) pair for layer_norm_kernel.
+// Replaces two calls to the old shared_sum_for_layer_norm() (mean pass +
+// variance pass = 4 barriers); this does both values in ONE butterfly plus a
+// single barrier. The y-dimension fold is done locally by every thread
+// (blockDim.y <= 16) instead of a write-then-reduce round, removing the
+// second barrier entirely.
+__device__ __forceinline__ void shared_sumsq_for_layer_norm(float x, float x2,
+                                                            float* sum_out,
+                                                            float* sumsq_out) {
+  // Warp-wide butterfly for both values; interleaving the two chains hides
+  // shuffle latency. Full butterfly leaves identical sums in all lanes.
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    x += warpShflXor(x, mask);
+    x2 += warpShflXor(x2, mask);
+  }
+  if (blockDim.y == 1) {
+    *sum_out = x;
+    *sumsq_out = x2;
+    return;
+  }
 
-  // warp-wide sums
-  // Max product of the two dimension for the below array is 16 (512/32), but
-  // we make each dimension 16 for simplicity. if shared memory capacity is the
-  // bottleneck (it's not), we can convert these to single dim array and
-  // dynamically index
+  // Max product of the two dimensions for the below arrays is 16 (512/32),
+  // but we make each dimension 16 for simplicity.
   __shared__ float sum[16][16];
+  __shared__ float sumsq[16][16];
 
-  // compute sum across C dimension using the warp wide partial sums
-  if (threadIdx.x == 0) sum[threadIdx.z][threadIdx.y] = s;
-  lc0SyncThreads();
-
-  if (threadIdx.x == 0 && threadIdx.y == 0) {
-    float cSum = 0;
-    for (int j = 0; j < blockDim.y; j++) cSum += sum[threadIdx.z][j];
-    sum[threadIdx.z][0] = cSum;
+  if (threadIdx.x == 0) {
+    sum[threadIdx.z][threadIdx.y] = x;
+    sumsq[threadIdx.z][threadIdx.y] = x2;
   }
   lc0SyncThreads();
 
-  // s now contains the sum across C dimension
-  return sum[threadIdx.z][0];
+  // Every thread folds the y partial sums locally — no second barrier needed.
+  float s = 0, s2 = 0;
+  for (int j = 0; j < blockDim.y; j++) {
+    s += sum[threadIdx.z][j];
+    s2 += sumsq[threadIdx.z][j];
+  }
+  *sum_out = s;
+  *sumsq_out = s2;
 }
 
 // Each thread processes 4 elements
@@ -975,14 +990,15 @@ __global__ void layer_norm_kernel(int N, int C, T* output, const T* input,
                                   ActivationFunction act) {
   int n = blockIdx.x * blockDim.z + threadIdx.z;
   int c = (threadIdx.y * 32 + threadIdx.x) * 16;
-  // An out-of-range row (n >= N) must NOT early-return: shared_sum_for_layer_norm
-  // calls lc0SyncThreads(), and on a 64-lane wavefront two threadIdx.z rows share
-  // one wavefront, so returning the padding row while its partner survives is a
-  // partial-wavefront barrier -> GPU fault on AMD (it is benign on NVIDIA only
-  // because whole 32-lane warps exit). Instead fold it into oobThread so the
-  // padding row skips every load/store (each guarded by !oobThread) yet still
-  // reaches both barriers. Padding rows own their own sum[threadIdx.z] slot, so
-  // valid rows are never corrupted. Arch-unified: identical results on NVIDIA.
+  // An out-of-range row (n >= N) must NOT early-return:
+  // shared_sumsq_for_layer_norm calls lc0SyncThreads(), and on a 64-lane
+  // wavefront two threadIdx.z rows share one wavefront, so returning the
+  // padding row while its partner survives is a partial-wavefront barrier ->
+  // GPU fault on AMD (it is benign on NVIDIA only because whole 32-lane warps
+  // exit). Instead fold it into oobThread so the padding row skips every
+  // load/store (each guarded by !oobThread) yet still reaches both barriers.
+  // Padding rows own their own sum[threadIdx.z] slot, so valid rows are never
+  // corrupted. Arch-unified: identical results on NVIDIA.
   bool oobThread = (c >= C) || (n >= N);
   if (n >= N) n = N - 1;  // keep index arithmetic in-bounds; loads are guarded
 
@@ -1037,38 +1053,32 @@ __global__ void layer_norm_kernel(int N, int C, T* output, const T* input,
     }
   }
 
-  // 1. Compute mean
-  float s = 0;
+  // 1+2. Compute mean and variance in a single pass (sum + sum of squares),
+  // using one block-wide reduction instead of two.
+  float s = 0, s2 = 0;
   if (!oobThread) {
     if (skip != nullptr) {
       for (int i = 0; i < 16; i++) {
         val[i] = activate(val[i], act) * alpha + oth[i];
         s += val[i];
+        s2 += val[i] * val[i];
       }
     } else {
       for (int i = 0; i < 16; i++) {
         val[i] = activate(val[i], act) * alpha;
         s += val[i];
+        s2 += val[i] * val[i];
       }
     }
   }
 
-  s = shared_sum_for_layer_norm(s);
-  float mean = s / C;
-
-  // 2. Compute varience
-  s = 0;
-  if (!oobThread) {
-    for (int i = 0; i < 16; i++) {
-      float d = val[i] - mean;
-      float d_sq = d * d;
-      s += d_sq;
-    }
-  }
-  // All warps must read the mean before the variance reduction reuses sum.
-  lc0SyncThreads();
-  s = shared_sum_for_layer_norm(s);
-  float var = s / C;
+  float rowSum, rowSqSum;
+  shared_sumsq_for_layer_norm(s, s2, &rowSum, &rowSqSum);
+  float mean = rowSum / C;
+  // E[x^2] - mean^2 with fp32 accumulation: the cancellation error is a few
+  // ulps of mean^2, far below half-precision output resolution for LN inputs
+  // of this magnitude. Clamp guards against negative rounding artifacts.
+  float var = fmaxf(rowSqSum / C - mean * mean, 0.0f);
 
   if (!oobThread) {
     // Load from memory (16 elements a time)
@@ -1087,11 +1097,10 @@ __global__ void layer_norm_kernel(int N, int C, T* output, const T* input,
   }
 
   // 3. Normalize
+  const float inv_std = rsqrtf(var + ep);
+#pragma unroll
   for (int i = 0; i < 16; i++) {
-    float d = val[i] - mean;
-    float norm = d / sqrt(var + ep);
-    float op = norm * oth[i];
-    val[i] = op;
+    val[i] = (val[i] - mean) * inv_std * oth[i];
   }
 
   if (!oobThread) {
@@ -1359,7 +1368,7 @@ void applyInputGating(T* output, const T* input, const T* mult, const T* add,
   ReportCUDAErrors(cudaGetLastError());
 }
 
-// output = (input + bias) * sigmoid(gate): the gated FFN (ACTIVATION_SWIGLU).
+// output = (input + bias) * sigmoid(gate): the gated FFN (ACTIVATION_GLU).
 // input, gate and output are [N, C]; bias is [C].
 template <typename T>
 __global__ void addBiasSwiGLU_kernel(T* output, const T* input, const T* bias,
@@ -1382,17 +1391,17 @@ void addBiasSwiGLU(T* output, const T* input, const T* bias, const T* gate,
 }
 
 // ---------------------------------------------------------------------------
-// Attack graph and static pair stream (NETWORK_ATTENTIONBODY_BT6).
+// Attack graph and static pair stream (NETWORK_ATTENTIONBODY_V2).
 //
 // The attack graph E [kAttackGraphChannels, 64, 64] holds binary channels over
 // square pairs (i, j), computed from the piece planes of the position and of
 // the position before it. It is stored as one uint64 per (position, i, j):
 // bit c < 17 is base channel c at (i, j), bit 17 + c is base channel c at
 // (j, i) (the "_T" channels). The base channels, in the order of
-// NetworkFormat.bt6.edge_channel: attacks_stm, attacks_opp, defends_stm,
-// defends_opp, xray_stm, xray_opp, pinray_stm, pinray_opp, kingring1_opp,
-// kingring1_own, kingring2_opp, kingring2_own, blockescape, gained_stm,
-// gained_opp, lost_stm, lost_opp.
+// NetworkFormat.attention_body.edge_channel: attacks_stm, attacks_opp,
+// defends_stm, defends_opp, xray_stm, xray_opp, pinray_stm, pinray_opp,
+// kingring1_opp, kingring1_own, kingring2_opp, kingring2_own, blockescape,
+// gained_stm, gained_opp, lost_stm, lost_opp.
 
 namespace {
 __device__ __forceinline__ uint64_t SquareBit(int r, int c) {

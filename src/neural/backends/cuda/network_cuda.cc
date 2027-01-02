@@ -66,17 +66,12 @@ class CudaNetwork;
 // features this backend lacks says so.
 static std::string MissingHeadMessage(
     const std::string& kind, const std::string& name,
-    const std::vector<std::string>& unsupported, const std::string& features,
-    bool from_file) {
-  const std::string what = from_file
-                               ? "The net file's default " + kind + " head '"
-                               : "The " + kind + " head '";
+    const std::vector<std::string>& unsupported, const std::string& features) {
   if (std::find(unsupported.begin(), unsupported.end(), name) !=
       unsupported.end()) {
-    return what + name + "' needs features (" + features +
+    return "The " + kind + " head '" + name + "' needs features (" + features +
            ") that this backend does not support.";
   }
-  if (from_file) return what + name + "' does not exist in this net.";
   return "The " + kind + " head you specified '" + name +
          "' does not exist in this net.";
 }
@@ -117,16 +112,16 @@ static size_t getMaxAttentionHeadSize(
   return size;
 }
 
-// The parts of a NETWORK_ATTENTIONBODY_BT6 file this backend runs: the SwiGLU
+// The parts of a NETWORK_ATTENTIONBODY_V2 file this backend runs: the SwiGLU
 // FFN, the attack-graph attention terms, the static pair stream, the
 // attention output gate, pre-norm blocks and the edge stream. Other BT6 parts
 // are refused by name rather than ignored.
 void CheckBt6Format(const pblczero::Net& file) {
   const auto& nf = file.format().network_format();
-  if (!nf.has_bt6()) {
-    throw Exception("NETWORK_ATTENTIONBODY_BT6 file without bt6 format.");
+  if (!nf.has_attention_body()) {
+    throw Exception("NETWORK_ATTENTIONBODY_V2 file without attention_body.");
   }
-  const auto& bt6 = nf.bt6();
+  const auto& bt6 = nf.attention_body();
   const auto& w = file.weights();
   auto refuse = [](const std::string& what) {
     throw Exception(what + " is not supported by the " BACKEND_NAME
@@ -134,13 +129,15 @@ void CheckBt6Format(const pblczero::Net& file) {
   };
   if (bt6.prenorm() != w.has_encoder_final_norm()) {
     throw Exception(
-        "bt6.prenorm and encoder_final_norm must be given together.");
+        "attention_body.prenorm and encoder_final_norm must be given "
+        "together.");
   }
   if (bt6.kv_heads() != 0 && bt6.kv_heads() != bt6.heads()) {
-    refuse("Grouped KV heads (bt6.kv_heads)");
+    refuse("Grouped KV heads (attention_body.kv_heads)");
   }
   if (bt6.edge_update_after_size() != w.edge_stream().update_size()) {
-    throw Exception("bt6.edge_update_after does not match the edge stream.");
+    throw Exception(
+        "attention_body.edge_update_after does not match the edge stream.");
   }
   // The attack-graph channels must be those computeAttackGraph produces:
   // the base channels, then their transposes.
@@ -216,7 +213,7 @@ static size_t getMaxAttentionBodySize(const MultiHeadWeights& weights, int N) {
 template <typename DataType>
 class CudaNetworkComputation : public NetworkComputation {
  public:
-  CudaNetworkComputation(CudaNetwork<DataType>* network, bool wdl,
+  CudaNetworkComputation(CudaNetwork<DataType>* network, bool wdl, bool wdl_err,
                          bool moves_left);
   ~CudaNetworkComputation();
 
@@ -264,6 +261,13 @@ class CudaNetworkComputation : public NetworkComputation {
     return 0.0f;
   }
 
+  float GetEVal(int sample) const override {
+    if (wdl_err_) {
+      return FromType(inputs_outputs_->op_value_err_mem_[sample]);
+    }
+    return 0.0f;
+  }
+
   float GetPVal(int sample, int move_id) const override {
     return FromType(
         inputs_outputs_->op_policy_mem_[sample * kNumOutputPolicy + move_id]);
@@ -281,6 +285,7 @@ class CudaNetworkComputation : public NetworkComputation {
   std::unique_ptr<InputsOutputs<DataType>> inputs_outputs_;
   int batch_size_;
   bool wdl_;
+  bool wdl_err_;
   bool moves_left_;
 
   CudaNetwork<DataType>* network_;
@@ -304,8 +309,8 @@ class CudaNetwork : public Network {
     attn_body_ =
         nf.network() == NF::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT ||
         nf.network() == NF::NETWORK_ATTENTIONBODY_WITH_MULTIHEADFORMAT ||
-        nf.network() == NF::NETWORK_ATTENTIONBODY_BT6;
-    if (nf.network() == NF::NETWORK_ATTENTIONBODY_BT6) CheckBt6Format(file);
+        nf.network() == NF::NETWORK_ATTENTIONBODY_V2;
+    if (nf.network() == NF::NETWORK_ATTENTIONBODY_V2) CheckBt6Format(file);
 
     max_batch_size_ = options.GetOrDefault<int>("max_batch", 1024);
     // min_batch_size_ is chosen as 4 as it is common that for sizes less than
@@ -532,23 +537,20 @@ class CudaNetwork : public Network {
     }
 
     std::string policy_head =
-        options.GetOrDefault<std::string>("policy_head",
-                                          weights.default_policy_head);
+        options.GetOrDefault<std::string>("policy_head", "vanilla");
     // Check that selected policy head exists.
     if (!weights.policy_heads.contains(policy_head)) {
-      throw Exception(MissingHeadMessage(
-          "policy", policy_head, weights.unsupported_policy_heads,
-          "child-Q bins or depth attention",
-          !options.Exists<std::string>("policy_head")));
+      throw Exception(MissingHeadMessage("policy", policy_head,
+                                         weights.unsupported_policy_heads,
+                                         "child-Q bins or depth attention"));
     }
     std::string value_head =
-        options.GetOrDefault<std::string>("value_head",
-                                          weights.default_value_head);
+        options.GetOrDefault<std::string>("value_head", "winner");
     // Check that selected value head exists.
     if (!weights.value_heads.contains(value_head)) {
-      throw Exception(MissingHeadMessage(
-          "value", value_head, weights.unsupported_value_heads,
-          "depth attention", !options.Exists<std::string>("value_head")));
+      throw Exception(MissingHeadMessage("value", value_head,
+                                         weights.unsupported_value_heads,
+                                         "depth attention"));
     }
     const size_t pair_d_e = weights.pair_t_off.size() / 225;
     if (!weights.policy_heads.at(policy_head).pair_u.empty() &&
@@ -637,6 +639,8 @@ class CudaNetwork : public Network {
         }
       }
     }
+    std::string error_head =
+        options.GetOrDefault<std::string>("error_head", "st");
 
     // Attention policy head or body may need more memory
     size_t attentionPolicySize =
@@ -665,7 +669,8 @@ class CudaNetwork : public Network {
             : 0;
     // Pre-norm blocks: the float residual stream after that; the edge
     // stream's state after that (layers.h).
-    if (nf.network() == NF::NETWORK_ATTENTIONBODY_BT6 && nf.bt6().prenorm()) {
+    if (nf.network() == NF::NETWORK_ATTENTIONBODY_V2 &&
+        nf.attention_body().prenorm()) {
       prenorm_residual_bytes_ =
           PrenormResidual::Bytes(max_batch_size_, weights.ip_emb_b.size());
     }
@@ -779,8 +784,8 @@ class CudaNetwork : public Network {
       activations.default_activation = act;
 
       AttentionBodyConstants constants;
-      if (nf.network() == NF::NETWORK_ATTENTIONBODY_BT6) {
-        const auto& bt6 = nf.bt6();
+      if (nf.network() == NF::NETWORK_ATTENTIONBODY_V2) {
+        const auto& bt6 = nf.attention_body();
         constants.encoder_alpha =
             bt6.has_residual_alpha() ? bt6.residual_alpha() : 1.0f;
         constants.embedding_ffn_alpha = bt6.embedding_ffn_alpha();
@@ -930,9 +935,22 @@ class CudaNetwork : public Network {
              pblczero::NetworkFormat::VALUE_WDL;
       BaseLayer<DataType>* lastlayer = attn_body_ ? encoder_last_ : resi_last_;
       auto value_main = std::make_unique<ValueHead<DataType>>(
-          lastlayer, head, scratch_mem_, attn_body_, wdl_, act, max_batch_size_,
-          use_gemm_ex);
+          lastlayer, head, scratch_mem_, attn_body_, wdl_, false, act,
+          max_batch_size_, use_gemm_ex);
       network_.emplace_back(std::move(value_main));
+
+      if (weights.value_heads.contains(error_head)) {
+        const MultiHeadWeights::ValueHead& err_head =
+            weights.value_heads.at(error_head);
+        wdl_err_ = !err_head.ip_val_err_b.empty();
+        capabilities_.has_err = wdl_err_;
+        if (wdl_err_) {
+          auto value_err = std::make_unique<ValueHead<DataType>>(
+              lastlayer, err_head, scratch_mem_, attn_body_, wdl_, true, act,
+              max_batch_size_, use_gemm_ex);
+          network_.emplace_back(std::move(value_err));
+        }
+      }
     }
 
     // Moves left head
@@ -1017,7 +1035,7 @@ class CudaNetwork : public Network {
     // pre-allocate cuda graphs for search threads
     auto allocateCudaGraphs = [&] {
       ReportCUDAErrors(cudaSetDevice(gpu_id_));
-      CudaNetworkComputation<DataType> comp(this, wdl_, moves_left_);
+      CudaNetworkComputation<DataType> comp(this, wdl_, wdl_err_, moves_left_);
       comp.AddInput(InputPlanes{(size_t)kNumInputPlanes});
       // Make sure cublas is initialized in this thread.
       comp.ComputeBlocking();
@@ -1056,7 +1074,8 @@ class CudaNetwork : public Network {
     auto planes = Int8CalibrationPositions(
         file.format().network_format().input(), 4 * batch);
     for (int first = 0; first < 4 * batch; first += batch) {
-      CudaNetworkComputation<DataType> computation(this, wdl_, moves_left_);
+      CudaNetworkComputation<DataType> computation(this, wdl_, wdl_err_,
+                                                   moves_left_);
       for (int i = first; i < first + batch; ++i) {
         computation.AddInput(std::move(planes[i]));
       }
@@ -1185,6 +1204,7 @@ class CudaNetwork : public Network {
 
     auto* opPol = io->op_policy_mem_gpu_;
     auto* opVal = io->op_value_mem_gpu_;
+    auto* opValErr = io->op_value_err_mem_gpu_;
     auto* opMov = io->op_moves_left_mem_gpu_;
 
     // Figure out if the memory requirment for running the res block would fit
@@ -1365,17 +1385,21 @@ class CudaNetwork : public Network {
         sizeof(io->op_policy_mem_[0]) * kNumOutputPolicy * batchSize,
         cudaMemcpyDeviceToHost, download_stream));
 
+    auto record_compute_ordering = [&]() {
+      if (!multi_stream_) {
+#if CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
+        ReportCUDAErrors(
+            cudaEventRecordWithFlags(compute_ordering_event_, compute_stream,
+                                     capture ? cudaEventRecordExternal : 0));
+#endif
+      }
+    };
+
     // value head
     network_[l++]->Eval(batchSize, (DataType*)opVal, flow, spare2, scratch_mem,
                         scratch_size_, nullptr, cublas,
                         compute_stream);  // value head
-    if (!moves_left_ && !multi_stream_) {
-#if CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
-      ReportCUDAErrors(
-          cudaEventRecordWithFlags(compute_ordering_event_, compute_stream,
-                                   capture ? cudaEventRecordExternal : 0));
-#endif
-    }
+    if (!wdl_err_ && !moves_left_) record_compute_ordering();
     ReportCUDAErrors(cudaEventRecord(io->value_done_event_, compute_stream));
     ReportCUDAErrors(
         cudaStreamWaitEvent(download_stream, io->value_done_event_, 0));
@@ -1392,6 +1416,22 @@ class CudaNetwork : public Network {
 #endif
     }
 
+    if (wdl_err_) {
+      // value error head
+      network_[l++]->Eval(batchSize, (DataType*)opValErr, flow, spare2,
+                          scratch_mem, scratch_size_, nullptr, cublas,
+                          compute_stream);  // value error head
+      if (!moves_left_) record_compute_ordering();
+      ReportCUDAErrors(
+          cudaEventRecord(io->value_err_done_event_, compute_stream));
+      ReportCUDAErrors(
+          cudaStreamWaitEvent(download_stream, io->value_err_done_event_, 0));
+      ReportCUDAErrors(
+          cudaMemcpyAsync(io->op_value_err_mem_, io->op_value_err_mem_gpu_,
+                          sizeof(io->op_value_err_mem_[0]) * batchSize,
+                          cudaMemcpyDeviceToHost, download_stream));
+    }
+
     if (moves_left_) {
       // Moves left head
       network_[l++]->Eval(batchSize, spare1, flow, nullptr, scratch_mem,
@@ -1406,13 +1446,7 @@ class CudaNetwork : public Network {
       network_[l++]->Eval(batchSize, (DataType*)opMov, spare2, nullptr,
                           scratch_mem, scratch_size_, nullptr, cublas,
                           compute_stream);
-      if (!multi_stream_) {
-#if CUDA_GRAPH_SUPPORTS_EXTERNAL_EVENTS
-        ReportCUDAErrors(
-            cudaEventRecordWithFlags(compute_ordering_event_, compute_stream,
-                                     capture ? cudaEventRecordExternal : 0));
-#endif
-      }
+      record_compute_ordering();
       ReportCUDAErrors(
           cudaEventRecord(io->moves_left_done_event_, compute_stream));
       ReportCUDAErrors(
@@ -1512,8 +1546,8 @@ class CudaNetwork : public Network {
     if (device != gpu_id_) {
       ReportCUDAErrors(cudaSetDevice(gpu_id_));
     }
-    return std::make_unique<CudaNetworkComputation<DataType>>(this, wdl_,
-                                                              moves_left_);
+    return std::make_unique<CudaNetworkComputation<DataType>>(
+        this, wdl_, wdl_err_, moves_left_);
   }
 
   std::unique_ptr<InputsOutputs<DataType>> GetInputsOutputs() {
@@ -1521,7 +1555,7 @@ class CudaNetwork : public Network {
     if (free_inputs_outputs_.empty()) {
       constexpr bool is_fp16 = std::is_same<half, DataType>::value;
       return std::make_unique<InputsOutputs<DataType>>(
-          max_batch_size_, wdl_, moves_left_, tensor_mem_size_,
+          max_batch_size_, wdl_, wdl_err_, moves_left_, tensor_mem_size_,
           scratch_size_ + attack_graph_bytes_ + prenorm_residual_bytes_ +
               edge_state_bytes_,
           !has_tensor_cores_ && is_fp16,
@@ -1547,7 +1581,7 @@ class CudaNetwork : public Network {
   }
 
  private:
-  const NetworkCapabilities capabilities_;
+  NetworkCapabilities capabilities_;
   int gpu_id_;
   int l2_cache_size_;
   int opt_batch_size_;
@@ -1555,6 +1589,7 @@ class CudaNetwork : public Network {
   int min_batch_size_;
   bool enable_graph_capture_;
   bool wdl_;
+  bool wdl_err_ = false;
   bool moves_left_;
   bool use_res_block_winograd_fuse_opt_;  // fuse operations inside the residual
                                           // tower
@@ -1697,8 +1732,8 @@ class CudaNetwork : public Network {
 
 template <typename DataType>
 CudaNetworkComputation<DataType>::CudaNetworkComputation(
-    CudaNetwork<DataType>* network, bool wdl, bool moves_left)
-    : wdl_(wdl), moves_left_(moves_left), network_(network) {
+    CudaNetwork<DataType>* network, bool wdl, bool wdl_err, bool moves_left)
+    : wdl_(wdl), wdl_err_(wdl_err), moves_left_(moves_left), network_(network) {
   batch_size_ = 0;
   inputs_outputs_ = network_->GetInputsOutputs();
 }
@@ -1768,7 +1803,7 @@ std::unique_ptr<Network> MakeCudaNetwork(const std::optional<WeightsFile>& w,
     case NF::NETWORK_SE_WITH_HEADFORMAT:
     case NF::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT:
     case NF::NETWORK_ATTENTIONBODY_WITH_MULTIHEADFORMAT:
-    case NF::NETWORK_ATTENTIONBODY_BT6:
+    case NF::NETWORK_ATTENTIONBODY_V2:
       break;
     default:
       throw Exception("Network format " +
@@ -1860,7 +1895,7 @@ std::unique_ptr<Network> MakeCudaNetworkBf16(
     using NF = pblczero::NetworkFormat;
     if (nf.network() != NF::NETWORK_ATTENTIONBODY_WITH_HEADFORMAT &&
         nf.network() != NF::NETWORK_ATTENTIONBODY_WITH_MULTIHEADFORMAT &&
-        nf.network() != NF::NETWORK_ATTENTIONBODY_BT6) {
+        nf.network() != NF::NETWORK_ATTENTIONBODY_V2) {
       CERR << "WARNING: The " BACKEND_NAME_LC "-bf16 backend currently only supports transformer networks (BT2/BT3/BT4). "
               "Switching to [" BACKEND_NAME_LC "-fp16]...";
       return MakeCudaNetwork<half>(weights, options);

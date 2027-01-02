@@ -34,6 +34,7 @@
 #include "search/classic/search.h"
 #include "search/classic/stoppers/factory.h"
 #include "search/classic/stoppers/stoppers.h"
+#include "utils/configfile.h"
 #include "utils/string.h"
 
 namespace lczero {
@@ -68,7 +69,11 @@ void Benchmark::Run(bool run_shorter_benchmark) {
     options.Add<IntOption>(kNumPositionsId, 1, 34) = 34;
   }
 
-  if (!options.ProcessAllFlags()) return;
+  // The default config file is not read, to keep results comparable. A config
+  // file is only used when it is given on the command line.
+  ConfigFile::PopulateOptions(&options, false);
+
+  if (!ConfigFile::Init(false) || !options.ProcessAllFlags()) return;
 
   try {
     auto option_dict = options.GetOptionsDict();

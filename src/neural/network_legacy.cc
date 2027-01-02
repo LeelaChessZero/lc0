@@ -330,12 +330,13 @@ MultiHeadWeights::MultiHeadWeights(const pblczero::Weights& weights)
     }
     // Named heads beyond the fixed ones. A head that needs more than these
     // structs hold (child-Q bins, depth attention) is not loaded, only noted.
+    // net.proto has no fields for depth attention, so the name has to tell it.
     // An entry without a name (some files carry an empty one) is skipped.
     for (const auto& entry : weights.policy_heads().policy_head_map()) {
       const std::string name(entry.key());
       if (name.empty()) continue;
       const auto& head = entry.value();
-      if (head.has_cq_w_bins() || head.has_depth_square_attention()) {
+      if (head.has_cq_w_bins() || name.starts_with("pda_")) {
         unsupported_policy_heads.push_back(name);
         continue;
       }
@@ -378,8 +379,7 @@ MultiHeadWeights::MultiHeadWeights(const pblczero::Weights& weights)
       const std::string name(entry.key());
       if (name.empty()) continue;
       const auto& head = entry.value();
-      if (head.has_depth_square_attention() ||
-          head.has_depth_global_attention()) {
+      if (name.starts_with("vda_")) {  // depth attention, see above
         unsupported_value_heads.push_back(name);
         continue;
       }
@@ -400,12 +400,6 @@ MultiHeadWeights::MultiHeadWeights(const pblczero::Weights& weights)
     } else {
       throw Exception("Could not find valid value head weights.");
     }
-  }
-  if (weights.policy_heads().has_default_head()) {
-    default_policy_head = weights.policy_heads().default_head();
-  }
-  if (weights.value_heads().has_default_head()) {
-    default_value_head = weights.value_heads().default_head();
   }
 }
 

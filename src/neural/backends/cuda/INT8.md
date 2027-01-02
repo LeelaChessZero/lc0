@@ -100,7 +100,7 @@ on the size of its batch, by about as much as INT8 differs from FP16.
 
 # BT6 networks
 
-The encoder blocks of `NETWORK_ATTENTIONBODY_BT6` have little in common with
+The encoder blocks of `NETWORK_ATTENTIONBODY_V2` have little in common with
 those above, so they have kernels of their own (`int8_bt6*`), and `Int8Bt6Body`
 evaluates everything from the input embedding's bias to the final norm. In FP16
 stay the first two layers of the embedding, the attack graph, the pair stream,

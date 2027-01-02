@@ -115,13 +115,34 @@ elif get_option('malloc') != ''
   deps += cc.find_library(get_option('malloc'), required: true)
 endif
 
-# ONNX and HLO protobufs.
+# ONNX, HLO, and neural executable protobufs.
 onnx_pb = gen.process('proto/onnx.proto',
   preserve_path_from : meson.current_source_dir())
 files += onnx_pb
 
 files += gen.process('proto/hlo.proto',
   preserve_path_from : meson.current_source_dir())
+
+if get_option('lc0ex-runtime')
+  files += gen.process('proto/lc0ex.proto',
+    preserve_path_from : meson.current_source_dir())
+  files += gen.process('proto/lc0ex_metadata.proto',
+    preserve_path_from : meson.current_source_dir())
+
+  cu_driver = cc.find_library('cuda', dirs: get_option('cudnn_libdirs'),
+                              required: true)
+  deps += cu_driver
+
+  foreach d : get_option('cudnn_include')
+    if fs.is_dir(d)
+      includes += include_directories(d, is_system: true)
+    endif
+  endforeach
+
+  files += 'src/neural/backends/lc0ex-cuda/runtime/lc0ex_cuda.cc'
+  files += 'src/neural/backends/lc0ex-cuda/network_lc0ex_cuda.cc'
+  has_backends = true
+endif
 
 #############################################################################
 ## Main files
@@ -178,6 +199,7 @@ files += [
   'src/neural/xla/xla_tensor.cc',
   'src/search/classic/params.cc',
   'src/search/classic/search.cc',
+  'src/search/classic/stoppers/adaptive.cc',
   'src/search/classic/stoppers/alphazero.cc',
   'src/search/classic/stoppers/common.cc',
   'src/search/classic/stoppers/factory.cc',
@@ -230,6 +252,7 @@ endif
 if get_option('dag_classic')
   files += [
     'src/search/dag_classic/node.cc',
+    'src/search/dag_classic/params.cc',
     'src/search/dag_classic/search.cc',
     'src/search/dag_classic/wrapper.cc',
   ]
@@ -1095,7 +1118,8 @@ if not get_option('f16c')
   add_project_arguments('-DNO_F16C', language : 'cpp')
 endif
 
-if cc.has_type('_Float16')
+# icx on Windows can emit unresolved __truncdfhf2 calls for _Float16.
+if cc.get_id() != 'intel-llvm-cl' and cc.has_type('_Float16')
   add_project_arguments('-DHAS_FLOAT16', language : 'cpp')
 endif
 

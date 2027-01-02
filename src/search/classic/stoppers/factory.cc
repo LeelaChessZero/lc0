@@ -30,6 +30,7 @@
 #include <optional>
 
 #include "factory.h"
+#include "search/classic/stoppers/adaptive.h"
 #include "search/classic/stoppers/alphazero.h"
 #include "search/classic/stoppers/legacy.h"
 #include "search/classic/stoppers/simple.h"
@@ -53,8 +54,8 @@ const OptionId kTimeManagerId{
     {.long_flag = "time-manager",
      .uci_option = "TimeManager",
      .help_text =
-         "Name and config of a time manager. Possible names are 'legacy' "
-         "(default), 'smooth', 'alphazero', and simple. See "
+         "Name and config of a time manager. Possible names are 'adaptive' "
+         "(default), 'legacy', 'smooth', 'alphazero', and 'simple'. See "
          "https://lc0.org/timemgr for configuration details."}};
 const OptionId kSlowMoverId{
     {.long_flag = "slowmover",
@@ -68,7 +69,7 @@ const OptionId kSlowMoverId{
 void PopulateTimeManagementOptions(RunType for_what, OptionsParser* options) {
   PopulateCommonStopperOptions(for_what, options);
   options->Add<IntOption>(kMoveOverheadId, 0, 100000000) = 200;
-  options->Add<StringOption>(kTimeManagerId) = "legacy";
+  options->Add<StringOption>(kTimeManagerId) = "adaptive";
   options->Add<FloatOption>(kSlowMoverId, 0.0f, 100.0f) = 1.0f;
 }
 
@@ -83,7 +84,7 @@ std::unique_ptr<TimeManager> MakeTimeManager(const OptionsDict& options) {
       throw Exception("You can't set both time manager and slowmover value");
     }
     float slowmover = options.Get<float>(kSlowMoverId);
-    tm_options.GetMutableSubdict("legacy")->Set("slowmover", slowmover);
+    tm_options.GetMutableSubdict("adaptive")->Set("slowmover", slowmover);
   }
   const auto managers = tm_options.ListSubdicts();
 
@@ -93,7 +94,10 @@ std::unique_ptr<TimeManager> MakeTimeManager(const OptionsDict& options) {
                     std::to_string(managers.size()) + " specified instead.");
   }
 
-  if (managers[0] == "legacy") {
+  if (managers[0] == "adaptive") {
+    time_manager = MakeAdaptiveTimeManager(move_overhead,
+                                           tm_options.GetSubdict("adaptive"));
+  } else if (managers[0] == "legacy") {
     time_manager =
         MakeLegacyTimeManager(move_overhead, tm_options.GetSubdict("legacy"));
   } else if (managers[0] == "alphazero") {

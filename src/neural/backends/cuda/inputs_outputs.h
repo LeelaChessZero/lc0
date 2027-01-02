@@ -82,7 +82,7 @@ struct CudaGraphExec {
 
 template <typename DataType>
 struct InputsOutputs {
-  InputsOutputs(unsigned maxBatchSize, bool wdl, bool moves_left,
+  InputsOutputs(unsigned maxBatchSize, bool wdl, bool wdl_err, bool moves_left,
                 size_t tensor_mem_size = 0, size_t scratch_size = 0,
                 [[maybe_unused]] bool cublasDisableTensorCores = false,
                 int extra_policy_heads = 0) {
@@ -140,6 +140,17 @@ struct InputsOutputs {
                                               cudaEventDisableTiming));
     ReportCUDAErrors(cudaEventCreateWithFlags(&download_done_event_,
                                               cudaEventDisableTiming));
+
+    if (wdl_err) {
+      ReportCUDAErrors(cudaHostAlloc(
+          &op_value_err_mem_, maxBatchSize * sizeof(op_value_err_mem_[0]),
+          cudaHostAllocMapped));
+      ReportCUDAErrors(
+          cudaMalloc(&op_value_err_mem_gpu_,
+                     maxBatchSize * sizeof(op_value_err_mem_gpu_[0])));
+      ReportCUDAErrors(cudaEventCreateWithFlags(&value_err_done_event_,
+                                                cudaEventDisableTiming));
+    }
     if (moves_left) {
       ReportCUDAErrors(cudaHostAlloc(
           &op_moves_left_mem_, maxBatchSize * sizeof(op_moves_left_mem_[0]),
@@ -204,6 +215,11 @@ struct InputsOutputs {
     ReportCUDAErrors(cudaEventDestroy(value_done_event_));
     ReportCUDAErrors(cudaEventDestroy(wdl_download_done_event_));
     ReportCUDAErrors(cudaEventDestroy(download_done_event_));
+    if (op_value_err_mem_) {
+      ReportCUDAErrors(cudaFreeHost(op_value_err_mem_));
+      ReportCUDAErrors(cudaFree(op_value_err_mem_gpu_));
+      ReportCUDAErrors(cudaEventDestroy(value_err_done_event_));
+    }
     if (op_moves_left_mem_ != nullptr) {
       ReportCUDAErrors(cudaFreeHost(op_moves_left_mem_));
       ReportCUDAErrors(cudaFree(op_moves_left_mem_gpu_));
@@ -234,6 +250,7 @@ struct InputsOutputs {
   DataType* input_val_mem_;
   DataType* op_policy_mem_;
   DataType* op_value_mem_;
+  DataType* op_value_err_mem_ = nullptr;
   DataType* op_moves_left_mem_ = nullptr;
 
   // Copies in VRAM.
@@ -242,6 +259,7 @@ struct InputsOutputs {
   DataType* op_policy_mem_gpu_;
   DataType* op_value_mem_gpu_;
   DataType* op_moves_left_mem_gpu_ = nullptr;
+  DataType* op_value_err_mem_gpu_ = nullptr;
   // One per extra policy head of the blend, in the network's blend order.
   std::vector<DataType*> op_policy_extra_mem_gpu_;
 
@@ -267,6 +285,7 @@ struct InputsOutputs {
   cudaEvent_t upload_done_event_ = nullptr;
   cudaEvent_t policy_done_event_ = nullptr;
   cudaEvent_t value_done_event_ = nullptr;
+  cudaEvent_t value_err_done_event_ = nullptr;
   cudaEvent_t moves_left_done_event_ = nullptr;
   cudaEvent_t wdl_download_done_event_ = nullptr;
   cudaEvent_t download_done_event_ = nullptr;

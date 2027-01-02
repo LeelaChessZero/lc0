@@ -175,12 +175,12 @@ template <typename T>
 void applyInputGating(T* output, const T* input, const T* mult, const T* add,
                       int N, int HW, int C, cudaStream_t stream);
 
-// output = (input + bias) * sigmoid(gate), the gated FFN (ACTIVATION_SWIGLU).
+// output = (input + bias) * sigmoid(gate), the gated FFN (ACTIVATION_GLU).
 template <typename T>
 void addBiasSwiGLU(T* output, const T* input, const T* bias, const T* gate,
                    int N, int C, cudaStream_t stream);
 
-// Attack graph and static pair stream (NETWORK_ATTENTIONBODY_BT6); see
+// Attack graph and static pair stream (NETWORK_ATTENTIONBODY_V2); see
 // common_kernels.cu for the channels. bits: one uint64 per (position, i, j),
 // bit c = attack-graph channel c at (i, j).
 constexpr int kAttackGraphChannels = 34;
