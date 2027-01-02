@@ -48,6 +48,7 @@
 #include "neural/backend.h"
 #include "search/register.h"
 #include "search/search.h"
+#include "syzygy/syzygy.h"
 #include "utils/optionsparser.h"
 
 namespace lczero {
@@ -269,7 +270,8 @@ SearchResult RunValueHeadSearch(
     const std::string& fen, EvaluationFunction evaluator,
     std::optional<int> configured_depth = std::nullopt,
     std::optional<int> go_depth = std::nullopt, int max_nodes = 10000,
-    const std::vector<std::string>& moves = {}) {
+    const std::vector<std::string>& moves = {},
+    SyzygyTablebase* tablebase = nullptr) {
   SearchFactory* factory = SearchManager::Get()->GetFactoryByName("valuehead");
   EXPECT_NE(factory, nullptr);
 
@@ -286,6 +288,7 @@ SearchResult RunValueHeadSearch(
   std::unique_ptr<SearchBase> search =
       factory->CreateSearch(&responder, &options);
   search->SetBackend(&backend);
+  search->SetSyzygyTablebase(tablebase);
   search->SetPosition(MakeGameState(fen, moves));
 
   GoParams params;
@@ -501,6 +504,66 @@ TEST(ValueHeadSearch, ReturnsLegalMoveWhenDepthOneExceedsLimit) {
   EXPECT_EQ(result.infos.front().nodes, 0);
   EXPECT_EQ(result.evaluations, 0u);
   EXPECT_EQ(result.computations, 0u);
+}
+
+// Try to find syzygy relative to current working directory.
+constexpr auto kSyzygyPaths = "syzygy";
+
+TEST(ValueHeadSearch, SearchesOnlyRootMovesThatKeepTablebaseResult) {
+  SyzygyTablebase tablebase;
+  tablebase.init(kSyzygyPaths);
+  if (tablebase.max_cardinality() < 4) {
+    // This position requires 4 piece tablebase.
+    GTEST_SKIP();
+  }
+  // White wins unless the queen is left where the rook can take it.
+  const std::string fen = "3r3k/8/8/8/8/8/8/K2Q4 w - - 0 1";
+  const std::string losing_fen = FenAfterMoves(fen, {"d1d2"});
+  const auto evaluator = [=](std::span<const Position> positions) {
+    const bool is_losing = PositionToFen(positions.back()) == losing_fen;
+    return EvalResult{.q = is_losing ? -0.9f : 0.0f, .d = 0.0f, .m = 0.0f};
+  };
+
+  const SearchResult without_tablebase = RunValueHeadSearch(fen, evaluator);
+  EXPECT_EQ(without_tablebase.bestmove, "d1d2");
+  ASSERT_EQ(without_tablebase.infos.size(), 1u);
+  EXPECT_EQ(without_tablebase.infos.front().nodes, 23);
+  EXPECT_EQ(without_tablebase.infos.front().tb_hits, -1);
+
+  const SearchResult result = RunValueHeadSearch(
+      fen, evaluator, std::nullopt, std::nullopt, 10000, {}, &tablebase);
+  EXPECT_NE(result.bestmove, "d1d2");
+  ASSERT_EQ(result.infos.size(), 1u);
+  // The capture of the rook, and the queen moves away from the d-file except
+  // Qb1, which loses the queen to a skewer.
+  EXPECT_EQ(result.infos.front().nodes, 13);
+  EXPECT_EQ(result.infos.front().tb_hits, 1);
+}
+
+TEST(ValueHeadSearch, ScoresTablebasePositionsWithoutNeuralEvaluation) {
+  SyzygyTablebase tablebase;
+  tablebase.init(kSyzygyPaths);
+  if (tablebase.max_cardinality() < 4) {
+    // This position requires 4 piece tablebase.
+    GTEST_SKIP();
+  }
+  // The root is not probed because of the castling right. Taking the rook
+  // loses the right and gives a won tablebase position.
+  const std::string fen = "4k3/8/8/8/8/8/r7/R3K3 w Q - 0 1";
+  const SearchResult result = RunValueHeadSearch(
+      fen,
+      [](std::span<const Position>) {
+        return EvalResult{.q = -0.5f, .d = 0.0f, .m = 0.0f};
+      },
+      std::nullopt, std::nullopt, 10000, {}, &tablebase);
+
+  EXPECT_EQ(result.bestmove, "a1a2");
+  ASSERT_EQ(result.infos.size(), 1u);
+  EXPECT_EQ(result.infos.front().nodes, 7);
+  EXPECT_EQ(result.infos.front().tb_hits, 1);
+  ASSERT_TRUE(result.infos.front().wdl.has_value());
+  EXPECT_EQ(result.infos.front().wdl->w, 1000);
+  EXPECT_EQ(result.evaluations, 6u);
 }
 
 TEST(ValueHeadSearch, DoesNotOutputInfoAfterBestMoveWhenStopRaces) {
