@@ -60,11 +60,14 @@ Bt6Inputs::Bt6Inputs(const MultiHeadWeights& weights, const float* policy_pairs)
   std::vector<float> scale(64 * kModel);
   {
     // A square's rows: the products of both layers' weights for the pieces, the
-    // second layer's weights for the planes.
+    // second layer's weights for the planes. The products are computed in FP64:
+    // the last digit of a sum in FP32 depends on the GPU, and with it some of
+    // the codes.
     cublasHandle_t cublas;
     ReportCUBLASErrors(cublasCreate(&cublas));
-    const auto a = Upload(second);
-    const auto product = Allocate<float>(kPieces * kModel);
+    const auto a = Upload(std::vector<double>(second.begin(), second.end()));
+    std::vector<double> sums(static_cast<size_t>(kPieces) * kModel);
+    const auto product = Allocate<double>(sums.size());
     std::vector<float> row(static_cast<size_t>(kBt6InputRows) * kModel);
     for (int p = 0; p < kBt6UnitPlanes; ++p) {
       for (int c = 0; c < kModel; ++c) {
@@ -75,19 +78,20 @@ Bt6Inputs::Bt6Inputs(const MultiHeadWeights& weights, const float* policy_pairs)
     const size_t bytes = row.size();  // of a square, in INT8
     std::vector<int8_t> codes(bytes);
     rows_ = Allocate<int8_t>(64 * bytes);
-    const float one = 1.0f, zero = 0.0f;
+    const double one = 1.0, zero = 0.0;
     const size_t part = static_cast<size_t>(width) * kPieces;
     for (int s = 0; s < 64; ++s) {
-      const auto b = Upload(std::vector<float>(first.begin() + s * part,
-                                               first.begin() + (s + 1) * part));
-      ReportCUBLASErrors(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_T, kModel,
+      const auto b = Upload(std::vector<double>(
+          first.begin() + s * part, first.begin() + (s + 1) * part));
+      ReportCUBLASErrors(cublasDgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_T, kModel,
                                      kPieces, width, &one, a.get() + kBt6Planes,
                                      inputs, b.get(), kPieces, &zero,
                                      product.get(), kModel));
-      ReportCUDAErrors(
-          cudaMemcpy(row.data(), product.get(),
-                     static_cast<size_t>(kPieces) * kModel * sizeof(float),
-                     cudaMemcpyDeviceToHost));
+      ReportCUDAErrors(cudaMemcpy(sums.data(), product.get(),
+                                  sums.size() * sizeof(double),
+                                  cudaMemcpyDeviceToHost));
+      std::transform(sums.begin(), sums.end(), row.begin(),
+                     [](double x) { return static_cast<float>(x); });
       float* const top = &scale[s * kModel];
       for (int r = 0; r < kBt6InputRows; ++r) {
         const float* x = &row[static_cast<size_t>(r) * kModel];

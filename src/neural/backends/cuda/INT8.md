@@ -179,7 +179,8 @@ characters than letters, digits and `/ . _ -` stands in quotes:
 It is a network of its own (`network_bt6.cc`), which shares with `int8=true` the
 attention, the edge stream and the feed-forward network of the input embedding.
 Everything else has other kernels. The result of a position does not depend on
-its batch. This option is experimental.
+its batch, and is the same on an RTX 6000D and an RTX PRO 6000. This option is
+experimental.
 
 **Making the file** takes five minutes and 22 GB of memory on a GPU that PyTorch
 supports. It needs Python with `torch` and `numpy` (tried: 2.16 and 2.6):
