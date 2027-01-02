@@ -1918,23 +1918,42 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   DataType* mha_k;
   DataType* mha_v;
 
+#if defined(USE_HIP_FUSED_MHA)
+  const bool run_fused_mha = use_fused_mha_ && hipFusedMHASupported(depth);
+#elif defined(USE_CUTLASS)
+  const bool run_fused_mha = use_fused_mha_;
+#else
+  constexpr bool run_fused_mha = false;
+#endif
+
   {
     const int num_inputs = embedding_op_size_;
     const int num_outputs = d_model;
     const int batch = N * 64;
-    const int max_batch = max_batch_size_ * 64;
+#if defined(USE_HIP_FUSED_MHA)
+    // The HIP fused MHA applies the Q/K/V bias itself, so the separate
+    // bias pass can be skipped (and the tighter stride avoids needing the
+    // max_batch_size stride of the precomputed pointer arrays).
+    const bool fuse_qkv_bias = run_fused_mha;
+#else
+    constexpr bool fuse_qkv_bias = false;
+#endif
+    const int qkv_stride =
+        fuse_qkv_bias ? batch : (max_batch_size_ * 64);
 
     mha_q = scratch;
-    mha_k = mha_q + num_outputs * max_batch;
-    mha_v = mha_k + num_outputs * max_batch;
+    mha_k = mha_q + num_outputs * qkv_stride;
+    mha_v = mha_k + num_outputs * qkv_stride;
 
     cublasXGemmStridedBatched<DataType>(
         cublas, CUBLAS_OP_T, CUBLAS_OP_N, num_outputs, batch, num_inputs, 1.0f,
         mha_qkv_w, num_inputs, num_inputs * num_outputs, in_out_tensor,
-        num_inputs, 0, 0.0f, mha_q, num_outputs, num_outputs * max_batch, 3,
+        num_inputs, 0, 0.0f, mha_q, num_outputs, num_outputs * qkv_stride, 3,
         use_gemm_ex_);
-    addBiasBatched<DataType>(mha_q, mha_q, mha_qkv_b, 3, batch, num_outputs,
-                             max_batch, ACTIVATION_NONE, stream);
+    if (!fuse_qkv_bias) {
+      addBiasBatched<DataType>(mha_q, mha_q, mha_qkv_b, 3, batch, num_outputs,
+                               qkv_stride, ACTIVATION_NONE, stream);
+    }
   }
 
   // Apply split_heads() to q, k and v
@@ -1957,14 +1976,21 @@ void EncoderBlock<DataType>::Eval(int N, DataType* in_out_tensor,
   float factor = 1.0f / sqrt((float)depth);
 
   DataType* attn_out = buffer2;
-#ifdef USE_CUTLASS
-  if (use_fused_mha_) {
+#if defined(USE_CUTLASS) || defined(USE_HIP_FUSED_MHA)
+  if (run_fused_mha) {
     // Write attention output to buffer1 so it never aliases the smolgen
     // bias (skip) held in buffer2.
     attn_out = buffer1;
+#if defined(USE_HIP_FUSED_MHA)
+    hipFusedMHAWithQkvBias<DataType>(attn_out, mha_q, mha_k, mha_v, mha_q_b,
+                                     mha_k_b, mha_v_b,
+                                     has_smolgen_ ? buffer2 : nullptr, N,
+                                     encoder_heads_, depth, stream);
+#else
     fusedMHA<DataType>(attn_out, mha_q, mha_k, mha_v,
                        has_smolgen_ ? buffer2 : nullptr, N, encoder_heads_,
                        depth, stream);
+#endif
   } else
 #endif
   // matmul_qk = tf.matmul(q, k, transpose_b=True)
