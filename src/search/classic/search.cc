@@ -959,17 +959,20 @@ void Search::PopulateCommonIterationStats(IterationStats* stats) {
       stats->edge_n.push_back(n);
       stats->edge_wl.push_back(edge.GetWL(fpu));
       stats->edge_d.push_back(edge.GetD(0.0f));
-      if (n > 0 && edge.IsTerminal() && edge.GetWL(0.0f) > 0.0f) {
-        stats->win_found = true;
-      }
       if (n > 0 && edge.IsTerminal() && edge.GetWL(0.0f) < 0.0f) {
         stats->num_losing_edges += 1;
       }
-      if (n > 0 && edge.IsTerminal() && edge.GetWL(0.0f) == 1.0f &&
-          !edge.IsTbTerminal()) {
-        stats->mate_depth =
-            std::min(stats->mate_depth,
-                     static_cast<int>(std::round(edge.GetM(0.0f))) / 2 + 1);
+      // A reused tree can contain a winning move excluded by searchmoves.
+      if (n > 0 && edge.IsTerminal() && edge.GetWL(0.0f) > 0.0f &&
+          (searchmoves_.empty() ||
+           std::find(searchmoves_.begin(), searchmoves_.end(),
+                     edge.GetMove()) != searchmoves_.end())) {
+        stats->win_found = true;
+        if (edge.GetWL(0.0f) == 1.0f && !edge.IsTbTerminal()) {
+          stats->mate_depth =
+              std::min(stats->mate_depth,
+                       static_cast<int>(std::round(edge.GetM(0.0f))) / 2 + 1);
+        }
       }
 
       // If game is resignable, no need for moving quicker. This allows
