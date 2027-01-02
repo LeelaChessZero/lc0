@@ -83,9 +83,6 @@ class XlaNetwork : public Network {
   int GetMiniBatchSize() const override {
     return runner_->GetMaxBatchSize();
   }
-  int GetPreferredBatchStep() const override {
-    return runner_->GetPreferredBatchStep();
-  }
 
  private:
   std::unique_ptr<XlaRunner> runner_;
