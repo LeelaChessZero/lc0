@@ -289,3 +289,8 @@ option('corex_root',
        type: 'string',
        value: '/usr/local/corex',
        description: 'Iluvatar CoreX SDK root (clang++, headers, libs)')
+
+option('fixed_tt',
+       type: 'boolean',
+       value: true,
+       description: 'Build dag using fixed size transposition table.')
