@@ -620,16 +620,63 @@ if get_option('build_backends')
     cuda_files += custom_target('cuda fp32 code',
       input : 'src/neural/backends/cuda/common_kernels.cu',
       output : outputname,
-      depend_files: 'src/neural/backends/cuda/winograd_helper.inc',
+      depend_files: ['src/neural/backends/cuda/winograd_helper.inc', 'src/neural/backends/cuda/bt6_board.cuh'],
       command : [nvcc, nvcc_extra_args, nvcc_arguments, nvcc_io_arguments]
     )
 
     cuda_files += custom_target('cuda fp16 code',
       input : 'src/neural/backends/cuda/fp16_kernels.cu',
       output : outputname,
-      depend_files: 'src/neural/backends/cuda/winograd_helper.inc',
+      depend_files: ['src/neural/backends/cuda/winograd_helper.inc', 'src/neural/backends/cuda/bt6_board.cuh'],
       command : [nvcc, nvcc_extra_args, nvcc_arguments, nvcc_io_arguments]
     )
+
+    # The kernels of int8=true need sm_75 and CUDA 12, the first with sm_90a. A
+    # build for several targets has a list of its own for them: the major targets
+    # can lack sm_75, and an RTX 4090 is 10% faster with sm_89 than sm_80 code.
+    if max_cuda >= 750 and nvcc_stdversion >= 17 and nvcc_help.contains('sm_90a')
+      message('Building with CUDA INT8 support')
+      cuda_cxxargs += '-DUSE_CUDA_INT8'
+      nvcc_int8_args = nvcc_extra_args
+      if cuda_cc == '' and not nvcc_extra_args.contains('-arch=native')
+        nvcc_int8_args = ['-Wno-deprecated-gpu-targets', '-gencode=arch=compute_80,code=compute_80']
+        foreach x : ['75', '80', '86', '89', '90', '100', '120']
+          if nvcc_help.contains('sm_' + x)
+            nvcc_int8_args += '-gencode=arch=compute_' + x + ',code=sm_' + x
+          endif
+        endforeach
+      endif
+      cuda_files += ['src/neural/backends/cuda/int8_layers.cc', 'src/neural/backends/cuda/int8_bt6_layers.cc']
+      int8_depend_files = []
+      foreach f : ['int8.h', 'int8_attention.cuh', 'int8_gemm.cuh', 'int8_launch.cuh', 'int8_bt6.h', 'int8_bt6.cuh', 'int8_bt6_edge.cuh', 'int8_bt6_gemm.cuh', 'int8_bt6_math.cuh', 'fp4_bt6.h', 'fp4_file.h', 'fp4_math.cuh', 'fp16_tiles.cuh', 'bt6_board.cuh', 'bt6_inputs.h', 'bt6_outputs.h', 'winograd_helper.inc']
+        int8_depend_files += 'src/neural/backends/cuda/' + f
+      endforeach
+      cuda_files += custom_target('cuda int8 bt6 code',
+        input : 'src/neural/backends/cuda/int8_bt6_kernels.cu',
+        output : outputname,
+        depend_files: int8_depend_files,
+        command : [nvcc, nvcc_int8_args, nvcc_arguments, nvcc_io_arguments]
+      )
+      cuda_files += custom_target('cuda int8 code',
+        input : 'src/neural/backends/cuda/int8_kernels.cu',
+        output : outputname,
+        depend_files: int8_depend_files,
+        command : [nvcc, nvcc_int8_args, nvcc_arguments, nvcc_io_arguments]
+      )
+      # nvfp4_file: BT6 with 4-bit products, for compute capability 12.0 alone.
+      if nvcc_help.contains('sm_120a') and (cuda_cc == '' or cuda_cc.startswith('120'))
+        cuda_cxxargs += '-DUSE_CUDA_NVFP4'
+        cuda_files += ['src/neural/backends/cuda/network_bt6.cc', 'src/neural/backends/cuda/fp4_file.cc', 'src/neural/backends/cuda/bt6_inputs_layers.cc', 'src/neural/backends/cuda/bt6_blocks_layers.cc', 'src/neural/backends/cuda/bt6_outputs_layers.cc']
+        foreach f : ['bt6_inputs', 'fp4_bt6_kernels', 'bt6_outputs']
+          cuda_files += custom_target('cuda ' + f + ' code',
+            input : 'src/neural/backends/cuda/' + f + '.cu',
+            output : outputname,
+            depend_files: int8_depend_files,
+            command : [nvcc, '-gencode=arch=compute_120a,code=sm_120a', nvcc_arguments, nvcc_io_arguments]
+          )
+        endforeach
+      endif
+    endif
     has_backends = true
   endif
 
@@ -753,14 +800,14 @@ if get_option('build_backends')
     hip_files += custom_target('hip fp32 code',
       input : 'src/neural/backends/cuda/common_kernels.cu',
       output : 'common_kernels.hip.o',
-      depend_files: 'src/neural/backends/cuda/winograd_helper.inc',
+      depend_files: ['src/neural/backends/cuda/winograd_helper.inc', 'src/neural/backends/cuda/bt6_board.cuh'],
       command : [hipcc, hipcc_args, hipcc_io_args]
     )
 
     hip_files += custom_target('hip fp16 code',
       input : 'src/neural/backends/cuda/fp16_kernels.cu',
       output : 'fp16_kernels.hip.o',
-      depend_files: 'src/neural/backends/cuda/winograd_helper.inc',
+      depend_files: ['src/neural/backends/cuda/winograd_helper.inc', 'src/neural/backends/cuda/bt6_board.cuh'],
       command : [hipcc, hipcc_args, hipcc_io_args]
     )
 
@@ -1179,6 +1226,12 @@ if get_option('gtest')
     executable('fp16_test', 'src/utils/fp16_utils_test.cc',
     include_directories: includes, link_with: lc0_lib, dependencies: gtest
   ), args: '--gtest_output=xml:fp16.xml', timeout: 90)
+
+  test('Fp4File',
+    executable('fp4_file_test', 'src/neural/backends/cuda/fp4_file_test.cc',
+               'src/neural/backends/cuda/fp4_file.cc',
+    include_directories: includes, link_with: lc0_lib, dependencies: gtest
+  ), args: '--gtest_output=xml:fp4_file.xml', timeout: 90)
 
   test('HashCat',
     executable('hashcat_test', 'src/utils/hashcat_test.cc',
