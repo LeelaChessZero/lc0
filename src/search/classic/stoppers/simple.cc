@@ -83,11 +83,11 @@ std::unique_ptr<SearchStopper> SimpleTimeManager::GetStopper(
   const std::optional<int64_t>& inc = is_black ? params.binc : params.winc;
   const int increment = inc ? std::max(int64_t(0), *inc) : 0;
 
-  const float time_available =
-      static_cast<float>(*time) - static_cast<float>(move_overhead_);
-
+  const float time_available = std::max(
+      0.0f, static_cast<float>(*time) - static_cast<float>(move_overhead_));
   const float time_ratio =
-      static_cast<float>(increment) / static_cast<float>(*time);
+      *time > 0 ? static_cast<float>(increment) / static_cast<float>(*time)
+                : 0.0f;
 
   // increase percentage as ply count increases
   float pct = (base_pct_ + position.GetGamePly() * ply_pct_) * 0.01f;

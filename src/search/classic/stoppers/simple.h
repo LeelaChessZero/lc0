@@ -27,6 +27,7 @@
 
 #pragma once
 
+#include "search/classic/stoppers/timemgr.h"
 #include "utils/optionsdict.h"
 
 namespace lczero {
