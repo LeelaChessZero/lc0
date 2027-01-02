@@ -546,9 +546,9 @@ void NhwcToNchwFast(size_t batch_size, size_t channels, const float* input,
   }
 }
 
-// Int8Weights
+// Int8Layer
 
-Int8Weights::Int8Weights(const std::vector<int8_t>& weights,
+Int8Layer::Int8Layer(const std::vector<int8_t>& weights,
                          const std::vector<float>& weight_scales,
                          float input_scale, uint8_t input_zero_point,
                          Int8Kernel kernel, bool is_conv3x3, bool allow_nr48)
@@ -592,7 +592,7 @@ Int8Weights::Int8Weights(const std::vector<int8_t>& weights,
   }
 }
 
-void Int8Weights::QuantizeInput(size_t count, const float* input,
+void Int8Layer::QuantizeInput(size_t count, const float* input,
                                 uint8_t* output, Int8ThreadPool* pool) const {
   const float inverse_scale = inverse_input_scale_;
   const float zero_point = static_cast<float>(input_zero_point_);
@@ -639,7 +639,7 @@ void Int8Weights::QuantizeInput(size_t count, const float* input,
   }
 }
 
-void Int8Weights::MatrixMultiply(size_t rows, const uint8_t* quantized_input,
+void Int8Layer::MatrixMultiply(size_t rows, const uint8_t* quantized_input,
                                  int32_t* accumulators) const {
 #ifdef USE_MKL
   // MKL's first matrix is the unsigned one, the second the signed one.
@@ -658,7 +658,7 @@ void Int8Weights::MatrixMultiply(size_t rows, const uint8_t* quantized_input,
 #endif
 }
 
-void Int8Weights::Forward(size_t rows, const uint8_t* quantized_input,
+void Int8Layer::Forward(size_t rows, const uint8_t* quantized_input,
                           const float* biases, ActivationFunction activation,
                           float* output, Int8Scratch& scratch) const {
 #ifdef LC0_HAS_AVX512_VNNI
@@ -735,7 +735,7 @@ void Int8Weights::Forward(size_t rows, const uint8_t* quantized_input,
   }
 }
 
-void Int8Weights::ForwardQuantized(size_t rows, const uint8_t* quantized_input,
+void Int8Layer::ForwardQuantized(size_t rows, const uint8_t* quantized_input,
                                    const float* biases,
                                    ActivationFunction activation,
                                    float out_inverse_scale,
@@ -778,7 +778,7 @@ void Int8Weights::ForwardQuantized(size_t rows, const uint8_t* quantized_input,
   throw Exception("ForwardQuantized called without AVX-512 VNNI kernel.");
 }
 
-void Int8Weights::Forward(size_t rows, const float* input, const float* biases,
+void Int8Layer::Forward(size_t rows, const float* input, const float* biases,
                           ActivationFunction activation, float* output,
                           Int8Scratch& scratch) const {
   scratch.quantized_input.Resize(rows * inputs_);
@@ -788,10 +788,10 @@ void Int8Weights::Forward(size_t rows, const float* input, const float* biases,
           scratch);
 }
 
-void Int8Weights::RunResidualBlockNhwc(
+void Int8Layer::RunResidualBlockNhwc(
     size_t batch_size, size_t channels, float* tensor_nhwc,
-    const Int8Weights& conv1, const float* conv1_biases,
-    const Int8Weights& conv2, const float* conv2_biases,
+    const Int8Layer& conv1, const float* conv1_biases,
+    const Int8Layer& conv2, const float* conv2_biases,
     ActivationFunction activation, const ResidualSeParams& se,
     Int8Scratch& scratch) {
 #if defined(LC0_HAS_AVX512_VNNI) || defined(LC0_HAS_AVX_VNNI)
@@ -895,7 +895,7 @@ void Int8Weights::RunResidualBlockNhwc(
 #endif
 }
 
-void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
+void Int8Layer::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
                                 float* output_nhwc, Int8Scratch& scratch,
                                 const float* biases,
                                 ActivationFunction activation) const {
@@ -957,7 +957,7 @@ void Int8Weights::Convolve3Nhwc(size_t batch_size, const float* input_nhwc,
 #endif
 }
 
-void Int8Weights::Convolve3NchwToNhwc(size_t batch_size,
+void Int8Layer::Convolve3NchwToNhwc(size_t batch_size,
                                       const float* input_nchw,
                                       float plane109_scale, float* output_nhwc,
                                       Int8Scratch& scratch, const float* biases,
@@ -1060,7 +1060,7 @@ void RunGemmFp32Avx512(size_t rows, size_t outputs, size_t inputs,
 #endif
 }
 
-void Int8Weights::Convolve3(size_t batch_size, const float* input,
+void Int8Layer::Convolve3(size_t batch_size, const float* input,
                             float* output, Int8Scratch& scratch) const {
   const size_t channels = inputs_ / kFilterTaps;
   if (uses_vnni()) {

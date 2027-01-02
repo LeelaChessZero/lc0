@@ -43,21 +43,15 @@ namespace blas_backend {
 namespace {
 
 // Number of layers stored with INT8 weights.
-size_t CountInt8Layers(const MultiHeadWeights& weights,
-                       const MultiHeadWeights::PolicyHead& policy_head) {
+size_t CountInt8Layers(const Int8Weights& weights) {
   size_t layers = 0;
   for (const auto& residual : weights.residual) {
     layers += residual.conv1.has_int8 + residual.conv2.has_int8;
   }
-  const auto count_encoders =
-      [&layers](const std::vector<MultiHeadWeights::EncoderLayer>& encoders) {
-        for (const auto& encoder : encoders) {
-          layers += 3 * encoder.mha.has_qkv_int8 + encoder.mha.has_dense_int8 +
-                    encoder.ffn.has_dense1_int8 + encoder.ffn.has_dense2_int8;
-        }
-      };
-  count_encoders(weights.encoder);
-  count_encoders(policy_head.pol_encoder);
+  for (const auto& encoder : weights.encoder) {
+    layers += 3 * encoder.mha.has_qkv_int8 + encoder.mha.has_dense_int8 +
+              encoder.ffn.has_dense1_int8 + encoder.ffn.has_dense2_int8;
+  }
   return layers;
 }
 
@@ -168,6 +162,7 @@ class BlasNetwork : public Network {
 
   NetworkCapabilities capabilities_;
   MultiHeadWeights weights_;
+  std::optional<Int8Weights> int8_weights_;
   size_t max_batch_size_;
   int threads_;
   bool wdl_;
@@ -480,15 +475,20 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   }
 
   auto& policy_weights = weights_.policy_heads.at(policy_head);
-  const size_t int8_layers = CountInt8Layers(weights_, policy_weights);
+  const bool proto_has_int8 = WeightsHaveInt8(file.weights());
 
   // Enable W8A8 INT8 only when precision is kInt8, INT8 isn't opted out
   // (--backend-opts=int8=false forces FP32), and either a compiled VNNI kernel
   // or VNNI hardware + MKL INT8 is available; otherwise fall back cleanly to
-  // dequantized FP32.
+  // dequantized FP32 without parsing Int8Weights.
   const bool int8_opt = options.GetOrDefault<bool>("int8", true);
   const BlasPrecision effective_precision =
       int8_opt ? precision : BlasPrecision::kFp32;
+  if (effective_precision == BlasPrecision::kInt8 && proto_has_int8) {
+    int8_weights_.emplace(file.weights());
+  }
+  const size_t int8_layers =
+      int8_weights_ ? CountInt8Layers(*int8_weights_) : 0;
   bool use_int8 = false;
   if (effective_precision == BlasPrecision::kInt8) {
     const std::string int8_kernel_opt =
@@ -541,11 +541,14 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   residual_channels_ = channels;
   num_residual_blocks_ = weights_.residual.size();
   if (num_residual_blocks_ > 0) {
-    bool all_res_int8 = use_int8 && vnni_kernel;
-    for (const auto& residual : weights_.residual) {
-      if (!residual.conv1.has_int8 || !residual.conv2.has_int8) {
-        all_res_int8 = false;
-        break;
+    bool all_res_int8 = use_int8 && vnni_kernel && int8_weights_.has_value() &&
+                        int8_weights_->residual.size() == num_residual_blocks_;
+    if (all_res_int8) {
+      for (const auto& residual_i8 : int8_weights_->residual) {
+        if (!residual_i8.conv1.has_int8 || !residual_i8.conv2.has_int8) {
+          all_res_int8 = false;
+          break;
+        }
       }
     }
     use_nhwc_residual_tower_ = all_res_int8;
@@ -559,12 +562,21 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
       weights_.input.weights = WinogradFilterTransformF(weights_.input.weights,
                                                         channels, kInputPlanes);
     }
-    for (auto& residual : weights_.residual) {
-      if (!(use_int8 && residual.conv1.has_int8)) {
+    for (size_t i = 0; i < num_residual_blocks_; ++i) {
+      auto& residual = weights_.residual[i];
+      const bool conv1_int8 =
+          use_int8 && int8_weights_.has_value() &&
+          i < int8_weights_->residual.size() &&
+          int8_weights_->residual[i].conv1.has_int8;
+      const bool conv2_int8 =
+          use_int8 && int8_weights_.has_value() &&
+          i < int8_weights_->residual.size() &&
+          int8_weights_->residual[i].conv2.has_int8;
+      if (!conv1_int8) {
         residual.conv1.weights = WinogradFilterTransformF(
             residual.conv1.weights, channels, channels);
       }
-      if (!(use_int8 && residual.conv2.has_int8)) {
+      if (!conv2_int8) {
         residual.conv2.weights = WinogradFilterTransformF(
             residual.conv2.weights, channels, channels);
       }
@@ -613,10 +625,14 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
       AddLayer(std::make_unique<ConvLayer<use_eigen>>(
           weights_.input, kInputPlanes, 3, default_activation));
     }
-    for (const auto& residual : weights_.residual) {
+    for (size_t i = 0; i < num_residual_blocks_; ++i) {
+      const Int8Weights::Residual* res_i8 =
+          (int8_weights_.has_value() && i < int8_weights_->residual.size())
+              ? &int8_weights_->residual[i]
+              : nullptr;
       AddLayer(std::make_unique<ResidualBlock<use_eigen>>(
-          residual, channels, default_activation, use_int8, int8_kernel_,
-          use_nhwc_residual_tower_));
+          weights_.residual[i], channels, default_activation, use_int8,
+          int8_kernel_, use_nhwc_residual_tower_, res_i8));
     }
   }
 
@@ -625,7 +641,8 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
     AddLayer(std::make_unique<AttentionBody<use_eigen>>(
         weights_, num_residual_blocks_ > 0 ? channels : kInputPlanes,
         num_residual_blocks_ > 0, is_pe_dense_embedding, default_activation,
-        smolgen_activation, ffn_activation, use_int8, int8_kernel_));
+        smolgen_activation, ffn_activation, use_int8, int8_kernel_,
+        int8_weights_ ? &(*int8_weights_) : nullptr));
     body_channels = weights_.ip_emb_b.size();
   }
 
@@ -768,9 +785,9 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
   if (int8_layers > 0 && use_int8) {
     CERR << "Using W8A8 INT8 for " << int8_layers << " layers ("
          << Int8KernelName(int8_kernel_) << ").";
-  } else if (int8_layers > 0 && effective_precision == BlasPrecision::kFp32) {
-    CERR << "The net has " << int8_layers
-         << " INT8 layers; running them in FP32 from the dequantized weights ("
+  } else if (proto_has_int8 && effective_precision == BlasPrecision::kFp32) {
+    CERR << "The net has INT8 layers; running them in FP32 from the "
+            "dequantized weights ("
          << (use_eigen ? "eigen" : "blas") << ").";
   }
 }

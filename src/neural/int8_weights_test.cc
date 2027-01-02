@@ -75,13 +75,50 @@ void PopulateConvSite(pblczero::Weights* weights, uint32_t block,
   if (s != nullptr) SetFloats(site->mutable_s(), *s);
 }
 
+TEST(Int8Weights, ConvolutionDecodesSignedPerOutputChannelWeights) {
+  const std::string data("\x80\xff\x00\x02", 4);
+  const std::vector<float> scales{0.5f, 2.0f};
+  const std::vector<float> biases{1.0f, 2.0f};
+  pblczero::Weights::ConvBlock block;
+  SetInt8(block.mutable_weights(), data, scales);
+  SetFloats(block.mutable_biases(), biases);
+  const BaseWeights::ConvBlock decoded(block);
+  EXPECT_EQ(decoded.weights, (std::vector<float>{-64.0f, -0.5f, 0.0f, 4.0f}));
+  EXPECT_EQ(decoded.biases, biases);
+}
+
+TEST(Int8Weights, AttentionAndFfnDecodeMixedEncodingsIndependently) {
+  const std::string data("\x01\xff\x02\xfe", 4);
+  const std::vector<float> scales{0.5f, 2.0f};
+  const std::vector<float> fp{3.0f, 4.0f};
+  pblczero::Weights::MHA mha;
+  SetInt8(mha.mutable_q_w(), data, scales);
+  SetFloats(mha.mutable_k_w(), fp);
+  SetInt8(mha.mutable_v_w(), data, scales);
+  SetInt8(mha.mutable_dense_w(), data, scales);
+  const BaseWeights::MHA decoded_mha(mha);
+  const std::vector<float> expected{0.5f, -0.5f, 4.0f, -4.0f};
+  EXPECT_EQ(decoded_mha.q_w, expected);
+  EXPECT_EQ(decoded_mha.k_w, fp);
+  EXPECT_EQ(decoded_mha.v_w, expected);
+  EXPECT_EQ(decoded_mha.dense_w, expected);
+
+  pblczero::Weights::FFN ffn;
+  SetInt8(ffn.mutable_dense1_w(), data, scales);
+  SetInt8(ffn.mutable_dense2_w(), data, scales);
+  const BaseWeights::FFN decoded_ffn(ffn);
+  EXPECT_EQ(decoded_ffn.dense1_w, expected);
+  EXPECT_EQ(decoded_ffn.dense2_w, expected);
+}
+
 TEST(Int8Weights, InvalidInt8LayerThrowsWithLayerName) {
   auto expect_throw_naming_layer = [&](const Layer& bad_layer) {
     pblczero::Weights weights;
     auto* res = weights.add_residual();
     *res->mutable_conv1()->mutable_weights() = bad_layer;
+    PopulateConvSite(&weights, 0, Int8Site::RESIDUAL_CONV1, {2.0f});
     try {
-      const BaseWeights parsed(weights);
+      const Int8Weights parsed(weights);
       (void)parsed;
       FAIL() << "Expected Exception";
     } catch (const Exception& e) {
@@ -89,10 +126,6 @@ TEST(Int8Weights, InvalidInt8LayerThrowsWithLayerName) {
                 std::string::npos);
     }
   };
-
-  Layer empty_scales;
-  SetInt8(&empty_scales, std::string("\x01\x02", 2));
-  expect_throw_naming_layer(empty_scales);
 
   Layer non_divisible;
   SetInt8(&non_divisible, std::string("\x01\x02\x03", 3), {1.0f, 2.0f});
@@ -120,12 +153,13 @@ TEST(Int8Weights, FpDecodeWithoutSiteWorksSilently) {
   SetFloats(res->mutable_conv1()->mutable_biases(), {0.1f, 0.2f});
 
   ScopedCerrCapture cerr;
-  const BaseWeights parsed(weights);
+  const BaseWeights base_parsed(weights);
+  const Int8Weights int8_parsed(weights);
   EXPECT_EQ(cerr.LineCount(), 0u);
-  EXPECT_FALSE(parsed.residual[0].conv1.has_int8);
-  ASSERT_EQ(parsed.residual[0].conv1.weights.size(), 18u);
-  EXPECT_FLOAT_EQ(parsed.residual[0].conv1.weights[0], 0.5f);
-  EXPECT_FLOAT_EQ(parsed.residual[0].conv1.weights[9], 1.5f);
+  EXPECT_FALSE(int8_parsed.residual[0].conv1.has_int8);
+  ASSERT_EQ(base_parsed.residual[0].conv1.weights.size(), 18u);
+  EXPECT_FLOAT_EQ(base_parsed.residual[0].conv1.weights[0], 0.5f);
+  EXPECT_FLOAT_EQ(base_parsed.residual[0].conv1.weights[9], 1.5f);
   EXPECT_FALSE(WeightsHaveInt8(weights));
 }
 
@@ -140,12 +174,15 @@ TEST(Int8Weights, ConvBlockOmittedBiasesMaterializesZeros) {
   PopulateConvSite(&weights, 0, Int8Site::RESIDUAL_CONV1, {4.0f});
 
   ScopedCerrCapture cerr;
-  const BaseWeights parsed(weights);
+  const BaseWeights base_parsed(weights);
+  const Int8Weights int8_parsed(weights);
   EXPECT_EQ(cerr.LineCount(), 0u);
-  EXPECT_TRUE(parsed.residual[0].conv1.has_int8);
-  EXPECT_EQ(parsed.residual[0].conv1.biases, (std::vector<float>{0.0f, 0.0f}));
-  EXPECT_FALSE(parsed.residual[0].conv2.has_int8);
-  EXPECT_EQ(parsed.residual[0].conv2.biases, (std::vector<float>{0.0f, 0.0f}));
+  EXPECT_TRUE(int8_parsed.residual[0].conv1.has_int8);
+  EXPECT_EQ(base_parsed.residual[0].conv1.biases,
+            (std::vector<float>{0.0f, 0.0f}));
+  EXPECT_FALSE(int8_parsed.residual[0].conv2.has_int8);
+  EXPECT_EQ(base_parsed.residual[0].conv2.biases,
+            (std::vector<float>{0.0f, 0.0f}));
 }
 
 TEST(Int8Weights, MapsResidualAndTransformerCalibrationSites) {
@@ -198,7 +235,7 @@ TEST(Int8Weights, MapsResidualAndTransformerCalibrationSites) {
   EXPECT_TRUE(WeightsHaveInt8(weights));
 
   ScopedCerrCapture cerr;
-  const BaseWeights parsed(weights);
+  const Int8Weights parsed(weights);
   EXPECT_EQ(cerr.LineCount(), 0u);
 
   EXPECT_TRUE(parsed.residual[0].conv1.has_int8);
@@ -238,7 +275,7 @@ TEST(Int8Weights, InvalidOrUnsupportedSitesFallBackToFp32WithOneLine) {
                                   const char* expected_layer,
                                   const char* expected_substring) {
     ScopedCerrCapture cerr;
-    const BaseWeights parsed(weights);
+    const Int8Weights parsed(weights);
     EXPECT_EQ(cerr.LineCount(), 1u) << cerr.str();
     EXPECT_NE(cerr.str().find(expected_layer), std::string::npos) << cerr.str();
     if (expected_substring != nullptr) {
@@ -330,7 +367,7 @@ TEST(Int8Weights, InvalidOrUnsupportedSitesFallBackToFp32WithOneLine) {
     PopulateConvSite(&w, 0, Int8Site::ATTN_IN, {4.0f, 4.0f});
     EXPECT_TRUE(WeightsHaveInt8Encoders(w));
     ScopedCerrCapture cerr;
-    const BaseWeights parsed(w);
+    const Int8Weights parsed(w);
     EXPECT_EQ(cerr.LineCount(), 0u) << cerr.str();
     EXPECT_TRUE(parsed.encoder[0].mha.has_qkv_int8);
     EXPECT_FALSE(parsed.encoder[0].mha.has_dense_int8);
@@ -349,7 +386,7 @@ TEST(Int8Weights, InvalidOrUnsupportedSitesFallBackToFp32WithOneLine) {
     PopulateConvSite(&w, 0, Int8Site::ATTN_OUT, {4.0f, 4.0f});
     EXPECT_TRUE(WeightsHaveInt8Encoders(w));
     ScopedCerrCapture cerr;
-    const BaseWeights parsed(w);
+    const Int8Weights parsed(w);
     EXPECT_EQ(cerr.LineCount(), 1u) << cerr.str();
     EXPECT_NE(cerr.str().find("encoder[0].mha.dense"), std::string::npos)
         << cerr.str();
@@ -368,7 +405,7 @@ TEST(Int8Weights, InvalidOrUnsupportedSitesFallBackToFp32WithOneLine) {
     PopulateConvSite(&w, 0, Int8Site::ATTN_OUT, {4.0f, 4.0f});
     EXPECT_TRUE(WeightsHaveInt8Encoders(w));
     ScopedCerrCapture cerr;
-    const BaseWeights parsed(w);
+    const Int8Weights parsed(w);
     EXPECT_EQ(cerr.LineCount(), 0u) << cerr.str();
     EXPECT_FALSE(parsed.encoder[0].mha.has_qkv_int8);
     EXPECT_TRUE(parsed.encoder[0].mha.has_dense_int8);
@@ -385,7 +422,7 @@ TEST(Int8Weights, InvalidOrUnsupportedSitesFallBackToFp32WithOneLine) {
     PopulateConvSite(&w, 0, Int8Site::FFN_MID, {4.0f, 5.0f});
     EXPECT_TRUE(WeightsHaveInt8Encoders(w));
     ScopedCerrCapture cerr;
-    const BaseWeights parsed(w);
+    const Int8Weights parsed(w);
     EXPECT_EQ(cerr.LineCount(), 1u) << cerr.str();
     EXPECT_NE(cerr.str().find("encoder[0].ffn.dense2"), std::string::npos)
         << cerr.str();
@@ -400,7 +437,7 @@ TEST(Int8Weights, InvalidOrUnsupportedSitesFallBackToFp32WithOneLine) {
     PopulateConvSite(&w, 0, Int8Site::FFN_MID, {4.0f, 4.0f});
     EXPECT_TRUE(WeightsHaveInt8Encoders(w));
     ScopedCerrCapture cerr;
-    const BaseWeights parsed(w);
+    const Int8Weights parsed(w);
     EXPECT_EQ(cerr.LineCount(), 0u) << cerr.str();
     EXPECT_FALSE(parsed.encoder[0].ffn.has_dense1_int8);
     EXPECT_TRUE(parsed.encoder[0].ffn.has_dense2_int8);
@@ -416,7 +453,7 @@ TEST(Int8Weights, RejectsDuplicateOrOutOfRangeSitesAndIgnoresUnknownKind) {
             {0.5f, 1.0f});
     PopulateConvSite(&w, 0, Int8Site::RESIDUAL_CONV1, {2.0f});
     PopulateConvSite(&w, 0, Int8Site::RESIDUAL_CONV1, {2.0f});
-    EXPECT_THROW(BaseWeights parsed(w), Exception);
+    EXPECT_THROW(Int8Weights parsed(w), Exception);
   }
 
   // Out-of-range block throws.
@@ -424,7 +461,7 @@ TEST(Int8Weights, RejectsDuplicateOrOutOfRangeSitesAndIgnoresUnknownKind) {
     pblczero::Weights w;
     w.add_residual();
     PopulateConvSite(&w, 1, Int8Site::RESIDUAL_CONV1, {2.0f});
-    EXPECT_THROW(BaseWeights parsed(w), Exception);
+    EXPECT_THROW(Int8Weights parsed(w), Exception);
   }
 
   // Unknown site kind logs 1 line and is ignored.
@@ -433,7 +470,7 @@ TEST(Int8Weights, RejectsDuplicateOrOutOfRangeSitesAndIgnoresUnknownKind) {
     auto* site = w.mutable_int8_calibration()->add_site();
     site->set_kind(Int8Site::KIND_UNKNOWN);
     ScopedCerrCapture cerr;
-    const BaseWeights parsed(w);
+    const Int8Weights parsed(w);
     EXPECT_EQ(cerr.LineCount(), 1u) << cerr.str();
   }
 }
@@ -449,6 +486,7 @@ TEST(Int8Weights, RejectsBadBiasesAndUnfoldedBatchNorm) {
   SetFloats(block.mutable_biases(), scales);
   SetFloats(block.mutable_bn_means(), scales);
   EXPECT_THROW(BaseWeights::ConvBlock decoded(block), Exception);
+  EXPECT_THROW(Int8Weights::ConvBlock decoded(block), Exception);
 }
 
 }  // namespace

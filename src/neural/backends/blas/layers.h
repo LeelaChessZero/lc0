@@ -124,7 +124,7 @@ class ConvLayer : public BaseLayer<use_eigen> {
   std::vector<float> nhwc_1x1_w_t_;
   std::vector<int8_t> int8_w_storage_;
   std::vector<float> int8_s_storage_;
-  std::optional<Int8Weights> int8_conv_;
+  std::optional<Int8Layer> int8_conv_;
   std::optional<DynamicConv3x3Int8> dyn_int8_conv_;
 };
 
@@ -137,7 +137,8 @@ class ResidualBlock : public BaseLayer<use_eigen> {
   ResidualBlock(const MultiHeadWeights::Residual& weights, size_t channels,
                 ActivationFunction activation, bool use_int8,
                 Int8Kernel int8_kernel = Int8Kernel::kMkl,
-                bool nhwc_layout = false);
+                bool nhwc_layout = false,
+                const Int8Weights::Residual* int8_weights = nullptr);
 
   void Eval(size_t batch_size, float* output, const float* input,
             const float* input2,
@@ -148,8 +149,8 @@ class ResidualBlock : public BaseLayer<use_eigen> {
   const size_t channels_;
   const ActivationFunction activation_;
   const bool nhwc_layout_;
-  std::optional<Int8Weights> conv1_int8_;
-  std::optional<Int8Weights> conv2_int8_;
+  std::optional<Int8Layer> conv1_int8_;
+  std::optional<Int8Layer> conv2_int8_;
   std::vector<float> se_w1_t_;
   std::vector<float> se_w2_t_;
 };
@@ -227,7 +228,8 @@ class EncoderBlock {
                ActivationFunction ffn_activation, float alpha,
                float default_epsilon, bool use_int8,
                Int8Kernel int8_kernel = Int8Kernel::kMkl,
-               const DynamicInt8Weights* smolgen_global_int8 = nullptr);
+               const DynamicInt8Weights* smolgen_global_int8 = nullptr,
+               const Int8Weights::EncoderLayer* int8_weights = nullptr);
 
   // The result is left in `flow`. The other buffers are scratch; the vectors
   // may be swapped with `flow`. When `qkv_already_quantized` is true,
@@ -238,12 +240,12 @@ class EncoderBlock {
             std::vector<float>& buffer2, std::vector<float>& buffer3,
             std::vector<float>& buffer4, Int8Scratch& int8_scratch,
             bool qkv_already_quantized = false,
-            const Int8Weights* next_qkv_int8 = nullptr,
+            const Int8Layer* next_qkv_int8 = nullptr,
             bool smol_compress_already_quantized = false,
             bool next_has_smol_compress = false,
             bool* next_smol_compress_quantized = nullptr) const;
 
-  const Int8Weights* q_int8() const { return q_int8_ ? &(*q_int8_) : nullptr; }
+  const Int8Layer* q_int8() const { return q_int8_ ? &(*q_int8_) : nullptr; }
   bool has_smolgen_compress_int8() const {
     return smolgen_compress_int8_.has_value();
   }
@@ -258,12 +260,12 @@ class EncoderBlock {
   const float alpha_;
   const float default_epsilon_;
   const bool use_avx512_int8_;
-  std::optional<Int8Weights> q_int8_;
-  std::optional<Int8Weights> k_int8_;
-  std::optional<Int8Weights> v_int8_;
-  std::optional<Int8Weights> dense_int8_;
-  std::optional<Int8Weights> ffn_dense1_int8_;
-  std::optional<Int8Weights> ffn_dense2_int8_;
+  std::optional<Int8Layer> q_int8_;
+  std::optional<Int8Layer> k_int8_;
+  std::optional<Int8Layer> v_int8_;
+  std::optional<Int8Layer> dense_int8_;
+  std::optional<Int8Layer> ffn_dense1_int8_;
+  std::optional<Int8Layer> ffn_dense2_int8_;
   std::optional<DynamicInt8Weights> smolgen_compress_int8_;
   std::optional<DynamicInt8Weights> smolgen_dense1_int8_;
   std::optional<DynamicInt8Weights> smolgen_dense2_int8_;
@@ -282,7 +284,8 @@ class AttentionBody : public BaseLayer<use_eigen> {
                 ActivationFunction default_activation,
                 ActivationFunction smolgen_activation,
                 ActivationFunction ffn_activation, bool use_int8,
-                Int8Kernel int8_kernel = Int8Kernel::kMkl);
+                Int8Kernel int8_kernel = Int8Kernel::kMkl,
+                const Int8Weights* int8_weights = nullptr);
 
   void Eval(size_t batch_size, float* output, const float* input,
             const float* input2,

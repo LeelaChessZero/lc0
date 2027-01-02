@@ -165,7 +165,7 @@ TEST(BlasInt8VnniTest, SignedUnsignedSemanticsProbe) {
   for (Int8Kernel kernel : AvailableInt8Kernels()) {
     std::vector<int8_t> weights = {-1};
     std::vector<float> scales = {1.0f};
-    Int8Weights layer(weights, scales, 1.0f, 0, kernel);
+    Int8Layer layer(weights, scales, 1.0f, 0, kernel);
     uint8_t input = 200;
     float bias = 0.0f;
     float out = 0.0f;
@@ -201,7 +201,7 @@ TEST(BlasInt8VnniTest, QuantizeParity) {
   }
 
   for (Int8Kernel kernel : AvailableVnniKernels()) {
-    Int8Weights layer(dummy_w, dummy_s, scale, zp, kernel);
+    Int8Layer layer(dummy_w, dummy_s, scale, zp, kernel);
     std::vector<uint8_t> got(n, 0);
     layer.QuantizeInput(n, input.data(), got.data());
     for (size_t i = 0; i < n; ++i) {
@@ -243,7 +243,7 @@ TEST(BlasInt8VnniTest, GemmEdgeShapesAndActivations) {
 
       const float in_scale = 0.015f;
       const uint8_t in_zp = 140;
-      Int8Weights layer(w, w_scales, in_scale, in_zp, kernel);
+      Int8Layer layer(w, w_scales, in_scale, in_zp, kernel);
 
       for (ActivationFunction act : acts) {
         std::vector<float> ref(s.m * s.n);
@@ -321,12 +321,12 @@ TEST(BlasInt8VnniTest, ResidualBlockNhwcParity) {
                 in2_scale, in2_zp, b2.data(), act, se);
           }
 
-          Int8Weights conv1(w1, s1, in1_scale, in1_zp, kernel, true, true);
-          Int8Weights conv2(w2, s2, in2_scale, in2_zp, kernel, true, true);
+          Int8Layer conv1(w1, s1, in1_scale, in1_zp, kernel, true, true);
+          Int8Layer conv2(w2, s2, in2_scale, in2_zp, kernel, true, true);
           std::vector<float> got = input;
           Int8Scratch scratch;
           scratch.pool = &pool;
-          Int8Weights::RunResidualBlockNhwc(batch, channels, got.data(), conv1,
+          Int8Layer::RunResidualBlockNhwc(batch, channels, got.data(), conv1,
                                             b1.data(), conv2, b2.data(), act,
                                             se, scratch);
 
@@ -513,7 +513,7 @@ TEST(BlasInt8VnniTest, Convolve3NchwVnniParity) {
     }
     NhwcToNchwFast(batch, channels, ref_nhwc.data(), ref_nchw.data());
 
-    Int8Weights layer(weights, scales, in_scale, in_zp, kernel, true);
+    Int8Layer layer(weights, scales, in_scale, in_zp, kernel, true);
     Int8Scratch scratch;
     scratch.pool = &pool;
     std::vector<float> got_nchw(input_nchw.size(), -999.0f);
@@ -631,7 +631,7 @@ TEST(BlasInt8VnniTest, FusedLayerNormQuantizeAndSoftmaxAvx512) {
     std::vector<float> x(rows * inputs);
     for (auto& v : x) v = f_dist(rng);
 
-    Int8Weights layer(w, scales, 0.02f, 128, Int8Kernel::kVnniAvx512);
+    Int8Layer layer(w, scales, 0.02f, 128, Int8Kernel::kVnniAvx512);
     Int8Scratch scratch;
     scratch.pool = &pool;
     std::vector<float> fp_out(rows * outputs);
@@ -738,7 +738,7 @@ TEST(BlasInt8VnniTest, FusedLayerNormQuantizeAndSoftmaxAvx512) {
       }
     }
 
-    Int8Weights layer(w, scales, 1.0f / 255.0f, uint8_t{0},
+    Int8Layer layer(w, scales, 1.0f / 255.0f, uint8_t{0},
                       Int8Kernel::kVnniAvx512, /*is_conv3x3=*/true);
     Int8Scratch scratch;
     scratch.pool = &pool;
@@ -894,16 +894,16 @@ TEST(BlasInt8VnniTest, PreTransposedSeAndMishExpAccuracy) {
     }
   }
 
-  Int8Weights conv1_nr32(w1, s1, 1.0f / 64.0f, uint8_t{128},
+  Int8Layer conv1_nr32(w1, s1, 1.0f / 64.0f, uint8_t{128},
                          Int8Kernel::kVnniAvx512, /*is_conv3x3=*/true,
                          /*allow_nr48=*/false);
-  Int8Weights conv2_nr32(w2, s2, 1.0f / 64.0f, uint8_t{128},
+  Int8Layer conv2_nr32(w2, s2, 1.0f / 64.0f, uint8_t{128},
                          Int8Kernel::kVnniAvx512, /*is_conv3x3=*/true,
                          /*allow_nr48=*/false);
-  Int8Weights conv1_nr48(w1, s1, 1.0f / 64.0f, uint8_t{128},
+  Int8Layer conv1_nr48(w1, s1, 1.0f / 64.0f, uint8_t{128},
                          Int8Kernel::kVnniAvx512, /*is_conv3x3=*/true,
                          /*allow_nr48=*/true);
-  Int8Weights conv2_nr48(w2, s2, 1.0f / 64.0f, uint8_t{128},
+  Int8Layer conv2_nr48(w2, s2, 1.0f / 64.0f, uint8_t{128},
                          Int8Kernel::kVnniAvx512, /*is_conv3x3=*/true,
                          /*allow_nr48=*/true);
 
@@ -927,10 +927,10 @@ TEST(BlasInt8VnniTest, PreTransposedSeAndMishExpAccuracy) {
   Int8Scratch scratch;
   scratch.pool = &pool;
 
-  Int8Weights::RunResidualBlockNhwc(
+  Int8Layer::RunResidualBlockNhwc(
       batch, channels, io_plain.data(), conv1_nr32, b1.data(), conv2_nr32,
       b2.data(), ACTIVATION_MISH, se_plain, scratch);
-  Int8Weights::RunResidualBlockNhwc(
+  Int8Layer::RunResidualBlockNhwc(
       batch, channels, io_transposed.data(), conv1_nr48, b1.data(), conv2_nr48,
       b2.data(), ACTIVATION_MISH, se_transposed, scratch);
 
@@ -1009,7 +1009,7 @@ TEST(BlasInt8VnniTest, GemmFp32Avx512AndConvolve3NchwToNhwc) {
     }
   }
 
-  Int8Weights conv(w, scales, 1.0f / 255.0f, uint8_t{0},
+  Int8Layer conv(w, scales, 1.0f / 255.0f, uint8_t{0},
                    Int8Kernel::kVnniAvx512, /*is_conv3x3=*/true,
                    /*allow_nr48=*/true);
   Int8Scratch scratch;
@@ -1293,7 +1293,7 @@ TEST(BlasInt8VnniTest, NullBiasesAcrossKernels) {
   const uint8_t in_zp = 130;
 
   for (Int8Kernel kernel : AvailableInt8Kernels()) {
-    Int8Weights layer(w, w_scales, in_scale, in_zp, kernel);
+    Int8Layer layer(w, w_scales, in_scale, in_zp, kernel);
     for (ActivationFunction act : {ACTIVATION_NONE, ACTIVATION_RELU,
                                    ACTIVATION_MISH, ACTIVATION_SWISH}) {
       std::vector<float> ref(rows * outputs);
@@ -1329,7 +1329,7 @@ TEST(BlasInt8VnniTest, Convolve3NhwcBiasActivationParity) {
   const uint8_t in_zp = 128;
 
   for (Int8Kernel kernel : AvailableVnniKernels()) {
-    Int8Weights layer(w, scales, in_scale, in_zp, kernel,
+    Int8Layer layer(w, scales, in_scale, in_zp, kernel,
                       /*is_conv3x3=*/true);
     for (ActivationFunction act : {ACTIVATION_RELU, ACTIVATION_MISH}) {
       const float* bias_choices[] = {biases.data(), nullptr};

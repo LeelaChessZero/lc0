@@ -84,12 +84,12 @@ void RunGemmFp32Avx512(size_t rows, size_t outputs, size_t inputs,
 //   w[o][k])
 // with q = clamp(rint(x / input_scale + zero_point), 0, 255), which equals
 // input_scale * weight_scale[o] * sum_k (q[k] - zero_point) * w[o][k].
-class Int8Weights {
+class Int8Layer {
  public:
   // `weights` is row-major [outputs][inputs] and must outlive this object.
   // When `is_conv3x3` is true and a VNNI kernel is selected, packs the 3x3
   // weights for direct 9-tap NHWC convolution instead of GEMM.
-  Int8Weights(const std::vector<int8_t>& weights,
+  Int8Layer(const std::vector<int8_t>& weights,
               const std::vector<float>& weight_scales, float input_scale,
               uint8_t input_zero_point, Int8Kernel kernel = Int8Kernel::kMkl,
               bool is_conv3x3 = false, bool allow_nr48 = false);
@@ -157,9 +157,9 @@ class Int8Weights {
   // Runs a complete fused NHWC residual block (conv1 -> bias1 + act ->
   // requant -> conv2 -> optional SE + skip + act) in-place on `tensor_nhwc`.
   static void RunResidualBlockNhwc(size_t batch_size, size_t channels,
-                                   float* tensor_nhwc, const Int8Weights& conv1,
+                                   float* tensor_nhwc, const Int8Layer& conv1,
                                    const float* conv1_biases,
-                                   const Int8Weights& conv2,
+                                   const Int8Layer& conv2,
                                    const float* conv2_biases,
                                    ActivationFunction activation,
                                    const ResidualSeParams& se,

@@ -219,15 +219,15 @@ template <bool use_eigen>
 ResidualBlock<use_eigen>::ResidualBlock(
     const MultiHeadWeights::Residual& weights, size_t channels,
     ActivationFunction activation, bool use_int8, Int8Kernel int8_kernel,
-    bool nhwc_layout)
+    bool nhwc_layout, const Int8Weights::Residual* int8_weights)
     : BaseLayer<use_eigen>(channels * kSquares),
       weights_(weights),
       channels_(channels),
       activation_(activation),
       nhwc_layout_(nhwc_layout) {
-  if (!use_int8) return;
-  const auto& conv1 = weights.conv1;
-  const auto& conv2 = weights.conv2;
+  if (!use_int8 || int8_weights == nullptr) return;
+  const auto& conv1 = int8_weights->conv1;
+  const auto& conv2 = int8_weights->conv2;
   const bool allow_nr48 = nhwc_layout_ && conv1.has_int8 && conv2.has_int8;
   if (conv1.has_int8) {
     conv1_int8_.emplace(conv1.weights_i8, conv1.w_scales, conv1.act_scale,
@@ -281,7 +281,7 @@ void ResidualBlock<use_eigen>::Eval(size_t batch_size, float* output,
         se_params.w2_t = se_w2_t_.data();
       }
     }
-    Int8Weights::RunResidualBlockNhwc(batch_size, channels_, output,
+    Int8Layer::RunResidualBlockNhwc(batch_size, channels_, output,
                                       *conv1_int8_, conv1.biases.data(),
                                       *conv2_int8_, conv2.biases.data(),
                                       activation_, se_params, workspace.int8);
@@ -454,7 +454,8 @@ EncoderBlock<use_eigen>::EncoderBlock(
     size_t heads, ActivationFunction smolgen_activation,
     ActivationFunction ffn_activation, float alpha, float default_epsilon,
     bool use_int8, Int8Kernel int8_kernel,
-    const DynamicInt8Weights* smolgen_global_int8)
+    const DynamicInt8Weights* smolgen_global_int8,
+    const Int8Weights::EncoderLayer* int8_weights)
     : weights_(weights),
       smolgen_global_weights_(smolgen_global_weights),
       embedding_size_(embedding_size),
@@ -472,22 +473,24 @@ EncoderBlock<use_eigen>::EncoderBlock(
 #endif
               ),
       smolgen_global_int8_(smolgen_global_int8) {
-  if (!use_int8) return;
+  if (!use_int8 || int8_weights == nullptr) return;
   const auto& mha = weights.mha;
-  if (mha.has_qkv_int8) {
-    q_int8_.emplace(mha.q_w_i8, mha.q_w_scales, mha.qkv_act_scale,
-                    mha.qkv_act_zp, int8_kernel);
-    k_int8_.emplace(mha.k_w_i8, mha.k_w_scales, mha.qkv_act_scale,
-                    mha.qkv_act_zp, int8_kernel);
-    v_int8_.emplace(mha.v_w_i8, mha.v_w_scales, mha.qkv_act_scale,
-                    mha.qkv_act_zp, int8_kernel);
+  const auto& mha_i8 = int8_weights->mha;
+  if (mha_i8.has_qkv_int8) {
+    q_int8_.emplace(mha_i8.q_w_i8, mha_i8.q_w_scales, mha_i8.qkv_act_scale,
+                    mha_i8.qkv_act_zp, int8_kernel);
+    k_int8_.emplace(mha_i8.k_w_i8, mha_i8.k_w_scales, mha_i8.qkv_act_scale,
+                    mha_i8.qkv_act_zp, int8_kernel);
+    v_int8_.emplace(mha_i8.v_w_i8, mha_i8.v_w_scales, mha_i8.qkv_act_scale,
+                    mha_i8.qkv_act_zp, int8_kernel);
   }
-  if (mha.has_dense_int8) {
-    dense_int8_.emplace(mha.dense_w_i8, mha.dense_w_scales, mha.dense_act_scale,
-                        mha.dense_act_zp, int8_kernel);
+  if (mha_i8.has_dense_int8) {
+    dense_int8_.emplace(mha_i8.dense_w_i8, mha_i8.dense_w_scales,
+                        mha_i8.dense_act_scale, mha_i8.dense_act_zp,
+                        int8_kernel);
   }
 #ifdef LC0_HAS_AVX512_VNNI
-  if ((mha.has_qkv_int8 || mha.has_dense_int8) && mha.has_smolgen &&
+  if ((mha_i8.has_qkv_int8 || mha_i8.has_dense_int8) && mha.has_smolgen &&
       int8_kernel == Int8Kernel::kVnniAvx512 && CpuSupportsAvx512Vnni()) {
     const size_t hidden_channels = mha.smolgen.compress.size() / embedding_size;
     const size_t hidden_size = mha.smolgen.dense1_b.size();
@@ -500,15 +503,15 @@ EncoderBlock<use_eigen>::EncoderBlock(
                                  hidden_size);
   }
 #endif
-  const auto& ffn = weights.ffn;
-  if (ffn.has_dense1_int8) {
-    ffn_dense1_int8_.emplace(ffn.dense1_w_i8, ffn.dense1_w_scales,
-                             ffn.dense1_act_scale, ffn.dense1_act_zp,
+  const auto& ffn_i8 = int8_weights->ffn;
+  if (ffn_i8.has_dense1_int8) {
+    ffn_dense1_int8_.emplace(ffn_i8.dense1_w_i8, ffn_i8.dense1_w_scales,
+                             ffn_i8.dense1_act_scale, ffn_i8.dense1_act_zp,
                              int8_kernel);
   }
-  if (ffn.has_dense2_int8) {
-    ffn_dense2_int8_.emplace(ffn.dense2_w_i8, ffn.dense2_w_scales,
-                             ffn.dense2_act_scale, ffn.dense2_act_zp,
+  if (ffn_i8.has_dense2_int8) {
+    ffn_dense2_int8_.emplace(ffn_i8.dense2_w_i8, ffn_i8.dense2_w_scales,
+                             ffn_i8.dense2_act_scale, ffn_i8.dense2_act_zp,
                              int8_kernel);
   }
 }
@@ -518,7 +521,7 @@ bool EncoderBlock<use_eigen>::Eval(
     size_t batch_size, std::vector<float>& flow, std::vector<float>& buffer2,
     std::vector<float>& buffer3, std::vector<float>& buffer4,
     Int8Scratch& int8_scratch, bool qkv_already_quantized,
-    const Int8Weights* next_qkv_int8, bool smol_compress_already_quantized,
+    const Int8Layer* next_qkv_int8, bool smol_compress_already_quantized,
     bool next_has_smol_compress, bool* next_smol_compress_quantized) const {
   const auto& mha = weights_.mha;
   const auto& ffn = weights_.ffn;
@@ -1043,14 +1046,12 @@ bool EncoderBlock<use_eigen>::Eval(
 }
 
 template <bool use_eigen>
-AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
-                                        size_t input_channels,
-                                        bool has_residual_tower,
-                                        bool is_pe_dense_embedding,
-                                        ActivationFunction default_activation,
-                                        ActivationFunction smolgen_activation,
-                                        ActivationFunction ffn_activation,
-                                        bool use_int8, Int8Kernel int8_kernel)
+AttentionBody<use_eigen>::AttentionBody(
+    const MultiHeadWeights& weights, size_t input_channels,
+    bool has_residual_tower, bool is_pe_dense_embedding,
+    ActivationFunction default_activation,
+    ActivationFunction smolgen_activation, ActivationFunction ffn_activation,
+    bool use_int8, Int8Kernel int8_kernel, const Int8Weights* int8_weights)
     : BaseLayer<use_eigen>(weights.ip_emb_b.size() * kSquares),
       weights_(weights),
       input_channels_(input_channels),
@@ -1074,11 +1075,15 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
   assert(embedding_size_ > 0);
   const DynamicInt8Weights* smolgen_global_ptr = nullptr;
 #ifdef LC0_HAS_AVX512_VNNI
-  if (use_avx512_int8_ && !weights.smolgen_w.empty()) {
+  if (use_avx512_int8_ && int8_weights != nullptr &&
+      !weights.smolgen_w.empty()) {
     bool any_int8_smolgen = false;
     size_t gen_per_head = 0;
-    for (const auto& layer : weights.encoder) {
-      if ((layer.mha.has_qkv_int8 || layer.mha.has_dense_int8) &&
+    for (size_t i = 0;
+         i < weights.encoder.size() && i < int8_weights->encoder.size(); ++i) {
+      const auto& layer = weights.encoder[i];
+      const auto& enc_i8 = int8_weights->encoder[i];
+      if ((enc_i8.mha.has_qkv_int8 || enc_i8.mha.has_dense_int8) &&
           layer.mha.has_smolgen) {
         any_int8_smolgen = true;
         gen_per_head =
@@ -1093,9 +1098,9 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
       smolgen_global_ptr = &(*smolgen_global_int8_);
     }
     bool any_int8_enc = false;
-    for (const auto& layer : weights.encoder) {
-      if (layer.mha.has_qkv_int8 || layer.mha.has_dense_int8 ||
-          layer.ffn.has_dense1_int8 || layer.ffn.has_dense2_int8) {
+    for (const auto& enc_i8 : int8_weights->encoder) {
+      if (enc_i8.mha.has_qkv_int8 || enc_i8.mha.has_dense_int8 ||
+          enc_i8.ffn.has_dense1_int8 || enc_i8.ffn.has_dense2_int8) {
         any_int8_enc = true;
         break;
       }
@@ -1137,12 +1142,16 @@ AttentionBody<use_eigen>::AttentionBody(const MultiHeadWeights& weights,
     }
   }
 #endif
-  for (const auto& layer : weights.encoder) {
-    encoders_.emplace_back(layer, weights.smolgen_w, embedding_size_,
-                           weights.encoder_head_count, smolgen_activation,
-                           ffn_activation, alpha_,
+  for (size_t i = 0; i < weights.encoder.size(); ++i) {
+    const Int8Weights::EncoderLayer* enc_i8 =
+        (int8_weights != nullptr && i < int8_weights->encoder.size())
+            ? &int8_weights->encoder[i]
+            : nullptr;
+    encoders_.emplace_back(weights.encoder[i], weights.smolgen_w,
+                           embedding_size_, weights.encoder_head_count,
+                           smolgen_activation, ffn_activation, alpha_,
                            is_pe_dense_embedding ? 1e-3f : 1e-6f, use_int8,
-                           int8_kernel, smolgen_global_ptr);
+                           int8_kernel, smolgen_global_ptr, enc_i8);
   }
 }
 
@@ -1304,7 +1313,7 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
     // Layer Norm (optionally fused with encoder[0]'s QKV quantization).
     bool qkv_quantized = false;
 #ifdef LC0_HAS_AVX512_VNNI
-    const Int8Weights* first_qkv =
+    const Int8Layer* first_qkv =
         !encoders_.empty() ? encoders_[0].q_int8() : nullptr;
     if (use_avx512_int8_) {
       const size_t ln_rows = batch_size * kSquares;
@@ -1347,7 +1356,7 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
     // Attention body encoders.
     bool smol_quantized = false;
     for (size_t i = 0; i < encoders_.size(); ++i) {
-      const Int8Weights* next_qkv =
+      const Int8Layer* next_qkv =
           (i + 1 < encoders_.size()) ? encoders_[i + 1].q_int8() : nullptr;
       const bool next_smol = (i + 1 < encoders_.size()) &&
                              encoders_[i + 1].has_smolgen_compress_int8();
@@ -1363,7 +1372,7 @@ void AttentionBody<use_eigen>::Eval(size_t batch_size, float* output,
     bool qkv_quantized = false;
     bool smol_quantized = false;
     for (size_t i = 0; i < encoders_.size(); ++i) {
-      const Int8Weights* next_qkv =
+      const Int8Layer* next_qkv =
           (i + 1 < encoders_.size()) ? encoders_[i + 1].q_int8() : nullptr;
       const bool next_smol = (i + 1 < encoders_.size()) &&
                              encoders_[i + 1].has_smolgen_compress_int8();
